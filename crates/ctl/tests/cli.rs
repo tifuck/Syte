@@ -1482,6 +1482,70 @@ fn changed_alert(event_id: u64, cursor: &str, count: u32) -> String {
 }
 
 #[test]
+fn alerts_list_cursor_rejects_stalls_and_cycles_without_a_hint() {
+    let first: &str = &changed_alert(7, "c7", 1);
+    let second: &str = &changed_alert(8, "c8", 1);
+    let pair: &str = &format!("{first}{second}");
+    let again: &str = &changed_alert(9, "c7", 1);
+    for (label, limit, since, good, bad, end) in [
+        ("stalled", "1", Some("c7"), "", first, "c7"),
+        ("bad-end", "1", Some("c6"), first, "", "c6"),
+        ("late-since", "3", Some("c7"), second, again, "c9"),
+        ("duplicate", "2", None, first, again, "c9"),
+        ("row-cycle", "3", None, pair, again, "c9"),
+        ("end-cycle", "2", None, pair, "", "c7"),
+        ("short-end", "2", Some("c6"), first, "", "c6"),
+        ("short-cycle", "3", None, pair, "", "c7"),
+    ] {
+        let mut args = vec!["alerts", "list", "--limit", limit, "--json"];
+        if let Some(cursor) = since {
+            args.extend(["--since", cursor]);
+        }
+        let reply = format!("{good}{bad}{}", end_line("complete", Some(end)));
+        let (code, out, err) = against_fake(&format!("list-{label}"), &args, &reply);
+        assert_eq!(code, Some(5), "{label}: {err}");
+        assert_eq!(out, good, "{label}");
+        assert!(err.contains("cursor"), "{label}: {err}");
+        assert!(!err.contains("more alerts may follow"), "{label}: {err}");
+        assert!(!err.contains("--since"), "{label}: {err}");
+    }
+}
+
+#[test]
+fn alerts_list_cursor_accepts_opaque_advances_and_last_row_fallback() {
+    let row: &str = &changed_alert(7, "middle", 1);
+    for (label, limit, rows, end, next) in [
+        ("same", "1", row, Some("middle"), Some("middle")),
+        ("advanced", "1", row, Some("ahead"), Some("ahead")),
+        ("fallback", "1", row, None, Some("middle")),
+        ("filtered", "2", row, Some("ahead"), None),
+        ("empty-since", "1", "", Some("start"), None),
+        ("empty-advance", "1", "", Some("ahead"), None),
+    ] {
+        let args = [
+            "alerts",
+            "list",
+            "--since",
+            "start",
+            "--limit",
+            limit,
+            "--unacked",
+            "--json",
+        ];
+        let reply = format!("{rows}{}", end_line("complete", end));
+        let (code, out, err) = against_fake(&format!("list-{label}"), &args, &reply);
+        assert_eq!(code, Some(0), "{label}: {err}");
+        assert_eq!(out, rows, "{label}");
+        if let Some(next) = next {
+            let hint = format!("--since '{next}' --limit {limit} --unacked");
+            assert!(err.contains(&hint), "{label}: {err}");
+        } else {
+            assert_eq!(err, "", "{label}");
+        }
+    }
+}
+
+#[test]
 fn alerts_list_keeps_a_repeated_alert_at_its_later_change() {
     // Change order: alert 7 stored (c-1), alert 8 stored (c-2), alert 7
     // repeated twice (c-3). The later line of 7 is its current state; ctl

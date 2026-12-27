@@ -3289,3 +3289,190 @@ fn scans_need_root_a_whole_absolute_path_and_stream_their_lines() {
     assert_eq!(coverage.last_scan, Some(*summary));
     assert!(thread.shutdown(Instant::now() + WAIT));
 }
+
+fn mixed_scan_config(tmp: &TempDir, digest: syte_common::Sha256) -> Arc<ConfigState> {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    use sha2::Digest;
+    use syte_common::{Config, Sha256};
+    use syte_trusted_files::config_file::Origin;
+
+    let pack = tmp.path().join("pack");
+    for dir in [pack.clone(), pack.join("ioc"), pack.join("yara")] {
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(dir, Permissions::from_mode(0o700)).unwrap();
+    }
+    let list = format!(
+        "#ioc-list 1\n#type: sha256\n#id: demo-hashes\n#source: in-house\n\
+         #license: MIT OR Apache-2.0\n{digest} Fixture\n"
+    );
+    let rule = r#"rule marker { strings: $a = "scan marker" condition: $a }"#;
+    let mut manifest = String::from(
+        "#pack-manifest 1\n#pack: default\n#version: 1\n#min_agent: 0.0.0\n\
+         #created: 2026-12-13\n#format_ioc: 1\n#format_yara: 1\n\n",
+    );
+    for (name, text) in [
+        ("ioc/demo-hashes.ioc.txt", list.as_str()),
+        ("yara/demo.yar", rule),
+    ] {
+        let hash = Sha256::from_bytes(sha2::Sha256::digest(text.as_bytes()).into());
+        manifest.push_str(&format!("{hash} {} {name}\n", text.len()));
+        fs::write(pack.join(name), text).unwrap();
+        fs::set_permissions(pack.join(name), Permissions::from_mode(0o600)).unwrap();
+    }
+    let path = pack.join("pack.manifest");
+    fs::write(&path, manifest).unwrap();
+    fs::set_permissions(path, Permissions::from_mode(0o600)).unwrap();
+    let config = Config::from_toml_str(&format!(
+        "[rules]\npackaged_dir = {pack:?}\nlocal_dir = {:?}\n",
+        tmp.path().join("local")
+    ))
+    .unwrap();
+    let rules = crate::rules::load(&config, None, &tmp.path().join("passwd")).unwrap();
+    Arc::new(ConfigState::new(config, Origin::File, rules))
+}
+
+#[test]
+fn scan_clients_keep_both_matches_with_one_free_inbox_slot_or_none() {
+    use std::fs;
+
+    use sha2::Digest;
+    use syte_common::{ScanParams, Sha256};
+    use syte_engine::ioc::open_regular;
+
+    use crate::control::scan::{Finding, INBOX_MAX, Inbox, Matched, ScanAlerts};
+
+    let tmp = TempDir::new("scan-pressure");
+    let bytes = b"generated scan marker\n";
+    let digest = Sha256::from_bytes(sha2::Sha256::digest(bytes).into());
+    let mut fx = Fixture::new();
+    fx.status.config = mixed_scan_config(&tmp, digest);
+    let inbox = Arc::new(Inbox::default());
+    let (service, path) = AlertService::start(&tmp.path().join("state"), alerts::KEEP_ALL).unwrap();
+    fx.alerts = Some(service.client(Some(Arc::clone(&fx.hub))));
+    fx.status.alerts = Some(service.stats());
+    // Register the same inbox for delivery accounting, but do not run the consumer.
+    let (consumer, _) = alerts::LiveRules::new(
+        Arc::clone(&fx.status.config),
+        Some(path),
+        Arc::clone(&inbox),
+    );
+    let prior = tmp.path().join("prior.txt");
+    fs::write(&prior, bytes).unwrap();
+    let file_id = open_regular(&prior).unwrap().identity().file_id();
+    let rules = fx.status.config.rules();
+    let at = alerts::health_clock();
+    for _ in 0..INBOX_MAX - 1 {
+        assert!(inbox.push(Finding {
+            path: PathText::from(prior.to_str().unwrap()),
+            file_id,
+            digest,
+            matched: Matched::Ioc(Arc::clone(rules.ioc())),
+            at,
+        }));
+    }
+    let (scanner, thread) = Scanner::start(
+        Arc::clone(&fx.status.config),
+        Arc::clone(&fx.hub),
+        fx.status.boot_id,
+        Default::default(),
+        Some(ScanAlerts {
+            inbox: Arc::clone(&inbox),
+            wake: Box::new(|| {}),
+        }),
+    )
+    .unwrap();
+    fx.status.scanner = Some(scanner);
+    let (mut c, w, mut r) = pair_with_writer(Access::Full);
+    let mut scan = |name: &str, queued: u32, dropped: u32, losses: u64| {
+        let target = tmp.path().join(name);
+        fs::write(&target, bytes).unwrap();
+        let path = PathText::from(target.to_str().unwrap());
+        let input = RequestLine {
+            id: RequestId::new(1),
+            request: Request::Scan(ScanParams { path: path.clone() }),
+        }
+        .encode()
+        .unwrap();
+        serve_until_answered(&mut c, &w, &fx, &input);
+        let Response::ScanFile(file) = read_line(&mut r).response else {
+            panic!("missing scan file");
+        };
+        assert_eq!(file.path, path);
+        assert_eq!(file.outcome.as_str(), "matched");
+        assert_eq!(file.sha256, Some(digest));
+        assert_eq!(file.ioc_check.as_ref().unwrap().as_str(), "checked");
+        assert_eq!(file.yara_check.as_ref().unwrap().as_str(), "checked");
+        assert!(!file.matches.is_truncated());
+        assert_eq!(
+            file.matches.items(),
+            [
+                NameText::from("ioc:demo-hashes"),
+                NameText::from("yara:demo:marker"),
+            ]
+        );
+        let Response::Scan(summary) = read_line(&mut r).response else {
+            panic!("missing scan summary");
+        };
+        assert_eq!(end_of(&read_line(&mut r)).reason, EndReason::Complete);
+        assert_eq!((summary.ioc_hashes, summary.yara_rules), (1, 1));
+        assert_eq!((summary.files, summary.matched, summary.clean), (1, 1, 0));
+        assert_eq!((summary.skipped, summary.timed_out), (0, 0));
+        assert_eq!(summary.stopped, None);
+        assert_eq!(summary.findings_queued, Some(queued));
+        assert_eq!(summary.findings_dropped, Some(dropped));
+        assert_eq!(summary.complete, Some(dropped == 0));
+        assert_eq!(inbox.dropped(), losses);
+
+        serve_until_answered(&mut c, &w, &fx, request(2, "status", "{}").as_bytes());
+        let Response::Status(status) = read_line(&mut r).response else {
+            panic!("missing status");
+        };
+        let coverage = status.coverage.unwrap();
+        assert_eq!(coverage.generation, summary.generation);
+        assert_eq!(coverage.last_scan, Some(*summary));
+        let last = coverage
+            .checks
+            .items()
+            .iter()
+            .find(|c| c.name.as_str() == "last_scan")
+            .unwrap();
+        let expected = if dropped == 0 {
+            ("live", "checks_complete")
+        } else {
+            ("degraded", "finding_dropped")
+        };
+        assert_eq!((last.state.as_str(), last.reason.as_str()), expected);
+        assert_eq!(last.last_success_age_s.is_some(), dropped == 0);
+        let delivery = coverage.delivery.unwrap();
+        assert_eq!((delivery.losses, delivery.episodes), (losses, 1));
+        assert!(delivery.degraded);
+        assert_eq!(delivery.last_write_age_s, None);
+        assert!(listed(&fx).0.is_empty(), "queued is not stored");
+        path
+    };
+
+    let first = scan("one.sh", 1, 1, 1);
+    scan("full.sh", 0, 2, 3);
+    let mut pending = inbox.drain();
+    assert_eq!(pending.len(), INBOX_MAX);
+    let accepted = pending.pop_back().unwrap();
+    assert_eq!(accepted.path, first);
+    assert!(matches!(accepted.matched, Matched::Ioc(_)));
+    assert!(pending.iter().all(|older| older.file_id == file_id));
+
+    let recovered = scan("recovered.sh", 2, 0, 3);
+    let ready = inbox.drain();
+    assert_eq!(ready.len(), 2);
+    assert!(ready.iter().all(|finding| finding.path == recovered));
+    assert!(matches!(&ready[0].matched, Matched::Ioc(_)));
+    assert!(matches!(&ready[1].matched, Matched::Yara(hit) if hit.rule() == "marker"));
+
+    let deadline = Instant::now() + WAIT;
+    assert!(thread.shutdown(deadline));
+    assert!(fx._pipeline.shutdown(deadline).is_clean());
+    drop(consumer);
+    drop(fx.alerts);
+    assert!(service.shutdown(deadline));
+}

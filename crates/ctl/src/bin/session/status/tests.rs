@@ -189,6 +189,120 @@ fn the_first_observation_reports_a_prior_recovered_gap_once_per_boot() {
     assert_eq!(notices, [Warning::Gap, Warning::Gap]);
 }
 
+fn attempted_warning(
+    episodes: &mut Episodes,
+    status: &Status,
+    now: Instant,
+    submit: bool,
+) -> Option<Warning> {
+    let mut sent = None;
+    episodes.observe(status, now, |warning| {
+        sent = Some(warning);
+        submit
+    });
+    sent
+}
+
+#[test]
+fn unknown_delivery_does_not_turn_a_new_failure_into_a_gap() {
+    use syte_common::DeliveryHealth;
+
+    let mut status = fixture::healthy();
+    let mut episodes = Episodes::default();
+    let now = Instant::now();
+    let mut sample = |delivery| {
+        status.coverage.as_mut().unwrap().delivery = delivery;
+        attempted_warning(&mut episodes, &status, now, true)
+    };
+    let mut health = DeliveryHealth {
+        last_write_age_s: Some(30),
+        ..DeliveryHealth::default()
+    };
+    assert_eq!(sample(Some(health)), None);
+    assert_eq!(sample(None), None);
+
+    health.episodes = 1;
+    health.degraded = true;
+    health.losses = 1;
+    assert_eq!(sample(Some(health)), Some(Warning::Failure));
+    assert_eq!(sample(Some(health)), None);
+    assert_eq!(sample(None), None);
+    assert_eq!(sample(Some(health)), None);
+
+    health.degraded = false;
+    health.last_write_age_s = Some(0);
+    assert_eq!(sample(Some(health)), Some(Warning::Recovered));
+    assert_eq!(sample(Some(health)), None);
+}
+
+#[test]
+fn counter_only_warning_covers_the_first_numbered_outage_but_not_the_next() {
+    use syte_common::{DeliveryHealth, List};
+
+    for (name, value) in [("alerts.store_available", 0), ("alerts.failed", 1)] {
+        let mut status = fixture::healthy();
+        let mut unavailable = status.clone();
+        let mut counters = status.pipeline.items().to_vec();
+        counters
+            .iter_mut()
+            .find(|c| c.name.as_str() == name)
+            .unwrap()
+            .value = value;
+        unavailable.pipeline = List::from_items(counters);
+        unavailable.coverage.as_mut().unwrap().delivery = None;
+
+        let mut episodes = Episodes::default();
+        let now = Instant::now();
+        let mut sample = |s: &Status| attempted_warning(&mut episodes, s, now, true);
+        assert_eq!(sample(&unavailable), Some(Warning::Failure));
+        assert_eq!(sample(&unavailable), None);
+        let mut health = DeliveryHealth {
+            degraded: true,
+            episodes: 1,
+            losses: 1,
+            ..DeliveryHealth::default()
+        };
+        status.coverage.as_mut().unwrap().delivery = Some(health);
+        assert_eq!(sample(&status), None);
+        assert_eq!(sample(&unavailable), None);
+        health.episodes += 1;
+        health.losses += 1;
+        status.coverage.as_mut().unwrap().delivery = Some(health);
+        assert_eq!(sample(&status), Some(Warning::Failure));
+        assert_eq!(sample(&status), None);
+        health.degraded = false;
+        health.last_write_age_s = Some(0);
+        status.coverage.as_mut().unwrap().delivery = Some(health);
+        assert_eq!(sample(&status), Some(Warning::Recovered));
+        assert_eq!(sample(&status), None);
+    }
+}
+
+#[test]
+fn an_unsent_gap_waits_for_verified_delivery_to_retry() {
+    use syte_common::DeliveryHealth;
+
+    let mut status = fixture::healthy();
+    let mut episodes = Episodes::default();
+    let mut sample = |delivery, at, submit| {
+        status.coverage.as_mut().unwrap().delivery = delivery;
+        attempted_warning(&mut episodes, &status, at, submit)
+    };
+    let verified = Some(DeliveryHealth {
+        episodes: 1,
+        losses: 1,
+        last_write_age_s: Some(0),
+        ..DeliveryHealth::default()
+    });
+    let now = Instant::now();
+    let retry = now + crate::NOTICE_INTERVAL;
+    assert_eq!(sample(verified, now, false), Some(Warning::Gap));
+    assert_eq!(sample(verified, now + PROBE_GAP, true), None);
+    assert_eq!(sample(None, retry, true), None);
+    assert_eq!(sample(verified, retry, true), Some(Warning::Gap));
+    assert_eq!(sample(verified, retry, true), None);
+}
+
 #[test]
 fn delivery_warnings_retry_once_per_episode_and_need_verified_recovery() {
     use syte_common::DeliveryHealth;

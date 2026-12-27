@@ -839,6 +839,8 @@ impl CapHealth {
 struct Delivery {
     /// Odd while degraded; saturation leaves it degraded.
     generation: AtomicU64,
+    /// Concurrent failure publishers, bounded by the number of callers.
+    publishing: AtomicUsize,
     episodes: AtomicU64,
     reported: AtomicU64,
     losses: AtomicU64,
@@ -853,11 +855,21 @@ struct Delivery {
 }
 
 impl Delivery {
+    fn publish(&self, update: impl FnOnce()) {
+        self.publishing.fetch_add(1, Ordering::Relaxed);
+        update();
+        self.publishing.fetch_sub(1, Ordering::Release);
+    }
+
     fn failure(&self, lost: u64) {
+        self.publish(|| self.record_failure(lost));
+    }
+
+    fn record_failure(&self, lost: u64) {
         if lost != 0 {
             let _ = self
                 .losses
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                .try_update(Ordering::Release, Ordering::Relaxed, |n| {
                     Some(n.saturating_add(lost))
                 });
         }
@@ -877,10 +889,12 @@ impl Delivery {
             if total <= self.scan_drops.load(Ordering::Acquire) {
                 return;
             }
-            let seen = self.scan_drops.fetch_max(total, Ordering::AcqRel);
-            if total > seen {
-                self.failure(total - seen);
-            }
+            self.publish(|| {
+                let seen = self.scan_drops.fetch_max(total, Ordering::AcqRel);
+                if total > seen {
+                    self.record_failure(total - seen);
+                }
+            });
         }
     }
 
@@ -932,14 +946,30 @@ impl Delivery {
         }
     }
 
+    // Losses and budget pressure can precede the generation change; the
+    // episode follows it. Reject a partial publication or any transition
+    // across the read, including a complete failure and recovery.
+    fn begin_sample(&self) -> Option<u64> {
+        // Account for outstanding scan drops before starting the sample.
+        self.observe_scans();
+        let generation = self.generation.load(Ordering::Acquire);
+        (self.publishing.load(Ordering::Acquire) == 0).then_some(generation)
+    }
+
+    fn finish_sample(&self, generation: u64, sample: DeliveryHealth) -> Option<DeliveryHealth> {
+        let idle = self.publishing.load(Ordering::Acquire) == 0;
+        let current = self.generation.load(Ordering::Acquire);
+        (idle && generation == current).then_some(sample)
+    }
+
     fn snapshot(&self) -> DeliveryHealth {
         self.observe_scans();
         let last = self.last_write_ns.load(Ordering::Acquire);
         DeliveryHealth {
             degraded: self.generation.load(Ordering::Acquire) & 1 != 0,
             episodes: self.episodes.load(Ordering::Acquire),
-            losses: self.losses.load(Ordering::Relaxed),
-            retries: self.retries.load(Ordering::Relaxed),
+            losses: self.losses.load(Ordering::Acquire),
+            retries: self.retries.load(Ordering::Acquire),
             last_write_age_s: (last != 0).then(|| {
                 let age = Duration::from_nanos(boot_ns().saturating_sub(last));
                 u32::try_from(age.as_secs()).unwrap_or(u32::MAX)
@@ -2030,9 +2060,15 @@ impl AlertStats {
         !self.shared.unavailable
     }
 
-    /// Live, per-run evidence, even if SQLite did not open. No reads of
-    /// stored history can verify a write in this run.
-    pub fn delivery(&self) -> DeliveryHealth {
+    /// Live evidence for this run, even if SQLite did not open. Omit a
+    /// racing sample rather than inventing an episode or a recovery.
+    pub fn status_delivery(&self) -> Option<DeliveryHealth> {
+        let delivery = &self.shared.delivery;
+        let generation = delivery.begin_sample()?;
+        delivery.finish_sample(generation, self.delivery())
+    }
+
+    fn delivery(&self) -> DeliveryHealth {
         self.shared.delivery.snapshot()
     }
 
@@ -2060,7 +2096,7 @@ impl AlertStats {
 
     /// Whether the `alerts` thread panicked.
     pub fn failed(&self) -> bool {
-        self.shared.failed.load(Ordering::Relaxed)
+        self.shared.failed.load(Ordering::Acquire)
     }
 
     /// The counters of the `status` response, named `alerts.*`: the dedupe
@@ -2241,7 +2277,7 @@ fn retry_write<T>(
             thread::sleep(RETRY_DELAY);
             if allowed() {
                 retries += 1;
-                bump(&delivery.retries);
+                delivery.retries.fetch_add(1, Ordering::Release);
                 continue;
             }
         }
@@ -3017,7 +3053,15 @@ impl Worker {
     /// Queues the tracker's changes behind those waiting, writes them in
     /// order, reports the counters and plans the next expiry run.
     fn group(&mut self, changes: Vec<IncidentChange>) {
+        let queued_ns = (self.clock)().0.as_nanos();
+        let mut blocked = false;
         for change in &changes {
+            // One raise can close every open incident and add a link. Drain
+            // before eviction, but stop at the first retryable failure.
+            if !blocked && self.incidents_retry.len() == INCIDENT_RETRY_MAX {
+                self.write_incidents();
+                blocked = !self.incidents_retry.is_empty();
+            }
             if self.incidents_retry.len() == INCIDENT_RETRY_MAX {
                 self.incidents_retry.pop_front();
                 bump(&self.shared.incidents_record_lost);
@@ -3026,11 +3070,13 @@ impl Worker {
             self.incidents_retry.push_back(PendingIncident {
                 record: incident_record(&change.incident),
                 alert: change.alert,
-                queued_ns: (self.clock)().0.as_nanos(),
+                queued_ns,
                 attempts: 0,
             });
         }
-        self.write_incidents();
+        if !blocked {
+            self.write_incidents();
+        }
         let IncidentCounters {
             opened,
             joined,
@@ -3066,7 +3112,7 @@ impl Worker {
                 continue;
             }
             if change.attempts > 0 {
-                bump(&s.delivery.retries);
+                s.delivery.retries.fetch_add(1, Ordering::Release);
             }
             change.attempts += 1;
             match self.store.record_incident(&change.record, change.alert) {
@@ -3162,9 +3208,13 @@ impl Worker {
             self.prune_failing = false;
         }
         let over_budget = done.bytes > self.retention.max_bytes;
-        s.delivery.over_budget.store(over_budget, Ordering::Release);
         if over_budget {
-            s.delivery.failure(0);
+            s.delivery.publish(|| {
+                s.delivery.over_budget.store(true, Ordering::Release);
+                s.delivery.record_failure(0);
+            });
+        } else {
+            s.delivery.over_budget.store(false, Ordering::Release);
         }
         if done.capped > 0 && !self.capping {
             log::info!(
@@ -3403,7 +3453,7 @@ impl AlertService {
                         .unwrap_or("panic without a message");
                     log::error!("alerts thread panicked: {message}; alerts are no longer stored");
                     on_panic.delivery.failure(0);
-                    on_panic.failed.store(true, Ordering::Relaxed);
+                    on_panic.failed.store(true, Ordering::Release);
                 }
             })
             .map_err(StartError::Thread)?;

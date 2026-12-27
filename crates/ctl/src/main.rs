@@ -20,6 +20,7 @@ mod output;
 mod spawn;
 mod update;
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
@@ -1096,7 +1097,10 @@ fn alerts_list(options: &Options, params: &AlertsListParams, json: bool) -> Resu
     let limit = params.limit.unwrap_or(PageSize::MAX).get();
     let mut out = io::stdout().lock();
     let mut count: u32 = 0;
-    let mut last = None;
+    // Cursors are opaque. Each row must pass the previous position, but
+    // `end` may repeat the current one or advance past filtered changes.
+    let mut earlier = HashSet::new();
+    let mut last = params.since.clone();
     loop {
         let (raw, line) = match conn.next_item()?.ok_or_else(Failure::closed)? {
             (raw, Item::Message(line)) => (raw, line),
@@ -1126,6 +1130,13 @@ fn alerts_list(options: &Options, params: &AlertsListParams, json: bool) -> Resu
                         ),
                     ));
                 }
+                earlier.extend(last.take());
+                if earlier.contains(&item.cursor) {
+                    return Err(Failure::new(
+                        EXIT_PROTOCOL,
+                        "the agent repeated an alert list cursor".to_owned(),
+                    ));
+                }
                 let mut bytes = if json {
                     raw
                 } else {
@@ -1137,6 +1148,12 @@ fn alerts_list(options: &Options, params: &AlertsListParams, json: bool) -> Resu
             }
             Response::End(end) => {
                 answer_ended(&end.reason)?;
+                if end.cursor.as_ref().is_some_and(|c| earlier.contains(c)) {
+                    return Err(Failure::new(
+                        EXIT_PROTOCOL,
+                        "the agent ended the alert list at an earlier cursor".to_owned(),
+                    ));
+                }
                 if count == 0 && !json {
                     let what = if unacked {
                         "unacknowledged alerts"

@@ -363,7 +363,7 @@ impl StatusSource {
         let (config, health, mut coverage) = self.config.status_counters();
         pipeline.extend(config);
         pipeline.extend(alerts::status_counters(self.alerts.as_ref()));
-        coverage.delivery = self.alerts.as_ref().map(AlertStats::delivery);
+        coverage.delivery = self.alerts.as_ref().and_then(AlertStats::status_delivery);
         coverage.last_scan = last_scan;
         let last_scan_age_s = last_success
             .filter(|(generation, _)| *generation == coverage.generation)

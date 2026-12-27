@@ -424,6 +424,36 @@ fn coverage_distinguishes_zero_from_missing_or_ambiguous_counters() {
 }
 
 #[test]
+fn status_reports_active_rules_only_for_an_unambiguous_inventory() {
+    let mut status = fixture::healthy();
+    status.coverage = None;
+    let loaded = "rules.loaded";
+    let active = "rules.active";
+    let mut check = |counts: &[(&str, u64)], expected: &str| {
+        status.pipeline = List::from_items(counts.iter().map(|&(name, value)| Counter {
+            name: ident(name),
+            value,
+        }));
+        let summary = format!("behavior rules: report only; active={expected} overrides=");
+        assert!(output_status(&status).contains(&summary), "{counts:?}");
+    };
+    check(&[(loaded, 0)], "0");
+    check(&[(loaded, 0), (active, 0)], "0");
+    check(&[(loaded, 2), (active, 0)], "0");
+    check(&[(loaded, 2), (active, 1)], "1");
+    check(&[(active, 0)], "unknown");
+    check(&[(loaded, 2)], "unknown");
+    check(&[(loaded, 0), (active, 1)], "unknown");
+    check(&[(loaded, 1), (active, 2)], "unknown");
+    check(&[(loaded, 0), (loaded, 0)], "unknown");
+    check(&[(loaded, 0), (active, 0), (active, 0)], "unknown");
+    check(&[(loaded, 2), (active, 1), (active, 1)], "unknown");
+    let mut cut = vec![("queue.length", 0); syte_common::limits::STATUS_COUNTERS_MAX + 1];
+    cut[0] = (loaded, 0);
+    check(&cut, "unknown");
+}
+
+#[test]
 fn observations_show_optional_context_and_escape_unverified_package_names() {
     use syte_common::{FileId, ObservedExecutable, ObservedProcess};
 

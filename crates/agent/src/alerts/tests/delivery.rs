@@ -47,6 +47,116 @@ fn refused_updates_and_raises_share_an_episode_but_not_a_loss() {
 }
 
 #[test]
+fn a_new_episode_cannot_borrow_an_earlier_verified_write() {
+    let tmp = TempDir::new("delivery-snapshot");
+    let (mut worker, _forgotten) = worker(&tmp);
+    let stats = AlertStats {
+        shared: Arc::clone(&worker.shared),
+    };
+    let delivery = &stats.shared.delivery;
+    let first = health_event(&mut stamper(), 1);
+    store(&mut worker, &first);
+    let initial = stats.status_delivery().unwrap();
+    assert!(!initial.degraded && initial.last_write_age_s.is_some());
+
+    // Two readers start before the failure. One has already read the
+    // episode; the other sees the new one. Neither sample may be sent.
+    let generation = delivery.begin_sample().unwrap();
+    let earlier = stats.delivery();
+    delivery.failure(1);
+    assert!(delivery.finish_sample(generation, earlier).is_none());
+    let later = stats.delivery();
+    assert!(delivery.finish_sample(generation, later).is_none());
+    let failed = stats.status_delivery().unwrap();
+    assert!(failed.degraded && failed.last_write_age_s.is_some());
+    assert_eq!((failed.episodes, failed.losses), (1, 1));
+    worker.run(Request::Update(update(first.key(), 1)));
+    assert!(stats.status_delivery().unwrap().degraded);
+
+    let failing = delivery.begin_sample().unwrap();
+    worker.run(Request::Update(update(first.key(), 2)));
+    assert!(delivery.finish_sample(failing, failed).is_none());
+    assert!(delivery.finish_sample(generation, earlier).is_none());
+    assert_eq!(count_of(&state(&mut worker, first.key()).unwrap().alert), 2);
+    let recovered = stats.status_delivery().unwrap();
+    assert!(!recovered.degraded && recovered.last_write_age_s.is_some());
+    assert_eq!((recovered.episodes, recovered.losses), (1, 1));
+}
+
+#[test]
+fn partial_delivery_is_omitted_and_saturation_stays_degraded() {
+    let tmp = TempDir::new("delivery-publishing");
+    let (mut worker, _forgotten) = worker(&tmp);
+    let stats = AlertStats {
+        shared: Arc::clone(&worker.shared),
+    };
+    let delivery = &stats.shared.delivery;
+    let first = health_event(&mut stamper(), 1);
+    store(&mut worker, &first);
+
+    // Pause before the generation and then before the episode. Neither a
+    // second publisher nor a later write can finish the first publication.
+    let generation = delivery.begin_sample().unwrap();
+    delivery.publish(|| {
+        delivery.losses.store(u64::MAX, Ordering::Release);
+        let partial = stats.delivery();
+        assert!(delivery.finish_sample(generation, partial).is_none());
+        assert!(stats.status_delivery().is_none());
+        delivery.generation.store(1, Ordering::Release);
+        assert!(stats.status_delivery().is_none());
+        delivery.failure(0);
+        worker.run(Request::Update(update(first.key(), 2)));
+        assert!(stats.status_delivery().is_none());
+        delivery.episodes.fetch_add(1, Ordering::Release);
+    });
+    let complete = stats.status_delivery().unwrap();
+    assert!(!complete.degraded && complete.last_write_age_s.is_some());
+    assert_eq!((complete.episodes, complete.losses), (1, u64::MAX));
+
+    delivery.generation.store(u64::MAX - 1, Ordering::Release);
+    delivery.failure(1);
+    delivery.failure(1);
+    worker.run(Request::Update(update(first.key(), 3)));
+    assert_eq!(count_of(&state(&mut worker, first.key()).unwrap().alert), 3);
+    let saturated = stats.status_delivery().unwrap();
+    assert!(saturated.degraded);
+    assert_eq!((saturated.episodes, saturated.losses), (2, u64::MAX));
+}
+
+#[test]
+fn budget_pressure_cannot_be_sent_ahead_of_its_episode() {
+    let tmp = TempDir::new("delivery-budget-publication");
+    let (mut worker, _forgotten) = worker(&tmp);
+    let stats = AlertStats {
+        shared: Arc::clone(&worker.shared),
+    };
+    let delivery = &stats.shared.delivery;
+    let first = health_event(&mut stamper(), 1);
+    store(&mut worker, &first);
+    let generation = delivery.begin_sample().unwrap();
+    delivery.publish(|| {
+        delivery.over_budget.store(true, Ordering::Release);
+        let partial = stats.delivery();
+        assert!(delivery.finish_sample(generation, partial).is_none());
+        assert!(stats.status_delivery().is_none());
+        delivery.record_failure(0);
+    });
+    worker.retention.max_bytes = 1;
+    worker.prune();
+    let failed = stats.status_delivery().unwrap();
+    assert!(failed.over_budget && failed.degraded);
+    assert_eq!((failed.episodes, failed.losses), (1, 0));
+    worker.retention = limits();
+    worker.prune();
+    let measured = stats.status_delivery().unwrap();
+    assert!(!measured.over_budget && measured.degraded);
+    worker.run(Request::Update(update(first.key(), 2)));
+    let recovered = stats.status_delivery().unwrap();
+    assert!(!recovered.over_budget && !recovered.degraded);
+    assert_eq!(recovered.episodes, 1);
+}
+
+#[test]
 fn a_newer_loss_survives_a_commit_and_only_a_changed_alert_can_recover() {
     let tmp = TempDir::new("delivery-recovery");
     let (mut worker, _forgotten) = worker(&tmp);
@@ -222,6 +332,174 @@ fn retry_limits_bound_count_bytes_age_and_shutdown() {
     assert_eq!(health.episodes, 1);
     assert_eq!(health.last_write_age_s, None);
     assert_eq!(s.store_failed.load(Ordering::Relaxed), RETRY_MAX as u64 + 3);
+}
+
+#[test]
+fn all_idle_incidents_close_in_order_before_the_next_link() {
+    use syte_common::FileEvent;
+    use syte_engine::incident::{INCIDENT_IDLE, INCIDENTS_OPEN_MAX};
+
+    let tmp = TempDir::new("delivery-incident-batch");
+    let (mut path, _client, requests, stats) = detached();
+    let (mut worker, feedback) = worker_with(&tmp, Arc::clone(&path.shared));
+    worker.retention = retention(&StoreConfig::default());
+    path.forget = feedback;
+    let rule = write_rule();
+    let mut ids = stamper();
+    let mut raise = |worker: &mut Worker, pid, secs| {
+        let write = ids
+            .stamp(SensorEvent {
+                ts_mono_ns: mono(secs),
+                ts_wall: wall(secs),
+                proc: Some(ProcessRef::new(ProcessKey::new(pid, 1))),
+                payload: EventPayload::FileWriteClose(FileEvent {
+                    path: "/fixture".into(),
+                    id: None,
+                    meta: None,
+                }),
+            })
+            .unwrap();
+        let outcome = path.alerter().rule_match(&RuleMatch {
+            rule: &rule,
+            severity_override: None,
+            matched: RuleMatched::Single(&write),
+            context: Context::default(),
+        });
+        path.handle(outcome, vec![write], |event| ids.stamp(event));
+        let request = requests.try_recv().unwrap();
+        let Request::Store { alert, .. } = &request else {
+            panic!("expected a new alert");
+        };
+        let id = alert.key();
+        worker.run(request);
+        id
+    };
+
+    let limit = u32::try_from(INCIDENTS_OPEN_MAX).unwrap();
+    let n = u64::from(limit);
+    let opened: Vec<_> = (1..=limit).map(|pid| raise(&mut worker, pid, 1)).collect();
+    assert_eq!(worker.incidents.len(), INCIDENTS_OPEN_MAX);
+    assert_eq!(counter(&stats, "alerts.incidents_recorded"), n);
+    assert!(worker.incidents_retry.is_empty());
+
+    // The next raise reaches the idle boundary before the periodic check.
+    let due = 1 + INCIDENT_IDLE.as_secs();
+    let next = raise(&mut worker, limit + 1, due);
+    assert_eq!(counter(&stats, "alerts.stored"), n + 1);
+    assert_eq!(counter(&stats, "alerts.incidents_closed"), n);
+    assert_eq!(counter(&stats, "alerts.incidents_open"), 1);
+    assert_eq!(counter(&stats, "alerts.incidents_overflow"), 0);
+    assert_eq!(counter(&stats, "alerts.incidents_record_failed"), 0);
+    assert!(worker.incidents_retry.is_empty());
+
+    let health = stats.delivery();
+    let recorded = counter(&stats, "alerts.incidents_recorded");
+    let lost = counter(&stats, "alerts.incidents_record_lost");
+    let current = incident(&worker, next);
+    assert_eq!(current.alerts, [next]);
+    assert!(current.incident.closed.is_none());
+    let stored = worker.store.get_alert(next).unwrap().unwrap();
+    let mut position = stored.alert.changed.get();
+    for id in opened {
+        let row = incident(&worker, id);
+        assert_eq!(row.alerts, [id]);
+        let close = row.incident.closed.unwrap_or_else(|| {
+            panic!("missing idle close: recorded={recorded}, lost={lost}, {health:?}")
+        });
+        assert_eq!((close.at, close.reason.as_str()), (wall(due), "idle"));
+        position += 1;
+        assert_eq!(row.changed.get(), position);
+    }
+    assert_eq!(current.changed.get(), position + 1);
+    assert_eq!(recorded, 2 * n + 1);
+    assert_eq!(lost, 0);
+    assert_eq!((health.losses, health.retries, health.episodes), (0, 0, 0));
+    assert!(!health.degraded && !health.over_budget);
+}
+
+#[test]
+fn only_a_blocked_full_incident_queue_loses_its_oldest_link() {
+    let tmp = TempDir::new("delivery-incident-backlog");
+    let dir = tmp.path().join("state");
+    let (mut worker, _forgotten) = worker(&tmp);
+    let Some(refusing) = read_only(&dir, || Store::open(&dir).unwrap()) else {
+        return;
+    };
+    let mut writable = std::mem::replace(&mut worker.store, refusing);
+    let s = Arc::clone(&worker.shared);
+    worker.clock = || (MonoTime::from_nanos(1), wall(0));
+    let mut ids = stamper();
+    let mut event = test_support::event(Priority::Alert, 1);
+    event.proc = None; // Independent alerts, one link per raise.
+    let limit = u64::try_from(INCIDENT_RETRY_MAX).unwrap();
+
+    // Only the incident connection refuses writes. The alert commit must
+    // not clear the failure that followed it, even on the very first raise.
+    for n in 0..=limit {
+        let alert = ids.stamp(event.clone()).unwrap();
+        let generation = s.delivery.before_write();
+        writable.store_alert(&alert, &[]).unwrap();
+        let changes = worker.incidents.raised(&alert);
+        assert_eq!(changes.len(), 1);
+        worker.group(changes);
+        s.delivery.committed(generation);
+        let health = s.delivery.snapshot();
+        assert!(health.degraded);
+        assert_eq!(health.episodes, 1);
+        assert_eq!(health.retries, n);
+        assert_eq!(health.losses, u64::from(n == limit));
+    }
+    assert_eq!(worker.incidents_retry.len(), INCIDENT_RETRY_MAX);
+    assert_eq!(s.incidents_record_failed.load(Ordering::Relaxed), limit + 1);
+    assert_eq!(s.incidents_record_lost.load(Ordering::Relaxed), 1);
+    assert_eq!(s.incidents_recorded.load(Ordering::Relaxed), 0);
+
+    // One nanosecond before expiry, the next raise must drain all the
+    // survivors in FIFO order before linking itself, without another loss.
+    worker.store = writable;
+    worker.clock = || (mono(INCIDENT_RETRY_AGE.as_secs()), wall(300));
+    let next = ids.stamp(event).unwrap();
+    store(&mut worker, &next);
+    assert!(worker.incidents_retry.is_empty());
+    assert!(worker.store.get_alert(key(0)).unwrap().is_some());
+    assert!(worker.store.get_incident(key(0)).unwrap().is_none());
+    let stored = worker.store.get_alert(next.key()).unwrap().unwrap();
+    for n in 1..=limit + 1 {
+        let row = incident(&worker, key(n));
+        assert_eq!(row.alerts, [key(n)]);
+        assert_eq!(row.changed.get(), stored.alert.changed.get() + n);
+    }
+    assert_eq!(s.incidents_recorded.load(Ordering::Relaxed), limit + 1);
+    let health = s.delivery.snapshot();
+    assert!(!health.degraded);
+    assert_eq!((health.losses, health.retries), (1, limit));
+}
+
+#[test]
+fn an_incident_expiring_during_an_alert_write_prevents_recovery() {
+    let tmp = TempDir::new("delivery-incident-expiry");
+    let (mut worker, _forgotten) = worker(&tmp);
+    let mut ids = stamper();
+    let first = write_alert(&mut ids, 1);
+    worker.store.store_alert(&first, &[]).unwrap();
+    let change = worker.incidents.raised(&first)[0];
+    worker.incidents_retry.push_back(PendingIncident {
+        record: incident_record(&change.incident),
+        alert: change.alert,
+        queued_ns: 0,
+        attempts: 1,
+    });
+    worker.shared.delivery.failure(0);
+    worker.clock = || (mono(INCIDENT_RETRY_AGE.as_secs()), wall(300));
+    let second = write_alert(&mut ids, 2);
+    store(&mut worker, &second);
+    assert!(worker.incidents_retry.is_empty());
+    assert_eq!(incident(&worker, first.key()).alerts, [second.key()]);
+    let health = worker.shared.delivery.snapshot();
+    assert!(health.degraded && health.last_write_age_s.is_some());
+    assert_eq!((health.losses, health.retries, health.episodes), (1, 0, 1));
+    worker.run(Request::Update(update(second.key(), 2)));
+    assert!(!worker.shared.delivery.snapshot().degraded);
 }
 
 #[test]

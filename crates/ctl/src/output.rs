@@ -852,10 +852,19 @@ fn coverage(status: &Status, prefix: &str, fields: &str) -> String {
 }
 
 fn coverage_report(out: &mut String, status: &Status) {
+    let loaded = counter(&status.pipeline, "rules.loaded");
+    let counters = status.pipeline.items();
+    let name = "rules.active";
+    let active = match (loaded, counter(&status.pipeline, name)) {
+        // Empty sets omit the counter. A duplicate also reads as None.
+        (Some(0), None) if !counters.iter().any(|c| c.name.as_str() == name) => Some(0),
+        (Some(total), Some(n)) if n <= total => Some(n),
+        _ => None,
+    };
     let _ = writeln!(
         out,
         "\nbehavior rules: report only; active={} overrides={} (see `rules list` for effective modes)",
-        reported(counter(&status.pipeline, "rules.active")),
+        reported(active),
         reported(counter(&status.pipeline, "rules.overrides"))
     );
     out.push_str("  off is a rule default, not a collection switch; pre-exec arming is separate\n");

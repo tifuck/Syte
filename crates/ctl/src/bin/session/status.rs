@@ -509,15 +509,16 @@ impl Warning {
 struct Episodes {
     boot: Option<BootId>,
     number: u64,
-    // None outside an episode; otherwise whether the warning was submitted.
-    warned: Option<bool>,
+    // Gap and Recovered require a verified sample, even on retry.
+    pending: Option<Warning>,
+    // Independent counters can reveal an outage before its number is visible.
+    unnumbered: bool,
     retry: Option<Instant>,
 }
 
 impl Episodes {
     fn observe(&mut self, status: &Status, now: Instant, submit: impl FnOnce(Warning) -> bool) {
         let delivery = status.coverage.as_ref().and_then(|c| c.delivery);
-        let number = delivery.map_or(0, |d| d.episodes);
         if self.boot != Some(status.boot_id) {
             // A write in a new boot says nothing about an earlier failure.
             *self = Self {
@@ -526,33 +527,38 @@ impl Episodes {
             };
         }
         // A whole failure and recovery may predate the first login probe.
-        if number > self.number {
-            self.number = number;
-            self.warned = Some(false);
+        if let Some(d) = delivery {
+            if d.episodes > self.number && !self.unnumbered {
+                self.pending = Some(Warning::Failure);
+            }
+            self.number = self.number.max(d.episodes);
+            self.unnumbered = false;
         }
         let store = counter(status, "alerts.store_available");
         let failed = counter(status, "alerts.failed");
         let down = store == Some(0)
             || failed == Some(1)
             || delivery.is_some_and(|d| d.degraded || d.over_budget);
-        if down {
-            self.warned.get_or_insert(false);
+        if down && matches!(self.pending, None | Some(Warning::Gap)) {
+            self.pending = Some(Warning::Failure);
+            self.unnumbered = delivery.is_none();
         }
         let verified = !down
             && store == Some(1)
             && failed == Some(0)
             && delivery.is_some_and(|d| d.episodes == self.number && d.last_write_age_s.is_some());
-        let notice = match (self.warned, verified) {
-            (Some(false), false) => Warning::Failure,
-            (Some(false), true) => Warning::Gap,
-            (Some(true), true) => Warning::Recovered,
+        if verified && self.pending == Some(Warning::Failure) {
+            self.pending = Some(Warning::Gap);
+        }
+        let notice = match self.pending {
+            Some(notice) if verified || notice == Warning::Failure => notice,
             _ => return,
         };
         if self.retry.is_some_and(|until| now < until) {
             return;
         }
         if submit(notice) {
-            self.warned = (!verified).then_some(true);
+            self.pending = (!verified).then_some(Warning::Recovered);
             self.retry = None;
         } else {
             eprintln!("syte-session: delivery health notification failed; retrying");
