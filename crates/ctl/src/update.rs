@@ -14,27 +14,28 @@
 //! architecture and channel. `apply` then fetches one bundle, checks its
 //! exact size and SHA-256 before unpacking it, checks the bundle's own
 //! `release.manifest` against the signed one and runs the bundle's
-//! `install.sh`, which replaces the installation as one transaction and
-//! rolls back on a failed start.
+//! `install.sh`. Manifest verification does not establish activation,
+//! rollback or service health.
 
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rustix::fs::{AtFlags, Dir, Mode, OFlags, openat, renameat, unlinkat};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use syte_common::update::{
     ARCHIVE_MAX_BYTES, Arch, Assessment, Asset, Channel, MANIFEST_MAX_BYTES, Manifest,
-    SIGNATURE_MAX_BYTES, UpdateError, Version, trusted_keys, verify_manifest,
+    SIGNATURE_MAX_BYTES, UpdateError, Version, public_error, trusted_keys, verify_manifest,
 };
 use syte_common::{CONFIG_PATH, Config, WallTime};
 use syte_trusted_files::config_file;
 
 use crate::conn::Failure;
-use crate::output::escape;
 use crate::{EXIT_CONFIG_INVALID, EXIT_CONFIG_UNREADABLE, EXIT_ERROR, EXIT_OK, spawn};
 
 /// The signed release manifest, an asset of every release.
@@ -56,9 +57,13 @@ const PATH_ENV: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 /// Most bytes of the status file and of a bundle's `release.manifest`.
 const STATUS_MAX_BYTES: u64 = 64 << 10;
 const BUNDLE_MANIFEST_MAX_BYTES: u64 = 1 << 20;
-/// Most bytes of `install.sh` output shown after a failure.
-const LOG_TAIL_BYTES: usize = 16 << 10;
-/// Most bytes of the error text kept in the status.
+const DOWNLOAD_FAILED: &str = "update download failed";
+const INSTALL_FAILED: &str =
+    "update installation failed; check installed version and service state";
+const METADATA_FAILED: &str = "cannot read installation metadata";
+const UNPACK_FAILED: &str = "cannot unpack the bundle";
+const BUNDLE_MISMATCH: &str = "bundle does not match the signed manifest";
+/// Most bytes of an error accepted from a legacy record.
 const ERROR_MAX_BYTES: usize = 512;
 const SMALL_TIMEOUT: Duration = Duration::from_secs(60);
 const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -119,7 +124,9 @@ impl Status {
         let version = |v: &str| v.parse::<Version>().is_ok();
         version(&self.current_version)
             && self.latest_version.as_deref().is_none_or(version)
-            && (self.verified || (self.latest_version.is_none() && !self.update_available))
+            && self.verified == self.latest_version.is_some()
+            && (!self.verified || self.checked_at.is_some())
+            && (!self.update_available || self.verified)
             && Channel::from_name(&self.channel).is_ok()
             && self.checked_at.as_deref().is_none_or(|t| {
                 t.len() == 20
@@ -141,43 +148,43 @@ fn installed_version(paths: &Paths) -> Result<Version, Failure> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return env!("CARGO_PKG_VERSION")
                 .parse()
-                .map_err(|_| Failure::new(EXIT_ERROR, "this build has no release version".into()));
+                .map_err(|_| fail("cannot read installed version"));
         }
-        Err(e) => return Err(fail(format!("{}: {e}", show(&receipt)))),
+        Err(_) => return Err(fail("cannot read installed version")),
     };
     let line = String::from_utf8_lossy(&first);
     line.split_whitespace()
         .next()
         .and_then(|v| v.parse().ok())
-        .ok_or_else(|| fail(format!("{}: no release version", show(&receipt))))
+        .ok_or_else(|| fail("cannot read installed version"))
 }
 
-/// The installation mode recorded in the receipt: `true` for desktop.
-fn installed_desktop(paths: &Paths) -> Result<bool, Failure> {
-    let receipt = paths.under_root(RECEIPT);
-    let bytes = read_bounded(&receipt, 4096).map_err(|e| {
-        fail(format!(
-            "{}: {e}; update apply replaces a portable installation, install one first",
-            show(&receipt)
-        ))
-    })?;
-    let line = String::from_utf8_lossy(&bytes);
-    match line.split_whitespace().nth(1) {
-        Some("cli") => Ok(false),
-        Some("desktop" | "desktop-userns") => Ok(true),
-        _ => Err(fail(format!(
-            "{}: unknown installation mode",
-            show(&receipt)
-        ))),
+/// A portable install needs both fields from the same complete receipt
+/// header. Never substitute the running CLI's build version on this path.
+fn installed_receipt(paths: &Paths) -> Option<(Version, bool)> {
+    let bytes = read_bounded(&paths.under_root(RECEIPT), 4096).ok()?;
+    let (header, _) = std::str::from_utf8(&bytes).ok()?.split_once('\n')?;
+    let (version, rest) = header.split_once(' ')?;
+    let (mode, boot) = rest.split_once(' ')?;
+    let desktop = match mode {
+        "cli" => false,
+        "desktop" | "desktop-userns" => true,
+        _ => return None,
+    };
+    let (inode, birth) = boot.split_once(':')?;
+    if inode.is_empty()
+        || !inode.bytes().all(|b| b.is_ascii_digit())
+        || birth.trim().is_empty()
+        || birth == "-"
+        || birth.chars().any(char::is_control)
+    {
+        return None;
     }
+    Some((version.parse().ok()?, desktop))
 }
 
-fn fail(message: String) -> Failure {
-    Failure::new(EXIT_ERROR, message)
-}
-
-fn show(path: &Path) -> String {
-    escape(&path.to_string_lossy())
+fn fail(message: &'static str) -> Failure {
+    Failure::new(EXIT_ERROR, message.to_owned())
 }
 
 /// Reads at most `max` bytes of a regular file, not through a symlink.
@@ -192,7 +199,7 @@ fn read_bounded(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(max + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
-        return Err(io::Error::other(format!("larger than {max} bytes")));
+        return Err(io::Error::other("file too large"));
     }
     Ok(bytes)
 }
@@ -201,16 +208,13 @@ fn load_config(paths: &Paths) -> Result<Config, Failure> {
     let path = paths.config.as_deref().unwrap_or(Path::new(CONFIG_PATH));
     match config_file::load(path, paths.config.is_some()) {
         Ok((config, _)) => Ok(config),
-        Err(e @ config_file::LoadError::Io(..)) => Err(Failure::new(
+        Err(config_file::LoadError::Io(..)) => Err(Failure::new(
             EXIT_CONFIG_UNREADABLE,
-            format!(
-                "configuration refused: {}; agent.toml is root-only (0600): run as root",
-                escape(&e.to_string())
-            ),
+            "configuration refused: cannot read update configuration; run as root".into(),
         )),
-        Err(e) => Err(Failure::new(
+        Err(_) => Err(Failure::new(
             EXIT_CONFIG_INVALID,
-            format!("configuration refused: {}", escape(&e.to_string())),
+            "configuration refused: invalid or unsafe update configuration".into(),
         )),
     }
 }
@@ -271,10 +275,10 @@ impl TempDir {
             match DirBuilder::new().mode(0o700).create(&path) {
                 Ok(()) => return Ok(Self(path)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(fail(format!("cannot create a private directory: {e}"))),
+                Err(_) => break,
             }
         }
-        Err(fail("cannot create a private directory".to_owned()))
+        Err(fail("cannot create a private directory"))
     }
 }
 
@@ -293,30 +297,23 @@ fn run(
     env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     timeout: Duration,
     watch: Option<(&Path, u64)>,
-) -> Result<Option<i32>, Failure> {
-    let mut child = spawn::spawn(OsStr::new(program), args, env, None)
-        .map_err(|e| fail(format!("cannot start {program}: {e}")))?;
+) -> bool {
+    let Ok(mut child) = spawn::spawn(OsStr::new(program), args, env, None) else {
+        return false;
+    };
     let deadline = Instant::now() + timeout;
     loop {
-        let status = child
-            .try_wait()
-            .map_err(|e| fail(format!("{program}: {e}")))?;
-        if let Some(status) = status {
-            return Ok(status.code());
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {}
+            Err(_) => return false,
         }
         let too_big = watch
             .is_some_and(|(path, limit)| fs::symlink_metadata(path).is_ok_and(|m| m.len() > limit));
         if too_big || Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(fail(if too_big {
-                format!("{program}: download larger than expected; stopped")
-            } else {
-                format!(
-                    "{program}: no result within {} s; stopped",
-                    timeout.as_secs()
-                )
-            }));
+            return false;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -365,19 +362,16 @@ fn fetch(url: &str, out: &Path, max: u64, timeout: Duration) -> Result<Vec<u8>, 
             env.push((name.into(), value));
         }
     }
-    let shown = escape(url);
-    match run(
+    if !run(
         CURL,
         &args,
         env,
         timeout + Duration::from_secs(10),
         Some((out, max)),
-    )? {
-        Some(0) => {}
-        Some(code) => return Err(fail(format!("cannot download {shown} (curl exit {code})"))),
-        None => return Err(fail(format!("cannot download {shown} (curl killed)"))),
+    ) {
+        return Err(fail(DOWNLOAD_FAILED));
     }
-    read_bounded(out, max).map_err(|e| fail(format!("{shown}: {e}")))
+    read_bounded(out, max).map_err(|_| fail(DOWNLOAD_FAILED))
 }
 
 /// A verified manifest, or why there is none.
@@ -388,14 +382,12 @@ struct Checked {
     assessment: Result<Assessment, UpdateError>,
 }
 
-/// Fetches and verifies the latest manifest. Download and configuration
-/// failures are `Err`; verification and policy failures are in
-/// [`Checked`].
-fn check_release(config: &Config, paths: &Paths, dir: &Path) -> Result<Checked, Failure> {
+/// Fetches and verifies the latest manifest. Download failures are `Err`;
+/// verification and policy failures are in [`Checked`].
+fn check_release(config: &Config, installed: Version, dir: &Path) -> Result<Checked, Failure> {
     let updates = config.updates();
-    let installed = installed_version(paths)?;
     let channel = updates.channel;
-    let arch = Arch::current().ok_or_else(|| fail("unsupported architecture".to_owned()))?;
+    let arch = Arch::current().ok_or_else(|| fail("unsupported architecture"))?;
     let keys = trusted_keys(updates.public_keys.keys());
     let source = Source::of(config);
     let manifest = fetch(
@@ -432,20 +424,18 @@ fn now() -> String {
     format!("{}Z", text.get(..19).unwrap_or(&text))
 }
 
-fn bounded_error(message: &str) -> String {
-    let mut text: String = message
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    if text.len() > ERROR_MAX_BYTES {
-        let mut cut = ERROR_MAX_BYTES - '…'.len_utf8();
-        while !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        text.truncate(cut);
-        text.push('…');
-    }
-    text
+fn release_error(error: &UpdateError) -> &'static str {
+    public_error(match error {
+        UpdateError::NoKeys
+        | UpdateError::SignatureTooLarge
+        | UpdateError::SignatureMalformed
+        | UpdateError::BadSignature => "signature verification failed",
+        UpdateError::ManifestTooLarge | UpdateError::Malformed(_) => "invalid release manifest",
+        UpdateError::ArchMismatch { .. } => "unsupported architecture",
+        UpdateError::ChannelMismatch { .. } => "release channel mismatch",
+        UpdateError::Downgrade { .. } => "downgrade refused",
+        UpdateError::TooOld { .. } => "installed version too old; upgrade by hand",
+    })
 }
 
 impl Status {
@@ -462,47 +452,75 @@ impl Status {
                 .assessment
                 .as_ref()
                 .err()
-                .map(|e| bounded_error(&e.to_string())),
+                .map(|e| release_error(e).to_owned()),
         }
     }
 
-    fn failed(installed: Option<Version>, channel: Channel, error: &str) -> Self {
+    fn failed(installed: Version, channel: Channel, error: &str) -> Self {
         Self {
-            current_version: installed
-                .map_or_else(|| env!("CARGO_PKG_VERSION").to_owned(), |v| v.to_string()),
+            current_version: installed.to_string(),
             latest_version: None,
             update_available: false,
             verified: false,
             channel: channel.to_string(),
             checked_at: Some(now()),
-            error: Some(bounded_error(error)),
+            error: Some(public_error(error).to_owned()),
         }
     }
 
-    fn text(&self) -> String {
+    // A verified manifest does not establish which version is installed.
+    fn refresh_version(&mut self, installed: Version) {
+        let latest = self.latest_version.as_deref().and_then(|v| v.parse().ok());
+        self.update_available &= latest.is_some_and(|v: Version| v > installed);
+        self.current_version = installed.to_string();
+    }
+
+    fn text(&self, last_observed: bool) -> String {
+        let version = if last_observed {
+            format!(
+                "last observed     {} (no current receipt confirmation)",
+                self.current_version
+            )
+        } else {
+            format!("current version   {}", self.current_version)
+        };
         let latest = match (&self.latest_version, self.verified) {
-            (Some(v), true) => format!("{v} (signature verified)"),
+            (Some(v), true) => format!("{v} (recorded manifest signature verified)"),
             _ => "unknown".to_owned(),
         };
         let mut out = format!(
-            "current version   {}\nlatest version    {latest}\nupdate available  {}\nchannel           {}\nchecked at        {}\n",
-            self.current_version,
+            "{version}\nlatest version    {latest}\nupdate available  {}\nchannel           {}\nchecked at        {}\n",
             if self.update_available { "yes" } else { "no" },
             self.channel,
             self.checked_at.as_deref().unwrap_or("never"),
         );
         if let Some(error) = &self.error {
-            out.push_str(&format!("error             {}\n", escape(error)));
+            out.push_str(&format!("error             {error}\n"));
         }
         out
     }
 }
 
-/// Writes the status file: a temporary file in its directory, `0644`,
-/// renamed into place. The directory is created `0755` if missing, and
-/// must be ours and not writable by others. Its mode is set to `0755`
-/// whatever the umask, or an earlier run's umask, left, so that unprivileged
-/// readers (`update status`, the desktop) can reach the file.
+/// A restrictive umask may be repaired only if that will expose nothing
+/// but the new record. Even a stale temporary file can hold old diagnostics.
+fn only_status(dir: &File, name: &OsStr) -> io::Result<bool> {
+    let mut found = false;
+    for entry in Dir::new(OwnedFd::from(dir.try_clone()?))? {
+        let entry = entry?;
+        let item = entry.file_name();
+        if item == c"." || item == c".." {
+            continue;
+        }
+        if found || item.to_bytes() != name.as_encoded_bytes() {
+            return Ok(false);
+        }
+        found = true;
+    }
+    Ok(found)
+}
+
+/// Publish a `0644` status by rename in a directory owned by us and
+/// closed to other writers. Never widen access to unrelated entries.
 fn save_status(path: &Path, status: &Status) -> io::Result<()> {
     let dir = path
         .parent()
@@ -532,69 +550,80 @@ fn save_status(path: &Path, status: &Status) -> io::Result<()> {
             "status directory changed while it was checked",
         ));
     }
-    if opened.mode() & 0o7777 != 0o755 {
-        handle.set_permissions(fs::Permissions::from_mode(0o755))?;
-    }
     let mut text = serde_json::to_string(status).map_err(io::Error::other)?;
     text.push('\n');
-    let tmp = dir.join(format!(".status-{}.tmp", std::process::id()));
-    let written = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)?;
+    // Replace the legacy record in the same directory we will make readable.
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let tmp = format!(".status-{}.tmp", std::process::id());
+    let tmp = tmp.as_str();
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut file = File::from(openat(&handle, tmp, flags, Mode::from_raw_mode(0o644))?);
+    let written = (|| -> io::Result<()> {
         file.set_permissions(fs::Permissions::from_mode(0o644))?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
-        fs::rename(&tmp, path)
+        renameat(&handle, tmp, &handle, name)?;
+        Ok(())
     })();
     if written.is_err() {
-        let _ = fs::remove_file(&tmp);
+        let _ = unlinkat(&handle, tmp, AtFlags::empty());
     }
     written?;
+    if opened.mode() & 0o7777 != 0o755
+        && opened.mode() & 0o7700 == 0o700
+        && only_status(&handle, name)?
+        && file.metadata()?.nlink() == 1
+    {
+        handle.set_permissions(fs::Permissions::from_mode(0o755))?;
+    }
     handle.sync_all()
 }
 
 fn record(paths: &Paths, status: &Status) {
-    let path = paths.status();
-    if let Err(e) = save_status(&path, status) {
-        eprintln!(
-            "syte-ctl: status not saved to {}: {}",
-            show(&path),
-            escape(&e.to_string())
-        );
+    if save_status(&paths.status(), status).is_err() {
+        eprintln!("syte-ctl: update status not saved");
     }
 }
 
-fn print_status(status: &Status, json: bool) -> Result<(), Failure> {
+fn print_status(status: &Status, json: bool, last_observed: bool) -> Result<(), Failure> {
     let text = if json {
-        let mut text = serde_json::to_string(status)
-            .map_err(|e| fail(format!("cannot encode the status: {e}")))?;
+        let mut text =
+            serde_json::to_string(status).map_err(|_| fail("cannot write update status"))?;
         text.push('\n');
         text
     } else {
-        status.text()
+        status.text(last_observed)
     };
-    crate::print(&text).map(|_| ())
+    crate::print(&text).map(|_| ()).map_err(|failure| {
+        if failure.message.is_empty() {
+            failure // A closed pipe ends quietly.
+        } else {
+            fail("cannot write update status")
+        }
+    })
+}
+
+fn recorded_check(
+    config: &Config,
+    paths: &Paths,
+    installed: Version,
+    dir: &Path,
+) -> Result<(Checked, Status), Failure> {
+    let checked = check_release(config, installed, dir).inspect_err(|failure| {
+        let status = Status::failed(installed, config.updates().channel, &failure.message);
+        record(paths, &status);
+    })?;
+    let status = Status::of(&checked);
+    record(paths, &status);
+    Ok((checked, status))
 }
 
 /// `update check`.
 pub fn check(paths: &Paths, json: bool) -> Result<u8, Failure> {
     let config = load_config(paths)?;
     let dir = TempDir::new()?;
-    let status = match check_release(&config, paths, &dir.0) {
-        Ok(checked) => Status::of(&checked),
-        Err(failure) => {
-            let installed = installed_version(paths).ok();
-            let status = Status::failed(installed, config.updates().channel, &failure.message);
-            record(paths, &status);
-            return Err(failure);
-        }
-    };
-    record(paths, &status);
-    print_status(&status, json)?;
+    let (_, status) = recorded_check(&config, paths, installed_version(paths)?, &dir.0)?;
+    print_status(&status, json, false)?;
     Ok(if status.error.is_some() {
         EXIT_ERROR
     } else {
@@ -604,32 +633,45 @@ pub fn check(paths: &Paths, json: bool) -> Result<u8, Failure> {
 
 /// `update status`: the recorded status, or "never checked".
 pub fn status(paths: &Paths, json: bool) -> Result<u8, Failure> {
-    let path = paths.status();
-    let installed = installed_version(paths)?;
-    let mut status = match read_bounded(&path, STATUS_MAX_BYTES) {
-        Ok(bytes) => serde_json::from_slice::<Status>(&bytes)
-            .ok()
-            .filter(Status::valid)
-            .ok_or_else(|| fail(format!("{}: not a valid update status", show(&path))))?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Status {
-            current_version: installed.to_string(),
-            latest_version: None,
-            update_available: false,
-            verified: false,
-            channel: Channel::default().to_string(),
-            checked_at: None,
-            error: None,
-        },
-        Err(e) => return Err(fail(format!("{}: {e}", show(&path)))),
+    let mut last_observed = false;
+    let status = match read_bounded(&paths.status(), STATUS_MAX_BYTES) {
+        Ok(bytes) => {
+            let mut saved = serde_json::from_slice::<Status>(&bytes)
+                .ok()
+                .filter(Status::valid)
+                .ok_or_else(|| fail("not a valid update status"))?;
+            saved.error = saved.error.as_deref().map(|e| public_error(e).to_owned());
+            // A failed install may leave no complete receipt. Keep the last observed
+            // version rather than reporting the CLI build as an installed update.
+            let observed = if saved.error.as_deref() == Some(INSTALL_FAILED) {
+                installed_receipt(paths).map(|(version, _)| version)
+            } else {
+                Some(installed_version(paths)?)
+            };
+            if let Some(version) = observed {
+                saved.refresh_version(version);
+            } else {
+                last_observed = true;
+            }
+            saved
+        }
+        Err(error) => {
+            let installed = installed_version(paths)?;
+            if error.kind() != io::ErrorKind::NotFound {
+                return Err(fail("cannot read update status"));
+            }
+            Status {
+                current_version: installed.to_string(),
+                latest_version: None,
+                update_available: false,
+                verified: false,
+                channel: Channel::default().to_string(),
+                checked_at: None,
+                error: None,
+            }
+        }
     };
-    // An install since the check: the recorded release may be installed.
-    let latest = status
-        .latest_version
-        .as_deref()
-        .and_then(|v| v.parse().ok());
-    status.update_available &= latest.is_some_and(|v: Version| v > installed);
-    status.current_version = installed.to_string();
-    print_status(&status, json)?;
+    print_status(&status, json, last_observed)?;
     Ok(EXIT_OK)
 }
 
@@ -667,19 +709,17 @@ fn unpack(
         ARCHIVE_TIMEOUT,
     )
     .map(drop)?;
-    let (digest, size) =
-        sha256_file(&archive).map_err(|e| fail(format!("cannot read the archive: {e}")))?;
+    let (digest, size) = sha256_file(&archive).map_err(|_| fail(UNPACK_FAILED))?;
     if size != asset.size || digest != asset.sha256.to_string() {
-        return Err(fail(format!(
-            "{}: size or SHA-256 differs from the signed manifest; not unpacked",
-            escape(&asset.archive)
-        )));
+        return Err(fail(
+            "size or SHA-256 differs from the signed manifest; not unpacked",
+        ));
     }
     let out = dir.join("bundle");
     DirBuilder::new()
         .mode(0o700)
         .create(&out)
-        .map_err(|e| fail(format!("cannot create a private directory: {e}")))?;
+        .map_err(|_| fail(UNPACK_FAILED))?;
     let args: Vec<String> = [
         "--extract",
         "--gzip",
@@ -699,27 +739,24 @@ fn unpack(
         ("PATH".into(), PATH_ENV.into()),
         ("LC_ALL".into(), "C".into()),
     ];
-    if run(TAR, &args, env, TAR_TIMEOUT, None)? != Some(0) {
-        return Err(fail("cannot unpack the bundle".to_owned()));
+    if !run(TAR, &args, env, TAR_TIMEOUT, None) {
+        return Err(fail(UNPACK_FAILED));
     }
     let name = asset
         .archive
         .strip_suffix(".tar.gz")
-        .ok_or_else(|| fail("unexpected archive name".to_owned()))?;
+        .ok_or_else(|| fail(BUNDLE_MISMATCH))?;
     let entries: Vec<_> = fs::read_dir(&out)
         .and_then(|d| d.collect::<io::Result<Vec<_>>>())
-        .map_err(|e| fail(format!("cannot read the bundle: {e}")))?;
+        .map_err(|_| fail(UNPACK_FAILED))?;
     let bundle = out.join(name);
     let is_dir = fs::symlink_metadata(&bundle).is_ok_and(|m| m.is_dir());
     if entries.len() != 1 || !is_dir {
-        return Err(fail(format!(
-            "the bundle does not hold exactly the directory {}",
-            escape(name)
-        )));
+        return Err(fail(BUNDLE_MISMATCH));
     }
     let release = bundle.join("release.manifest");
-    let text = read_bounded(&release, BUNDLE_MANIFEST_MAX_BYTES)
-        .map_err(|e| fail(format!("bundle release.manifest: {e}")))?;
+    let text =
+        read_bounded(&release, BUNDLE_MANIFEST_MAX_BYTES).map_err(|_| fail(BUNDLE_MISMATCH))?;
     let first = text.split(|&b| b == b'\n').next().unwrap_or_default();
     let fields: Vec<&[u8]> = first.split(|&b| b == b' ').collect();
     let version = manifest.version.to_string();
@@ -730,21 +767,16 @@ fn unpack(
         manifest.arch.as_str().as_bytes(),
     ];
     if fields.len() != 6 || fields[..3] != expected[..] || fields[5] != sensor.as_bytes() {
-        return Err(fail(
-            "the bundle's release.manifest does not match the signed version, architecture \
-             or exec-sensor digest"
-                .to_owned(),
-        ));
+        return Err(fail(BUNDLE_MISMATCH));
     }
-    let (digest, _) =
-        sha256_file(&release).map_err(|e| fail(format!("bundle release.manifest: {e}")))?;
+    let (digest, _) = sha256_file(&release).map_err(|_| fail(BUNDLE_MISMATCH))?;
     Ok((bundle, digest))
 }
 
 /// The enrolled desktop user, as `install.sh` wrote it.
 fn desktop_user(paths: &Paths) -> Result<String, Failure> {
     let path = paths.under_root(ENROLLMENT);
-    let bytes = read_bounded(&path, 4096).map_err(|e| fail(format!("{}: {e}", show(&path))))?;
+    let bytes = read_bounded(&path, 4096).map_err(|_| fail(METADATA_FAILED))?;
     let text = String::from_utf8_lossy(&bytes);
     text.split_whitespace()
         .next()
@@ -755,41 +787,30 @@ fn desktop_user(paths: &Paths) -> Result<String, Failure> {
                 && !u.starts_with('-')
         })
         .map(str::to_owned)
-        .ok_or_else(|| fail(format!("{}: no desktop user", show(&path))))
+        .ok_or_else(|| fail(METADATA_FAILED))
 }
 
-/// Runs the bundle's `install.sh` from its directory; its output goes to
-/// `log`. `None`: it did not exit normally.
-fn install(bundle: &Path, args: &[String], log: &Path) -> Result<Option<i32>, Failure> {
-    let script =
-        "cd -- \"$1\" || exit 1; log=$2; shift 2; exec /bin/sh ./install.sh \"$@\" > \"$log\" 2>&1";
+/// Keep the installer's stdout and stderr on the null device, even on success.
+fn install(bundle: &Path, args: &[String]) -> Result<(), Failure> {
+    let script = "cd -- \"$1\" || exit 1; shift; exec /bin/sh ./install.sh \"$@\"";
     let mut argv = vec![
         "-c".to_owned(),
         script.to_owned(),
         "sh".to_owned(),
         bundle.to_string_lossy().into_owned(),
-        log.to_string_lossy().into_owned(),
     ];
     argv.extend_from_slice(args);
     let env = vec![
         ("PATH".into(), PATH_ENV.into()),
         ("LC_ALL".into(), "C".into()),
     ];
-    // install.sh bounds its own steps (service stop and start, health
-    // checks) and rolls back on a signal: never killed from here.
-    let mut child = spawn::spawn(OsStr::new(SH), &argv, env, None)
-        .map_err(|e| fail(format!("cannot start install.sh: {e}")))?;
-    let status = child.wait().map_err(|e| fail(format!("install.sh: {e}")))?;
-    Ok(status.code())
-}
-
-fn log_tail(log: &Path) -> String {
-    let bytes = fs::read(log).unwrap_or_default();
-    let start = bytes.len().saturating_sub(LOG_TAIL_BYTES);
-    crate::output::escape_bytes(&bytes[start..])
-        .replace("\\n", "\n")
-        .trim_end()
-        .to_owned()
+    // The installer bounds its own steps. Never interrupt it from here.
+    let mut child =
+        spawn::spawn(OsStr::new(SH), &argv, env, None).map_err(|_| fail(INSTALL_FAILED))?;
+    if !child.wait().is_ok_and(|status| status.success()) {
+        return Err(fail(INSTALL_FAILED));
+    }
+    Ok(())
 }
 
 /// `update apply`: check, then install a verified newer release. With
@@ -803,59 +824,61 @@ pub fn apply(paths: &Paths, auto: bool, json: bool) -> Result<u8, Failure> {
     }
     let euid = rustix::process::geteuid().as_raw();
     if paths.root.is_none() && euid != 0 {
-        return Err(fail(
-            "update apply replaces system files: run as root".to_owned(),
-        ));
+        return Err(fail("update apply replaces system files: run as root"));
     }
-    let dir = TempDir::new()?;
-    let checked = match check_release(&config, paths, &dir.0) {
-        Ok(checked) => checked,
-        Err(failure) => {
-            let installed = installed_version(paths).ok();
-            record(
-                paths,
-                &Status::failed(installed, updates.channel, &failure.message),
-            );
-            return Err(failure);
-        }
+    // A retry must not replace an installation failure with an up-to-date
+    // check against the CLI build when the portable receipt is missing.
+    let install_enabled = !auto || updates.auto_apply;
+    let installed = if install_enabled {
+        installed_receipt(paths)
+            .map(|(version, _)| version)
+            .ok_or_else(|| fail(METADATA_FAILED))?
+    } else {
+        installed_version(paths)?
     };
-    let status = Status::of(&checked);
-    record(paths, &status);
+    let dir = TempDir::new()?;
+    let (checked, mut status) = recorded_check(&config, paths, installed, &dir.0)?;
     let manifest = match (&checked.manifest, &checked.assessment) {
-        (Ok(manifest), Ok(Assessment::Available)) if !auto || updates.auto_apply => manifest,
+        (Ok(manifest), Ok(Assessment::Available)) if install_enabled => manifest,
         (_, Ok(_)) => {
             if !auto {
-                print_status(&status, json)?;
+                print_status(&status, json, false)?;
             }
             return Ok(EXIT_OK);
         }
-        (_, Err(e)) => return Err(fail(escape(&e.to_string()))),
+        (_, Err(e)) => return Err(fail(release_error(e))),
     };
-    let result = install_release(&config, paths, manifest, &dir.0);
-    let status = match &result {
-        Ok(()) => Status {
-            current_version: manifest.version.to_string(),
-            update_available: false,
-            ..status
-        },
-        Err(failure) => Status {
-            error: Some(bounded_error(&failure.message)),
-            ..status
-        },
+    let result = install_release(&config, paths, manifest, checked.installed, &dir.0);
+    // A failed activation can leave a changed receipt. Conversely, a zero
+    // exit alone does not confirm installation of the requested bundle.
+    let receipt = installed_receipt(paths);
+    if let Some((version, _)) = receipt {
+        status.refresh_version(version);
+    }
+    let result = match result {
+        Ok(desktop) if receipt != Some((manifest.version, desktop)) => Err(fail(INSTALL_FAILED)),
+        other => other,
     };
+    if let Err(failure) = &result {
+        status.error = Some(public_error(&failure.message).to_owned());
+    }
     record(paths, &status);
     result?;
-    print_status(&status, json)?;
+    print_status(&status, json, false)?;
     Ok(EXIT_OK)
 }
 
+/// Return the requested installation mode (`true` for desktop).
 fn install_release(
     config: &Config,
     paths: &Paths,
     manifest: &Manifest,
+    installed: Version,
     dir: &Path,
-) -> Result<(), Failure> {
-    let desktop = installed_desktop(paths)?;
+) -> Result<bool, Failure> {
+    let (_, desktop) = installed_receipt(paths)
+        .filter(|(version, _)| *version == installed)
+        .ok_or_else(|| fail(METADATA_FAILED))?;
     let asset = if desktop {
         &manifest.desktop
     } else {
@@ -876,20 +899,6 @@ fn install_release(
         args.push("--cli".to_owned());
     }
     args.extend(["--sha256".to_owned(), digest]);
-    let log = dir.join("install.log");
-    let code = install(&bundle, &args, &log)?;
-    let tail = log_tail(&log);
-    if code != Some(0) {
-        return Err(fail(format!(
-            "install.sh failed (exit {}); the installer restores the previous version on a \
-             failed upgrade{}{}",
-            code.map_or_else(|| "by signal".to_owned(), |c| c.to_string()),
-            if tail.is_empty() { "" } else { ":\n" },
-            tail
-        )));
-    }
-    if !tail.is_empty() {
-        eprintln!("{tail}");
-    }
-    Ok(())
+    install(&bundle, &args)?;
+    Ok(desktop)
 }

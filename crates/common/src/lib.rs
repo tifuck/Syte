@@ -171,6 +171,7 @@
 mod bounded;
 mod config;
 mod control;
+mod coverage;
 mod error;
 mod event;
 mod heap;
@@ -200,18 +201,20 @@ pub use control::{
     ActionsPage, ActorKind, AlertAudit, AlertHistory, AlertItem, AlertState, AlertsAckParams,
     AlertsGetParams, AlertsListParams, AlertsTailParams, AllowlistAddParams, AllowlistChanged,
     AllowlistPage, AllowlistRemoveParams, AllowlistRow, AuditAction, Capability,
-    ConfigReloadParams, ConfigShowParams, ConnectionError, Counter, Cursor, End, EndReason,
-    ErrorBody, ErrorCode, EventsTailParams, INCIDENT_ALERTS_MAX, INCIDENTS_PAGE_SIZE, Ident,
-    IncidentClosed, IncidentDetail, IncidentRow, IncidentsListParams, IncidentsPage,
-    IncidentsShowParams, KindFilter, LineHead, Lost, OBSERVATION_PROCESSES_MAX,
-    OBSERVATION_SOCKETS_MAX, ObservationGaps, ObservationSample, ObservationsParams,
-    ObservedExecutable, ObservedProcess, ObservedSocket, ObservedTcpState, PageSize, PolicyChanged,
-    ProcessInfo, ProcessList, ProcessesListParams, PublicConfig, RULE_PAGE_SIZE, RecordsParams,
-    Reply, Request, RequestError, RequestLine, RequestType, RespondParams, RespondResult, Response,
-    ResponseLine, Role, RuleHealth, RuleInfo, RuleList, RuleOverrides, RulePack, RuleSource,
-    RuleStatus, RulesListParams, RulesResetParams, RulesSetParams, SCAN_MATCHES_MAX, ScanFile,
-    ScanParams, ScanSummary, SensorStatus, SharedBody, Status, StatusParams, Subscribed,
+    ConfigReloadParams, ConfigShowParams, ConnectionError, Counter, Coverage, CoverageCheck,
+    Cursor, DeliveryHealth, End, EndReason, ErrorBody, ErrorCode, EventsTailParams,
+    INCIDENT_ALERTS_MAX, INCIDENTS_PAGE_SIZE, Ident, IncidentClosed, IncidentDetail, IncidentRow,
+    IncidentsListParams, IncidentsPage, IncidentsShowParams, KindFilter, LineHead, Lost,
+    MonitorSettings, OBSERVATION_PROCESSES_MAX, OBSERVATION_SOCKETS_MAX, ObservationGaps,
+    ObservationSample, ObservationsParams, ObservedExecutable, ObservedProcess, ObservedSocket,
+    ObservedTcpState, PageSize, PolicyChanged, ProcessInfo, ProcessList, ProcessesListParams,
+    PublicConfig, RULE_PAGE_SIZE, RecordsParams, Reply, Request, RequestError, RequestLine,
+    RequestType, RespondParams, RespondResult, Response, ResponseLine, Role, RuleHealth, RuleInfo,
+    RuleList, RuleOverrides, RulePack, RuleSource, RuleStatus, RulesListParams, RulesResetParams,
+    RulesSetParams, SCAN_MATCHES_MAX, ScanFile, ScanParams, ScanSummary, SensorStatus, SharedBody,
+    Status, StatusParams, Subscribed, TcpFlow, UdpObservation,
 };
+pub use coverage::{CheckHistory, CheckScope, CheckTimes, WatchAges};
 pub use error::{LineError, ParseError};
 pub use event::{Envelope, Payload, ProcessRef};
 pub use identity::{FileId, GroupId, User, UserId};

@@ -37,12 +37,18 @@ fn exec_event() -> Event {
     }))
 }
 
-fn channels() -> (Live, Receiver<Job>, SyncSender<Completion>) {
+pub(super) fn channels() -> (Live, Receiver<Job>, SyncSender<Completion>) {
     let state = ConfigState::new(Config::default(), Origin::File, Rules::empty());
     Live::channels(Arc::new(state), Arc::default())
 }
 
-fn rules() -> Arc<YaraRules> {
+pub(super) fn downloads() -> (Live, Receiver<Job>, SyncSender<Completion>) {
+    let config = Config::from_toml_str("[agent]\nscan_downloads = true\n").unwrap();
+    let state = ConfigState::new(config, Origin::File, Rules::empty());
+    Live::channels(Arc::new(state), Arc::default())
+}
+
+pub(super) fn rules() -> Arc<YaraRules> {
     let source = RuleSource {
         name: "fixture.yar",
         bytes: br#"rule fixture { strings: $a = "unit marker" condition: $a }"#,
@@ -171,12 +177,120 @@ fn initial_creates_do_not_count_as_misses_or_fill_the_write_reserve() {
     let item = worker.check(&live.shared, job, None, None);
     assert!(item.is_none());
     assert_eq!(live.shared.stats.missed.load(Ordering::Relaxed), 0);
-    assert!(done.try_send(Completion { create: true, item }).is_ok());
+    let result = Completion {
+        slot: Slot::Create,
+        item,
+    };
+    assert!(done.try_send(result).is_ok());
     assert!(live.drain().is_empty());
     live.submit_file(&create);
     assert_eq!(live.pending, PENDING_MAX);
     assert_eq!(live.creates, CREATE_MAX);
     assert_eq!(live.shared.stats.saturated.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn downloads_require_opt_in_and_never_use_the_system_reserve() {
+    let create = |path: &str| {
+        event(EventPayload::FileCreate(FileEvent {
+            path: PathText::from(path),
+            id: Some(FileId::new(1, 2)),
+            meta: Some(meta()),
+        }))
+    };
+    let moved = create("/home/<user>/Downloads/file.sh");
+    let (mut disabled, ignored, _done) = channels();
+    disabled.submit_file(&moved);
+    assert!(ignored.try_recv().is_err());
+    assert_eq!(disabled.wait(), None);
+
+    let (mut live, jobs, done) = downloads();
+    for path in [
+        "/home/<user>/Downloads/a.CRDOWNLOAD",
+        "/home/<user>/Downloads/a.part",
+        "/home/<user>/Downloads/subdir/file",
+        "/home/<user>/.ssh/authorized_keys",
+        "/home/<user>/.ssh/id_ed25519",
+        "/home/<user>/.profile",
+        "/home/<user>/.config/autostart/example.desktop",
+        "/home/<user>/.config/systemd/user/example.service",
+    ] {
+        live.submit_file(&create(path));
+    }
+    assert_eq!(live.pending, 0);
+    for _ in 0..=DOWNLOAD_MAX {
+        live.submit_file(&moved);
+    }
+    assert_eq!(live.downloads, DOWNLOAD_MAX);
+    assert_eq!(live.creates, 0);
+    let stats = Arc::clone(&live.shared.stats);
+    assert_eq!(stats.download_saturated.load(Ordering::Relaxed), 1);
+    let mut worker = Worker::default();
+    let mut job = jobs.try_recv().unwrap();
+    job.slot = Slot::Download(Instant::now());
+    let slot = job.slot;
+    let item = worker.check(&live.shared, job, None, None);
+    assert!(item.is_none());
+    assert!(done.try_send(Completion { slot, item }).is_ok());
+    assert!(live.drain().is_empty());
+    assert_eq!(stats.download_missed.load(Ordering::Relaxed), 1);
+    live.submit_file(&moved);
+    for _ in 0..CREATE_MAX {
+        live.submit_file(&create("/etc/profile"));
+    }
+    let delete = event(EventPayload::FileDelete(FileEvent {
+        path: PathText::from("/etc/crontab"),
+        id: None,
+        meta: None,
+    }));
+    for _ in CREATE_MAX..PENDING_MAX {
+        live.submit_file(&delete);
+    }
+    assert_eq!(live.pending, PENDING_MAX + DOWNLOAD_MAX);
+    assert_eq!(live.creates, CREATE_MAX);
+    assert!(matches!(worker.next(&jobs).unwrap().slot, Slot::Create));
+    drop(done);
+    assert!(live.drain().is_empty());
+    assert_eq!(live.wait(), None);
+    assert_eq!(live.downloads, 0);
+    assert_eq!(stats.download_checked.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        stats.download_missed.load(Ordering::Relaxed),
+        DOWNLOAD_MAX as u64 + 1
+    );
+}
+
+#[test]
+fn a_full_download_queue_cannot_delay_or_displace_later_execs() {
+    let (mut live, jobs, _done) = downloads();
+    let moved = event(EventPayload::FileCreate(FileEvent {
+        path: PathText::from("/home/<user>/Downloads/file.sh"),
+        id: Some(FileId::new(1, 2)),
+        meta: Some(meta()),
+    }));
+    for _ in 0..DOWNLOAD_MAX {
+        live.submit_file(&moved);
+    }
+    let tmp = TempDir::new("live-priority");
+    let path = tmp.path().join("fixture");
+    fs::write(&path, b"fixture").unwrap();
+    let file = File::open(path).unwrap();
+    let identity = FileIdentity::of(&file).unwrap();
+    for _ in 0..EXEC_MAX {
+        live.submit_exec(&mut Checked {
+            event: exec_event(),
+            path: PathText::from("/not/opened"),
+            file_id: identity.file_id(),
+            digest: digest(b"fixture"),
+            pinned: Some((file.try_clone().unwrap(), identity)),
+        });
+    }
+    assert_eq!(live.pending, EXEC_MAX + DOWNLOAD_MAX);
+    let mut worker = Worker::default();
+    for _ in 0..EXEC_MAX {
+        assert!(matches!(worker.next(&jobs).unwrap().slot, Slot::Exec));
+    }
+    assert_eq!(worker.next(&jobs).unwrap().event, moved);
 }
 
 #[test]
@@ -217,7 +331,7 @@ fn only_a_stable_watched_file_keeps_a_completed_hash_after_yara_timeout() {
     };
     let expected = digest(bytes);
     let result = worker.scan(&file, identity, None, &stats, |_| timeout(Some(expected)));
-    assert_eq!(result, Some((expected, Vec::new())));
+    assert_eq!(result, Some((expected, Vec::new(), None)));
     assert_eq!(stats.missed.load(Ordering::Relaxed), 1);
     let exec = worker.scan(&file, identity, Some(expected), &stats, |_| {
         timeout(Some(expected))
@@ -225,11 +339,50 @@ fn only_a_stable_watched_file_keeps_a_completed_hash_after_yara_timeout() {
     assert!(exec.is_none());
     let incomplete = worker.scan(&file, identity, None, &stats, |_| timeout(None));
     assert!(incomplete.is_none());
+    let clean = |_: &File| {
+        Some(YaraVerdict::Clean {
+            digest: expected,
+            identity,
+            generation: 7,
+        })
+    };
+    assert_eq!(
+        worker.scan(&file, identity, None, &stats, clean),
+        Some((expected, Vec::new(), Some(7)))
+    );
+    assert!(
+        worker
+            .scan(&file, identity, Some(digest(b"other")), &stats, clean)
+            .is_none()
+    );
     let changed = worker.scan(&file, identity, None, &stats, |_| {
         fs::write(&path, b"different size").unwrap();
         timeout(Some(expected))
     });
     assert!(changed.is_none());
+}
+
+#[test]
+fn yara_failure_counts_a_miss_only_when_fallback_returns_a_verified_digest() {
+    let tmp = TempDir::new("live-fallback");
+    let path = tmp.path().join("fixture");
+    fs::write(&path, b"fixture").unwrap();
+    let file = File::open(&path).unwrap();
+    let identity = FileIdentity::of(&file).unwrap();
+    let mut worker = Worker::default();
+    let stats = Stats::default();
+    let failed = || Some(YaraVerdict::Failed("synthetic failure".into()));
+    let fallback = worker.scan(&file, identity, None, &stats, |_| failed());
+    assert_eq!(fallback, Some((digest(b"fixture"), Vec::new(), None)));
+    assert_eq!(stats.missed.load(Ordering::Relaxed), 1);
+
+    // An invalid fallback returns None; only Worker::check counts that miss.
+    let changed = worker.scan(&file, identity, None, &stats, |_| {
+        fs::write(&path, b"different size").unwrap();
+        failed()
+    });
+    assert!(changed.is_none());
+    assert_eq!(stats.missed.load(Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -252,7 +405,7 @@ fn positional_scan_rejects_changed_files_and_never_reuses_skips_or_hits() {
     let result = worker.scan(&file, identity, None, stats, |f| {
         Some(scanner.scan(text, f))
     });
-    assert_eq!(result, Some((expected, Vec::new())));
+    assert_eq!(result, Some((expected, Vec::new(), None)));
     let limits = ScanLimits {
         max_bytes: SCAN_MAX_BYTES,
         timeout: Duration::ZERO,
@@ -263,8 +416,16 @@ fn positional_scan_rejects_changed_files_and_never_reuses_skips_or_hits() {
         Some(expired.scan(script, f))
     });
     assert!(timeout.is_none());
+    let (_, hits, generation) = worker
+        .scan(&file, identity, Some(expected), stats, |f| {
+            Some(scanner.scan(script, f))
+        })
+        .unwrap();
+    assert!(!hits.is_empty());
+    assert_eq!(generation, Some(rules.generation()));
     let mut check = |name: &str, want| {
         let job = Job {
+            slot: Slot::Exec,
             event: exec_event(),
             exec: Some((
                 file.try_clone().unwrap(),

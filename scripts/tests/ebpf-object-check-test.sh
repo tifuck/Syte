@@ -13,9 +13,10 @@ cat >"$tmp/object.c" <<'EOF'
 struct map_def {
 	unsigned int type, key_size, value_size, max_entries, flags, id, pinning;
 };
-#define MAP(name, type, key, value, max) \
+#define MAP_FLAGS(name, type, key, value, max, flags) \
 	__attribute__((section("maps"), used)) struct map_def name = \
-		{ type, key, value, max, 0, 0, 0 };
+		{ type, key, value, max, flags, 0, 0 };
+#define MAP(name, type, key, value, max) MAP_FLAGS(name, type, key, value, max, 0)
 #ifndef RING_TYPE
 #define RING_TYPE 27
 #endif
@@ -23,6 +24,20 @@ MAP(EXEC_RECORDS, RING_TYPE, 0, 0, 4194304)
 MAP(EXEC_RECORD_DROPS, 6, 4, 8, 2)
 MAP(LIFECYCLE_COUNTS, 6, 4, 8, 4)
 MAP(CONNECT_COUNTS, 6, 4, 8, 3)
+#ifndef NO_FLOW_RING
+MAP(FLOW_EVENTS, 27, 0, 0, 1048576)
+#endif
+#ifndef FLOW_LEN
+#define FLOW_LEN 3
+#endif
+MAP(FLOW_COUNTS, 6, 4, 8, FLOW_LEN)
+#ifndef STATE_TYPE
+#define STATE_TYPE 9
+#endif
+#ifndef STATE_FLAGS
+#define STATE_FLAGS 16
+#endif
+MAP_FLAGS(FLOW_STATE, STATE_TYPE, 8, 72, 16384, STATE_FLAGS)
 #ifndef NO_SCRATCH
 MAP(EXEC_SCRATCH, 6, 4, 12744, 1)
 #endif
@@ -72,6 +87,12 @@ check() {
 
 check complete 0 '' -g
 check ring-as-array 1 'map EXEC_RECORDS: type 6 key 0 value 0, expected 27 0 0' -g -DRING_TYPE=6
+check no-flow-ring 1 'no 28-byte map definition FLOW_EVENTS in section maps' -g -DNO_FLOW_RING
+check short-counts 1 'map FLOW_COUNTS: expected max 3 flags 0 and no pinning' -g -DFLOW_LEN=2
+check non-lru 1 'map FLOW_STATE: type 1 key 8 value 72, expected 9 8 72' -g -DSTATE_TYPE=1
+check readable-state 1 'map FLOW_STATE: expected max 16384 flags 16 and no pinning' -g -DSTATE_FLAGS=0
+# Adding BPF_F_NO_COMMON_LRU (2) would partition eviction by CPU.
+check split-lru 1 'map FLOW_STATE: expected max 16384 flags 16 and no pinning' -g -DSTATE_FLAGS=18
 check no-scratch 1 'no 28-byte map definition EXEC_SCRATCH in section maps' -g -DNO_SCRATCH
 check fork-as-tracepoint 1 'no program sched_process_fork in section raw_tp/sched_process_fork' \
 	-g -DFORK_SECTION='"tracepoint/sched/sched_process_fork"'

@@ -25,7 +25,7 @@ window.Desktop = (() => {
     settings: 'The installed console cannot read or change the agent configuration.'
   };
   const modes = {
-    Off: 'The rule or feature is disabled.',
+    Off: 'Behavior rules default to off. Individual rules can override that default. Collection, content checks and health reporting do not pause.',
     Audit: 'The rule reports detections without automatically stopping them.',
     Protect: 'Rules still run in Audit. Local root can confirm manual actions outside this window. Experimental pre-exec denial requires separate opt-in. See Settings for its status.'
   };
@@ -45,14 +45,14 @@ window.Desktop = (() => {
 
   // Optional reads can lose the agent after status succeeds, even if a screen
   // handles its own failure. Ignore late errors from a replaced snapshot.
-  function viewRead(read) {
+  function viewRead(read, screenOnly = false) {
     return async (...args) => {
       const current = snapshot;
       const origin = controller;
       try {
         return await read(...args);
       } catch (error) {
-        if (current && current === snapshot) {
+        if (current && current === snapshot && (!screenOnly || origin === controller)) {
           if (error.title === 'Stale snapshot') {
             markStale(error, origin);
           } else {
@@ -66,7 +66,8 @@ window.Desktop = (() => {
   }
   const actions = viewRead(args => Agent.actions(args, snapshot?.status));
   const allowlist = viewRead(args => Agent.allowlist(args, snapshot?.status));
-  const show = viewRead(Agent.show);
+  const show = viewRead(id => Agent.show(id,
+    !snapshot || stale || snapshot.configError?.title === 'Stale snapshot' ? null : snapshot.status), true);
   const processes = viewRead(Agent.processes);
   const readRules = viewRead(Agent.rules);
   const observations = viewRead(() => Agent.observations());
@@ -230,8 +231,10 @@ window.Desktop = (() => {
     const input = el('input');
     input.id = 'commands';
     input.type = 'search';
-    input.placeholder = 'Search commands, alert titles, rule IDs…';
-    input.setAttribute('aria-label', 'Search commands, loaded alerts and activity');
+    input.placeholder = 'Commands, titles, rule IDs or full alert ID…';
+    input.setAttribute('aria-label', 'Search commands, loaded alerts and activity, or open a stored alert by full ID');
+    input.autocomplete = 'off';
+    input.spellcheck = false;
     input.maxLength = 128;
     const list = el('div', 'shell-results');
     const count = el('small');
@@ -241,19 +244,36 @@ window.Desktop = (() => {
       const commands = Object.entries(titles).map(([id, title]) =>
         [id, title, !routes.has(id) && missing[id] ? 'View availability' : 'Go to section', () => go(id)]);
       if (!loading) commands.push(['refresh', problem ? 'Reconnect' : 'Refresh', 'Read local data', refresh]);
+      if (!loading && snapshot?.newerError?.blocked) commands.push(['refresh', 'Read alerts from start',
+        'Replace the loaded window with the earliest retained changes', () => {
+          overlay.close();
+          readSnapshot(false, true);
+        }]);
       if (snapshot) commands.push(['host', 'Local host', 'Agent details', host], ['bell', 'Notifications', 'Open alerts', notifications]);
       for (const mode of Object.keys(modes)) commands.push(['info', `${mode} mode`, 'View definition', () => describe(mode)]);
-      const needle = input.value.trim().toLowerCase();
+      const key = input.value;
+      const needle = key.trim().toLowerCase();
       const matches = value => value.toLowerCase().includes(needle);
       list.replaceChildren();
-      for (const command of commands) if (matches(command[1])) list.append(result(...command));
-      for (const a of snapshot?.alerts ?? []) {
-        if ((!a.activity || needle) && matches(`${a.title} ${a.rule} ${a.id}`)) list.append(alertRow(a));
+      // Never resolve a complete key by prefix, case folding or the current range.
+      if (Agent.alertId(key)) {
+        if (snapshot) list.append(result('alerts', 'Open stored alert by ID', key, () => {
+          go('alerts', key);
+          document.querySelector('.alert-back')?.focus();
+        }, key));
+        count.textContent = snapshot ? 'Look up this exact ID, including outside loaded history.' : 'Reconnect to look up this ID.';
+      } else if (/^[\da-f-]{32,}\//i.test(needle)) {
+        count.textContent = 'Use the full lowercase boot UUID, a slash and the decimal event ID.';
+      } else {
+        for (const command of commands) if (matches(command[1])) list.append(result(...command));
+        for (const a of snapshot?.alerts ?? []) {
+          if ((!a.activity || needle) && matches(`${a.title} ${a.rule} ${a.id}`)) list.append(alertRow(a));
+        }
+        const n = list.childElementCount;
+        count.textContent = n ? `${n} result${n === 1 ? '' : 's'}` : 'No matches';
+        if (snapshot?.alertError || !snapshot) count.textContent += ' · Alerts unavailable';
+        else count.textContent += snapshot.partial || snapshot.truncated ? ' · Partial alert history' : ' · Records in selected range';
       }
-      const n = list.childElementCount;
-      count.textContent = n ? `${n} result${n === 1 ? '' : 's'}` : 'No matches';
-      if (snapshot?.alertError || !snapshot) count.textContent += ' · Alerts unavailable';
-      else count.textContent += snapshot.partial || snapshot.truncated ? ' · Partial alert history' : ' · Records in selected range';
       if (focused) ([...list.children].find(row => row.dataset.result === focused) || input).focus();
     }
     input.addEventListener('input', update);
@@ -267,7 +287,10 @@ window.Desktop = (() => {
         overlay.close();
         return;
       }
-      if (e.target === input && e.key === 'Enter') list.firstElementChild?.click();
+      if (e.target === input && e.key === 'Enter') {
+        e.preventDefault();
+        list.firstElementChild?.click();
+      }
       if (!['ArrowDown', 'ArrowUp'].includes(e.key)) return;
       e.preventDefault();
       const rows = [input, ...list.children];
@@ -392,13 +415,17 @@ window.Desktop = (() => {
     const notes = [];
     const s = snapshot?.status;
     if (stale) notes.push('Snapshot at least a minute old. Refresh for current data.');
-    if (snapshot?.alertError) notes.push(`Alerts: ${snapshot.alertError.title}.`);
+    if (snapshot?.reset) notes.push(`${snapshot.reset} Reading alerts from the first retained change; earlier gaps are unknown.`);
+    if (snapshot?.alertError) notes.push(`Alerts: ${snapshot.alertError.title}. ${snapshot.alertError.message}`);
     if (snapshot?.configError) notes.push(`Settings: ${snapshot.configError.title}. Refresh to retry.`);
     if (viewError) notes.push(`Last read: ${viewError.title}. Refresh to retry.`);
-    if (snapshot?.newerError) notes.push(`Partial alert history: ${snapshot.newerError.title}. Use Load newer alerts to retry.`);
-    else if (snapshot?.partial) notes.push('Newer alert changes may be missing.');
+    if (snapshot?.newerError) {
+      const error = snapshot.newerError;
+      notes.push(`Partial alert history: ${error.title}. ${error.blocked ? `${error.message} ` : ''}Use Load newer alerts to retry.`);
+      if (error.blocked) notes.push('To reset, use Ctrl K: Read alerts from start.');
+    } else if (snapshot?.partial) notes.push('Newer alert changes may be missing.');
     if (snapshot?.truncated) notes.push(`History truncated. Up to ${snapshot.allAlerts.length} records retained, alerts before activity.`);
-    if ([s?.pipeline, s?.sensors, s?.capabilities].some(list => list?.truncated)) notes.push('Agent status truncated.');
+    if ([s?.pipeline, s?.sensors, s?.capabilities, s?.coverage?.checks].some(list => list?.truncated)) notes.push('Agent status truncated.');
     byId('notice-text').textContent = notes.join(' ');
     const newer = byId('newer');
     if (!snapshot?.partial && document.activeElement === newer) main.focus();
@@ -411,9 +438,9 @@ window.Desktop = (() => {
     const connected = Boolean(s) && !stale && !error && !loading;
     byId('connection').textContent = state;
     const running = snapshot?.config;
-    const current = running && !stale && !loading && error?.title !== 'Disconnected' &&
+    const current = running && !stale && !loading && !['Disconnected', 'Stale snapshot'].includes(error?.title) &&
       items(s.pipeline).some(row => row.name === 'config.reloads' && row.value === running.generation);
-    const effective = current ? (running.effective_mode === 'audit' ? 'Rules: Audit' : 'Rules: Off') : 'Not reported';
+    const effective = current ? (running.effective_mode === 'audit' ? 'Rules: Audit' : 'Default: Off') : 'Not reported';
     byId('effective').textContent = effective;
     byId('configured').textContent = current ? `Configured: ${running.configured_mode}` : 'Response mode';
     byId('modes').setAttribute('aria-label', `Response mode: ${effective}. ${byId('configured').textContent}. View definitions`);
@@ -456,7 +483,7 @@ window.Desktop = (() => {
     return readSnapshot(false);
   }
 
-  async function readSnapshot(background) {
+  async function readSnapshot(background, fromStart = false) {
     if (loading) return;
     if (!background && overlay.open && !byId('commands')) overlay.close();
     clearTimeout(staleTimer);
@@ -465,15 +492,36 @@ window.Desktop = (() => {
     showStatus();
     let next = null;
     let previous = null;
+    let history;
     let failure = null;
     try {
       const status = await Agent.status();
-      if (alertHistory?.host_id === status.host_id && alertHistory.boot_id === status.boot_id &&
-          BigInt(status.uptime_ns) >= BigInt(alertHistory.uptime_ns)) previous = alertHistory;
-      else alertHistory = null;
+      if (Agent.sameRun(alertHistory, status)) previous = alertHistory.history;
       next = { status, now: Date.now(), allAlerts: [], partial: false, truncated: false, alertError: null };
-      try { Object.assign(next, await Agent.alerts(previous)); } catch (error) { next.alertError = error; }
-      try { next.config = await Agent.config(status); } catch (error) { next.configError = error; }
+      if (alertHistory && !previous) next.reset = 'Host or agent changed.';
+      // Don't spin on a broken record or cursor. An explicit refresh can retry it.
+      const blocked = previous?.newerError?.blocked || previous?.alertError?.blocked;
+      try {
+        history = background && blocked ? previous : await Agent.alerts(fromStart ? null : previous, status);
+      } catch (error) {
+        history = { alertError: error, pageSize: error.pageSize };
+      }
+      let discard = fromStart && history.alertError;
+      try {
+        next.config = await Agent.config(status);
+      } catch (error) {
+        next.configError = error;
+        // A successful config read confirms the boot after the list. Without
+        // that witness, recheck status before committing any new cursor.
+        if (error.title === 'Stale snapshot') discard = error;
+        else if (history !== previous && !history.alertError) {
+          try { await Agent.confirmRun(status); } catch (unconfirmed) { discard = unconfirmed; }
+        }
+      }
+      if (discard) {
+        history = previous?.cursor ? { ...previous, partial: true, newerError: discard } : { partial: true, alertError: discard };
+      } else if (fromStart && !next.reset) next.reset = 'Alert history reset.';
+      Object.assign(next, history);
     } catch (error) {
       failure = error;
     }
@@ -487,13 +535,15 @@ window.Desktop = (() => {
     }
     if (document.activeElement.closest('#screen, #screen-tools')) byId('refresh').focus();
     if (!previous) {
-      if (!next || route === 'alerts') selected = null;
+      // A disconnected alert lookup can resume only on the same run.
+      if (next && route === 'alerts') selected = null;
+      if (!next && route !== 'alerts') selected = null;
       if (overlay.open && !byId('commands')) overlay.close();
     }
     // A failed status read hides the snapshot. Keep only the scoped alert window for recovery.
     if (next) {
-      const { status: { host_id, boot_id, uptime_ns }, allAlerts, cursor, truncated } = next;
-      alertHistory = { host_id, boot_id, uptime_ns, allAlerts, cursor, truncated };
+      const { host_id, boot_id, uptime_ns } = next.status;
+      alertHistory = { host_id, boot_id, uptime_ns, history };
     }
     snapshot = next;
     problem = failure;
@@ -551,8 +601,11 @@ window.Desktop = (() => {
       applyRange();
       const activity = snapshot.alerts.length - snapshot.findings.length;
       const coverage = snapshot.partial || snapshot.truncated ? ' · Partial alert history' : '';
-      announce(`${snapshot.findings.length} loaded alerts${activity ? ` · Activity: ${activity}` : ''} in selected range${coverage}`);
+      const period = range.selectedOptions[0].textContent;
+      announce(`${period} · ${snapshot.findings.length} loaded alerts${activity ? ` · Activity: ${activity}` : ''} in selected range${coverage}`);
     });
+    byId('search').title = 'Search commands and loaded alerts, or open by full alert ID (Ctrl+K)';
+    byId('search').setAttribute('aria-label', byId('search').title);
     byId('search').prepend(icon('search'));
     byId('search').addEventListener('click', () => search());
     document.addEventListener('keydown', e => {

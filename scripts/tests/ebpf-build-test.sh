@@ -38,7 +38,8 @@ fields() {
 	type=task_struct fields signal exit_code exit_state group_leader start_boottime
 	type=signal_struct fields live.counter group_exit_code flags
 	printf '%s\n' 'Disassembly of section raw_tp/inet_sock_set_state:' '0000000000000000 <inet_sock_set_state>:'
-	type=sock fields __sk_common.skc_family __sk_common.skc_v6_daddr sk_protocol
+	type=sock fields __sk_common.skc_family __sk_common.skc_v6_daddr sk_protocol sk_socket
+	type=tcp_sock fields bytes_sent bytes_received
 	type=task_struct fields flags group_leader start_boottime
 	# A shared shim with the right field but no call from any program.
 	printf '%s\n' 'Disassembly of section .text:' '0000000000000000 <am_exec_start>:'
@@ -62,4 +63,12 @@ for scope in sensor fork exit connect; do
 	fi
 	grep -Fxq "ebpf-build: no CO-RE record for task_struct::start_boottime ($scope)" "$tmp/error"
 done
-echo 'PASS: complete sensor listing and four program-local missing fields'
+for field in sock::sk_socket tcp_sock::bytes_sent tcp_sock::bytes_received; do
+	grep -Fv "struct $field " "$tmp/full" >"$tmp/missing"
+	if sh scripts/ebpf-build.sh --check-sensor-listing "$tmp/missing" >/dev/null 2>"$tmp/error"; then
+		echo "FAIL: missing $field went unnoticed" >&2
+		exit 1
+	fi
+	grep -Fxq "ebpf-build: no CO-RE record for $field (connect)" "$tmp/error"
+done
+echo 'PASS: complete sensor listing, program-local and flow fields'

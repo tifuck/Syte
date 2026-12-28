@@ -243,6 +243,7 @@ pub struct Counters {
     store_timeouts: AtomicU64,
     too_slow: AtomicU64,
     panics: AtomicU64,
+    successes: syte_common::CheckHistory,
 }
 
 fn bump(counter: &AtomicU64) {
@@ -317,7 +318,7 @@ pub struct StatusSource {
     pub started: Instant,
     /// The running configuration and its reload counters.
     pub config: Arc<ConfigState>,
-    /// The alert service's counters; `None` when the store did not open.
+    /// Delivery evidence, including local counters when the store did not open.
     pub alerts: Option<AlertStats>,
     /// The startup probe's results (`probe::Host::capabilities`).
     pub capabilities: Vec<Capability>,
@@ -354,10 +355,31 @@ impl StatusSource {
         let snapshot = self.stats.snapshot();
         let mut pipeline = snapshot.counters();
         pipeline.extend(control_counters(hub, counters, clients));
-        let (config, health) = self.config.status_counters();
+        // A just-finished scan may predate this publication, never postdate it.
+        let (last_scan, last_success) = self
+            .scanner
+            .as_deref()
+            .map(Scanner::status_snapshot)
+            .unwrap_or_default();
+        let (config, health, mut coverage, mut times) = self.config.status_with_successes();
+        self.stats.successes(&mut times);
+        times.include(&counters.successes);
+        if let Some(alerts) = &self.alerts {
+            alerts.successes(&mut times);
+        }
         pipeline.extend(config);
         pipeline.extend(alerts::status_counters(self.alerts.as_ref()));
-        Status {
+        coverage.delivery = self.alerts.as_ref().and_then(AlertStats::status_delivery);
+        coverage.last_scan = last_scan;
+        let last_scan_age_s = last_success
+            .filter(|(generation, _)| *generation == coverage.generation)
+            .map(|(_, age_s)| age_s);
+        let observation_age_s = self
+            .observer
+            .as_deref()
+            .and_then(Observer::last_success_age_s);
+        let watches = self.stats.watch_ages();
+        let mut status = Status {
             agent_version: NameText::from(env!("CARGO_PKG_VERSION")),
             schema_version: SCHEMA_VERSION,
             host_id: self.host_id,
@@ -367,7 +389,25 @@ impl StatusSource {
             pipeline: List::from_items(pipeline),
             capabilities: List::from_items(self.capabilities.iter().cloned()),
             rule_health: Some(Box::new(health)),
-        }
+            coverage: None,
+        };
+        coverage.observe_with_successes(
+            &status,
+            |name| match name {
+                "scanner" => self.scanner.as_deref().is_some_and(Scanner::healthy),
+                "observer" => self.observer.as_deref().is_some_and(Observer::healthy),
+                _ => snapshot
+                    .sensors
+                    .iter()
+                    .any(|s| s.counters.name.as_str() == name && s.covers()),
+            },
+            last_scan_age_s,
+            observation_age_s,
+            watches,
+            (&times, alerts::boot_ns()),
+        );
+        status.coverage = Some(Box::new(coverage));
+        status
     }
 }
 
@@ -558,7 +598,9 @@ struct Client {
     read_closed: bool,
     partial_since: Option<Instant>,
     last_activity: Instant,
-    out: VecDeque<Chunk>,
+    /// Keep stream identity with the line: the mode can change before the last byte.
+    out: VecDeque<(Chunk, Option<syte_common::CheckScope>)>,
+    completed_stream: Option<syte_common::CheckScope>,
     out_off: usize,
     out_bytes: usize,
     /// When the oldest unwritten byte started waiting, or the last write
@@ -594,6 +636,7 @@ impl Client {
             partial_since: None,
             last_activity: now,
             out: VecDeque::new(),
+            completed_stream: None,
             out_off: 0,
             out_bytes: 0,
             write_wait_since: now,
@@ -610,11 +653,15 @@ impl Client {
     }
 
     fn push(&mut self, chunk: Chunk, now: Instant) {
+        self.enqueue(chunk, None, now);
+    }
+
+    fn enqueue(&mut self, chunk: Chunk, stream: Option<syte_common::CheckScope>, now: Instant) {
         if self.out.is_empty() {
             self.write_wait_since = now;
         }
         self.out_bytes += chunk.len();
-        self.out.push_back(chunk);
+        self.out.push_back((chunk, stream));
     }
 
     fn respond(&mut self, line: &ResponseLine, now: Instant) {
@@ -748,7 +795,7 @@ impl Client {
             self.step_manual(ctx, now);
             self.step_scan(ctx, now);
             self.pull(ctx.hub, now);
-            self.flush(now);
+            self.flush_batch(ctx.counters, now);
         }
         self.check(ctx, now);
     }
@@ -1110,10 +1157,18 @@ impl Client {
 
     fn push_item(&mut self, sub: &Subscription, item: Item, now: Instant) {
         match item {
-            Item::Event(body) => self.push(
-                Chunk::Shared(Arc::clone(sub.head().bytes()), Arc::clone(body.bytes())),
-                now,
-            ),
+            Item::Event(body) => {
+                let scope = if self.feed.is_some() {
+                    syte_common::CheckScope::AlertStream
+                } else {
+                    syte_common::CheckScope::EventStream
+                };
+                self.enqueue(
+                    Chunk::Shared(Arc::clone(sub.head().bytes()), Arc::clone(body.bytes())),
+                    Some(scope),
+                    now,
+                );
+            }
             Item::Lost(count) => self.respond(
                 &ResponseLine {
                     id: Some(sub.id()),
@@ -1124,8 +1179,17 @@ impl Client {
         }
     }
 
+    /// A batch carries at most one subscription's data. Read the clock once,
+    /// even when `pull` flushed each item separately or a later write failed.
+    fn flush_batch(&mut self, counters: &Counters, now: Instant) {
+        self.flush(now);
+        if let Some(scope) = self.completed_stream.take() {
+            counters.successes.record(scope, alerts::boot_ns());
+        }
+    }
+
     fn flush(&mut self, now: Instant) {
-        while let Some(front) = self.out.front() {
+        while let Some((front, _)) = self.out.front() {
             let slices = front.slices(self.out_off);
             match (&self.stream).write_vectored(&slices) {
                 Ok(0) => {
@@ -1147,7 +1211,7 @@ impl Client {
     }
 
     fn advance(&mut self, mut written: usize) {
-        while let Some(front) = self.out.front() {
+        while let Some((front, stream)) = self.out.front() {
             let left = front.len() - self.out_off;
             if written < left {
                 self.out_off += written;
@@ -1155,6 +1219,7 @@ impl Client {
             }
             written -= left;
             self.out_bytes -= front.len();
+            self.completed_stream = stream.or(self.completed_stream);
             self.out.pop_front();
             self.out_off = 0;
         }
@@ -1200,7 +1265,7 @@ impl Client {
                     );
                     self.respond(&end_line(sub.id(), EndReason::TooSlow), now);
                     self.close_after_writing();
-                    self.flush(now);
+                    self.flush_batch(ctx.counters, now);
                 }
             }
             Mode::Alerts(op) => {
@@ -1696,10 +1761,15 @@ impl Client {
 
     /// Buffers `line`; if it does not fit in one line, the request's
     /// `internal` error instead, and `false`: the answer ends there.
-    fn emit(&mut self, line: &ResponseLine, now: Instant) -> bool {
+    fn emit(
+        &mut self,
+        line: &ResponseLine,
+        stream: Option<syte_common::CheckScope>,
+        now: Instant,
+    ) -> bool {
         match line.encode() {
             Ok(bytes) => {
-                self.push(Chunk::Owned(bytes), now);
+                self.enqueue(Chunk::Owned(bytes), stream, now);
                 true
             }
             Err(_) => {
@@ -1715,6 +1785,7 @@ impl Client {
         &mut self,
         id: RequestId,
         item: Result<AlertItem, ParseError>,
+        stream: Option<syte_common::CheckScope>,
         now: Instant,
     ) -> bool {
         match item {
@@ -1723,6 +1794,7 @@ impl Client {
                     id: Some(id),
                     response: Response::Alert(Box::new(item)),
                 },
+                stream,
                 now,
             ),
             Err(_) => {
@@ -1784,7 +1856,7 @@ impl Client {
                     };
                     list.left = list.left.saturating_sub(1);
                     let item = alert_item(alert, reopened, AlertHistory::default());
-                    if !self.emit_item(id, item, now) {
+                    if !self.emit_item(id, item, None, now) {
                         return None;
                     }
                 }
@@ -1821,7 +1893,8 @@ impl Client {
                         break;
                     };
                     let item = alert_item(alert, reopened, AlertHistory::default());
-                    if !self.emit_item(id, item, now) {
+                    let stream = Some(syte_common::CheckScope::AlertStream);
+                    if !self.emit_item(id, item, stream, now) {
                         return None;
                     }
                 }
@@ -1853,7 +1926,7 @@ impl Client {
                         id: Some(id),
                         response: Response::Event(Box::new(event)),
                     };
-                    if !self.emit(&line, now) {
+                    if !self.emit(&line, None, now) {
                         return None;
                     }
                 }
@@ -2063,7 +2136,8 @@ impl Client {
                 };
                 let state = *state;
                 *events = state.events.into();
-                self.emit_item(id, alert_item(state.alert, state.reopened, history), now)
+                let item = alert_item(state.alert, state.reopened, history);
+                self.emit_item(id, item, None, now)
             }
             (ClientAnswer::Acknowledge(Ok(Some(done))), AlertWork::Ack) => {
                 let done = *done;
@@ -2076,7 +2150,7 @@ impl Client {
                 }
                 let state = done.state;
                 let item = alert_item(state.alert, state.reopened, AlertHistory::default());
-                if self.emit_item(id, item, now) {
+                if self.emit_item(id, item, None, now) {
                     self.respond(&end_line(id, EndReason::Complete), now);
                 }
                 false
@@ -2661,7 +2735,7 @@ impl Server {
         }
         loop {
             for client in &mut self.clients {
-                client.flush(Instant::now());
+                client.flush_batch(&self.counters, Instant::now());
             }
             self.clients.retain(|c| !c.done && !c.out.is_empty());
             let left = deadline.saturating_duration_since(Instant::now());
@@ -2831,6 +2905,248 @@ impl Watch for ControlWatch {
     fn sample(&self, out: &mut Vec<Watched>) {
         out.push(Watched::new("control", self.beat.progress()));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn status_distinguishes_unstarted_workers_and_refused_policy_from_live_settings() {
+    use syte_common::{Config, EventStamper};
+    use syte_trusted_files::config_file::Origin;
+
+    use crate::pipeline::{Pipeline, SHUTDOWN_DEADLINE};
+    use crate::rules::Rules;
+    use crate::stage::CountingConsumer;
+
+    let boot_id = BootId::from_bytes([3; 16]);
+    let host_id = HostId::from_bytes([4; 16]);
+    let pipeline = Pipeline::start(
+        1024,
+        Vec::new(),
+        EventStamper::new(boot_id, host_id),
+        Box::new(CountingConsumer::new()),
+        Box::new(|| {}),
+    )
+    .unwrap();
+    let config = Config::from_toml_str("[agent]\nudp_monitor = true").unwrap();
+    let source = StatusSource {
+        stats: pipeline.stats(),
+        host_id,
+        boot_id,
+        started: Instant::now(),
+        config: Arc::new(ConfigState::new(config, Origin::File, Rules::empty())),
+        alerts: None,
+        capabilities: vec![],
+        observer: None,
+        policy: None,
+        scanner: None,
+    };
+    source.config.refuse("invalid candidate".into());
+    let hub = Hub::new(1 << 20, 1 << 22).unwrap();
+    let status = source.status(&hub, &Counters::default(), 1);
+    assert!(
+        pipeline
+            .shutdown(Instant::now() + SHUTDOWN_DEADLINE)
+            .is_clean()
+    );
+    assert!(!status.health_problems().is_empty());
+    let coverage = status.coverage.unwrap();
+    assert_eq!(coverage.generation, 0);
+    assert!(coverage.requested.udp_monitor && coverage.running.udp_monitor);
+    assert!(coverage.delivery.is_none());
+    assert!(coverage.last_scan.is_none());
+    assert!(!coverage.checks.is_truncated());
+    for (key, state) in [
+        ("configuration", "stale"),
+        ("scan_worker", "unavailable"),
+        ("store", "unavailable"),
+        ("delivery", "unavailable"),
+        ("detectors", "unavailable"),
+        ("udp_monitor", "unknown"),
+        ("dns_queries", "off"),
+    ] {
+        assert!(
+            coverage
+                .checks
+                .items()
+                .iter()
+                .any(|check| check.name.as_str() == key && check.state.as_str() == state),
+            "{key}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn production_status_has_room_for_opt_ins_and_detects_stopped_workers() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    use sha2::Digest;
+    use syte_common::limits::STATUS_COUNTERS_MAX;
+    use syte_common::{Config, EventStamper, Sha256};
+    use syte_trusted_files::config_file::Origin;
+
+    use crate::alerts::{AlertService, KEEP_ALL};
+    use crate::daemon::datagrams::Datagrams;
+    use crate::pipeline::{Pipeline, SHUTDOWN_DEADLINE};
+    use crate::probe::features::Features;
+    use crate::probe::{Host, Namespaces, NsState};
+    use crate::stage::CountingConsumer;
+    use crate::stage::lineage::Lineage;
+    use crate::test_support::TempDir;
+
+    let tmp = TempDir::new("coverage-shape");
+    let pack = tmp.path().join("pack");
+    for name in ["", "behavior", "behavior/execution", "yara"] {
+        let dir = pack.join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut manifest = String::from(
+        "#pack-manifest 1\n#pack: default\n#version: 1\n#min_agent: 0.0.0\n\
+         #created: 2026-12-13\n#format_behavior: 1\n#format_yara: 1\n\n",
+    );
+    for (name, text) in [
+        (
+            "behavior/execution/LNX-EXEC-0001.yaml",
+            "format: 1\nid: LNX-EXEC-0001\ntitle: T\ndescription: D\n\
+             false_positives: [none known]\nseverity: low\nconfidence: low\nevent: process.exec\n",
+        ),
+        ("yara/check.yar", "rule demo { condition: false }"),
+    ] {
+        let digest = Sha256::from_bytes(sha2::Sha256::digest(text.as_bytes()).into());
+        manifest.push_str(&format!("{digest} {} {name}\n", text.len()));
+        fs::write(pack.join(name), text).unwrap();
+        fs::set_permissions(pack.join(name), fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let path = pack.join("pack.manifest");
+    fs::write(&path, manifest).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    let config = Config::from_toml_str(&format!(
+        "[agent]\nudp_monitor = true\ndns_queries = true\nscan_downloads = true\n\
+         watch_user_persistence = true\n[rules]\npackaged_dir = {pack:?}\nlocal_dir = {:?}",
+        tmp.path().join("local")
+    ))
+    .unwrap();
+    let rules = crate::rules::load(&config, None, &tmp.path().join("passwd")).unwrap();
+    assert!(rules.pack().is_some());
+    let config = Arc::new(ConfigState::new(config, Origin::File, rules));
+    let host = Host {
+        namespaces: Namespaces {
+            pid: NsState::Initial,
+            time: NsState::Initial,
+        },
+        features: Features::all_available(),
+    };
+    let registered = crate::sensors::with_embedded_object(&host);
+    let boot_id = BootId::from_bytes([3; 16]);
+    let host_id = HostId::from_bytes([4; 16]);
+    let mut pipeline = Pipeline::start(
+        1024,
+        vec![],
+        EventStamper::new(boot_id, host_id),
+        Box::new(CountingConsumer::new()),
+        Box::new(|| {}),
+    )
+    .unwrap();
+    // Only the counter sources, never the sensors or kernel programs.
+    for counters in registered.counters {
+        pipeline.add_counters(counters);
+    }
+    pipeline.add_counters(Lineage::new(registered.health.seed.clone()).stats());
+    pipeline.add_counters(Arc::<Datagrams>::default());
+    let (service, path) = AlertService::start(&tmp.path().join("state"), KEEP_ALL).unwrap();
+    let hub = Arc::new(Hub::new(1 << 20, 1 << 22).unwrap());
+    let (observer, observe_thread) = Observer::start(Arc::clone(&hub), tmp.path().into()).unwrap();
+    let (scanner, scan_thread) = Scanner::start(
+        Arc::clone(&config),
+        Arc::clone(&hub),
+        boot_id,
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    let source = StatusSource {
+        stats: pipeline.stats(),
+        host_id,
+        boot_id,
+        started: Instant::now(),
+        config,
+        alerts: Some(service.stats()),
+        capabilities: host.capabilities(registered.requires),
+        observer: Some(observer),
+        policy: None,
+        scanner: Some(scanner),
+    };
+    let status = source.status(&hub, &Counters::default(), 1);
+    let deadline = Instant::now() + SHUTDOWN_DEADLINE;
+    assert!(observe_thread.shutdown(deadline));
+    assert!(scan_thread.shutdown(deadline));
+    let stopped = source.status(&hub, &Counters::default(), 1);
+    drop(path);
+    assert!(service.shutdown(deadline));
+    assert!(pipeline.shutdown(deadline).is_clean());
+    assert!(!status.pipeline.is_truncated());
+    // Leave room for daemon-private file, home and pre-exec counter sources.
+    assert!(status.pipeline.items().len() + 18 + 11 + 12 <= STATUS_COUNTERS_MAX);
+    for key in [
+        "sensor.process.records.no_key",
+        "sensor.process.fork.records.no_key",
+        "sensor.process.exit.records.no_key",
+        "sensor.process.records.unknown_kind",
+        "sensor.process.exit.last_thread_unknown",
+        "tree.evicted",
+        "tree.seeds_rejected",
+        "network.udp.active",
+        "network.dns.enabled",
+    ] {
+        assert!(
+            status
+                .pipeline
+                .items()
+                .iter()
+                .any(|c| c.name.as_str() == key),
+            "{key}"
+        );
+    }
+    for key in [
+        "alerts.store_available",
+        "rules.active",
+        "yara.public_rules",
+    ] {
+        assert!(
+            status
+                .pipeline
+                .items()
+                .iter()
+                .any(|c| c.name.as_str() == key && c.value == 1),
+            "{key}"
+        );
+    }
+    for (report, expected) in [(&status, "live"), (&stopped, "unavailable")] {
+        let coverage = report.coverage.as_ref().unwrap();
+        assert!(!coverage.checks.is_truncated());
+        assert!(coverage.running.scan_downloads && coverage.running.watch_user_persistence);
+        assert!(coverage.running.udp_monitor && coverage.running.dns_queries);
+        for name in ["scan_worker", "observations"] {
+            assert!(
+                coverage
+                    .checks
+                    .items()
+                    .iter()
+                    .any(|c| c.name.as_str() == name && c.state.as_str() == expected)
+            );
+        }
+    }
+    let line = ResponseLine {
+        id: Some(RequestId::new(1)),
+        response: Response::Status(status),
+    };
+    let wire = line.encode().unwrap();
+    assert_eq!(
+        ResponseLine::decode(&wire),
+        Ok(syte_common::Decoded::Message(line))
+    );
 }
 
 #[cfg(test)]

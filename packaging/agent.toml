@@ -19,18 +19,35 @@
 #state_dir = "/var/lib/syte"
 # Least severe log record written: error, warn, info, debug or trace.
 #log_level = "info"
+# These monitors do not block activity. Authorized readers can see network
+# endpoints, DNS names, home paths and file metadata. Restart even to opt out.
+# Observe local and remote UDP endpoints and payload lengths, not the
+# sending process. Header-only unless DNS questions are enabled. Restart.
+#udp_monitor = false
+# Read bounded outgoing UDP/53 payloads for DNS question names, which can
+# reveal browsing history. Requires udp_monitor = true. Restart.
+#dns_queries = false
+# Read eligible files directly in watched Downloads directories after a
+# write closes or a file moves in. Contents may be private. Restart.
+#scan_downloads = false
+# Observe paths and metadata for selected shell startup, SSH authorization,
+# autostart and user unit files, not their contents or writer. Restart.
+#watch_user_persistence = false
 
 [store]
-# How long an acknowledged alert is kept after its acknowledgement, in
-# milliseconds (1 to 3650 days); unacknowledged alerts never age out.
-# Restart.
+# Age limit after acknowledgement in milliseconds (1 to 3650 days).
+# Open incidents defer age removal. Unacknowledged alerts are never
+# pruned, even under the size cap. Restart.
 #retention_ms = 7776000000
-# Audit records of removed alerts and of other actions, in milliseconds
-# (1 to 3650 days). Restart.
+# Audit age limit in milliseconds (1 to 3650 days). Records for stored
+# alerts and protected recovery evidence can outlive it. Restart.
 #audit_retention_ms = 31536000000
-# Size cap of the store in bytes (16777216 to 68719476736). Above it the
-# least recently changed alerts are removed, acknowledged ones first, and
-# the health alert agent:store-capped is raised. Restart.
+# Budget for database pages in use, not disk usage (16777216 to 68719476736
+# bytes). New alerts and repeats must leave 64 KiB for acknowledgements.
+# Only acknowledged alerts can be reclaimed, oldest change first, even
+# before expiry. If the write still cannot fit, it and any reclamation
+# roll back. agent:store-capped signals reclamation, not every refusal.
+# Check delivery and losses in "syte-ctl status". Restart.
 #max_bytes = 268435456
 
 [pipeline]
@@ -50,7 +67,9 @@
 #client_buffer_bytes = 2097152
 
 [response]
-# Response mode: off, audit (detect and alert) or protect.
+# Response mode: off, audit (detect and alert) or protect. For behavior
+# rules, off is a default: explicit mode overrides can enable non-deprecated
+# rules. It does not stop collection, SHA-256 IOC checks or YARA scans.
 # protect lets local root confirm manual actions. Rules never act automatically.
 #mode = "audit"
 # Experimental exec denial for direct files in /var/tmp requires a preexec-lab

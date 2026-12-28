@@ -40,6 +40,7 @@ pub struct YaraRules {
     rules: yara_x::Rules,
     generation: u64,
     rule_count: usize,
+    public_rule_count: usize,
     pattern_count: usize,
     compiled_bytes: usize,
 }
@@ -61,6 +62,11 @@ impl YaraRules {
         self.rule_count
     }
 
+    /// Rules that can report a match, excluding private helpers.
+    pub const fn public_rule_count(&self) -> usize {
+        self.public_rule_count
+    }
+
     /// Patterns in the set, over all rules.
     pub const fn pattern_count(&self) -> usize {
         self.pattern_count
@@ -77,6 +83,7 @@ impl fmt::Debug for YaraRules {
         f.debug_struct("YaraRules")
             .field("generation", &self.generation)
             .field("rule_count", &self.rule_count)
+            .field("public_rule_count", &self.public_rule_count)
             .field("pattern_count", &self.pattern_count)
             .field("compiled_bytes", &self.compiled_bytes)
             .finish_non_exhaustive()
@@ -121,9 +128,12 @@ fn cut(text: &str, max: usize) -> &str {
 
 /// The alert rule id of a rule, `yara:<namespace>:<rule>` (YARA.md 8),
 /// must fit [`NAME_MAX_BYTES`] whole: a cut id would merge distinct rules
-/// in dedupe and allowlists. Private rules raise no alert.
-fn check_ids(rules: &yara_x::Rules, diags: &mut Diagnostics) {
+/// in dedupe and allowlists. Return the number of public rules checked;
+/// private rules raise no alert.
+fn check_ids(rules: &yara_x::Rules, diags: &mut Diagnostics) -> usize {
+    let mut public = 0;
     for rule in rules.iter().filter(|r| !r.is_private()) {
+        public += 1;
         let (ns, name) = (rule.namespace(), rule.identifier());
         let len = YARA_RULE_PREFIX.len() + ns.len() + 1 + name.len();
         if len > NAME_MAX_BYTES {
@@ -139,6 +149,7 @@ fn check_ids(rules: &yara_x::Rules, diags: &mut Diagnostics) {
             );
         }
     }
+    public
 }
 
 /// The checks before anything is parsed: counts, sizes and names.
@@ -332,7 +343,7 @@ pub fn compile(files: &[RuleSource<'_>]) -> Result<YaraRules, YaraError> {
     let compiled_bytes = serialized.len();
     drop(serialized);
     check_totals(rule_count, pattern_count, compiled_bytes, &mut diags);
-    check_ids(&rules, &mut diags);
+    let public_rule_count = check_ids(&rules, &mut diags);
     if !diags.is_empty() {
         return Err(YaraError::new(diags));
     }
@@ -340,6 +351,7 @@ pub fn compile(files: &[RuleSource<'_>]) -> Result<YaraRules, YaraError> {
         rules,
         generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
         rule_count,
+        public_rule_count,
         pattern_count,
         compiled_bytes,
     })
@@ -377,6 +389,25 @@ mod tests {
         for (max, expected) in [(0, ""), (2, "a"), (3, "aé"), (9, "aéb")] {
             assert_eq!(cut("aéb", max), expected);
         }
+    }
+
+    #[test]
+    fn public_count_excludes_private_helpers_but_total_counts_every_definition() {
+        let empty = compile(&[]).unwrap();
+        assert_eq!((empty.rule_count(), empty.public_rule_count()), (0, 0));
+        let helper = RuleSource {
+            name: "helper.yar",
+            bytes: b"private rule helper { condition: true }",
+        };
+        let private = compile(&[helper]).unwrap();
+        assert_eq!((private.rule_count(), private.public_rule_count()), (1, 0));
+        let visible = RuleSource {
+            name: "visible.yar",
+            bytes: b"// private rule in a comment\nrule visible { condition: true }",
+        };
+        let mixed = compile(&[helper, visible]).unwrap();
+        assert_eq!((mixed.rule_count(), mixed.public_rule_count()), (2, 1));
+        assert_eq!(compile(&[visible]).unwrap().public_rule_count(), 1);
     }
 
     #[test]

@@ -6,7 +6,14 @@ window.Agent = (() => {
   const limit = 100;
   const record = x => x !== null && typeof x === 'object' && !Array.isArray(x);
   const uuid = x => typeof x === 'string' && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(x);
+  const canonicalUuid = x => uuid(x) && x === x.toLowerCase();
   const decimal = x => typeof x === 'string' && /^\d{1,20}$/.test(x) && BigInt(x) <= 18446744073709551615n;
+  const unsigned = s => decimal(s) && (s === '0' || !s.startsWith('0'));
+  const validCursor = s => typeof s === 'string' && /^[!-~]{1,128}$/.test(s);
+  const alertId = s => typeof s === 'string' && s.length <= 57 && s[36] === '/' &&
+    canonicalUuid(s.slice(0, 36)) && unsigned(s.slice(37));
+  const sameRun = (previous, current) => previous?.host_id === current.host_id &&
+    previous.boot_id === current.boot_id && BigInt(previous.uptime_ns) <= BigInt(current.uptime_ns);
   const items = list => Array.isArray(list) ? list : Array.isArray(list?.items) ? list.items : [];
 
   function text(value) {
@@ -29,6 +36,10 @@ window.Agent = (() => {
       [/agent refused/, 'Read unavailable', 'The agent refused this request or the data is unavailable.'],
       [/invalid desktop request/, 'Invalid request', 'The desktop request was rejected by the local bridge.'],
       [/stale snapshot/, 'Stale snapshot', 'The agent restarted or reloaded. Refresh to read a consistent snapshot.'],
+      [/stalled cursor/, 'Invalid response', 'Alert cursor stalled or repeated. This page was not accepted.'],
+      [/broken cursor/, 'Invalid response', 'The alert cursor is invalid. This page was not accepted.'],
+      [/cursor refused/, 'Read unavailable', 'The agent refused this read. The saved alert cursor may no longer be valid.'],
+      [/unreadable alert/, 'Unreadable alert', 'A single record exceeds the response limit. Catch-up stopped before it.'],
       [/not found|missing/, 'Not found', 'The requested record or local component could not be found.'],
       [/disconnect|stopped|connection refused|offline|unreachable|not running|no socket/, 'Disconnected', 'Check that the local agent is running and its control socket is available.'],
       [/incompatible|version|unsupported|does not support|protocol/, 'Incompatible response', 'Check that the agent, CLI and desktop versions match.'],
@@ -80,15 +91,45 @@ window.Agent = (() => {
       (value == null || wireText(value, 512));
   }
 
+  function checkCoverage(coverage) {
+    const monitors = ['udp_monitor', 'dns_queries', 'scan_downloads', 'watch_user_persistence'];
+    const states = ['live', 'off', 'restart_required', 'paused', 'degraded', 'stale', 'unavailable', 'unknown'];
+    const code = value => typeof value === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(value);
+    const u32 = n => Number.isInteger(n) && n >= 0 && n <= 0xffffffff;
+    check(record(coverage) && unsigned(coverage.generation));
+    for (const settings of [coverage.requested, coverage.running]) {
+      check(record(settings) && monitors.every(key => typeof settings[key] === 'boolean'));
+    }
+    const { checks, delivery, last_scan: scan } = coverage;
+    check((Array.isArray(checks) || (checks?.truncated === true && Array.isArray(checks.items))) &&
+      items(checks).length <= 64 && items(checks).every(row => code(row?.name) && states.includes(row.state) &&
+        code(row.reason) && typeof row.required === 'boolean' &&
+        (!Object.hasOwn(row, 'last_success_age_s') || u32(row.last_success_age_s))));
+    if (delivery != null) {
+      check(record(delivery) && typeof delivery.degraded === 'boolean' && typeof delivery.over_budget === 'boolean' &&
+        [delivery.episodes, delivery.losses, delivery.retries].every(unsigned) &&
+        (delivery.last_write_age_s == null || u32(delivery.last_write_age_s)));
+    }
+    if (scan != null) {
+      check(record(scan) && canonicalUuid(scan.boot_id) &&
+        [scan.generation, scan.ioc_hashes, scan.yara_rules, scan.bytes, scan.elapsed_ns].every(unsigned) &&
+        [scan.files, scan.matched, scan.clean, scan.skipped, scan.timed_out].every(u32) &&
+        scan.files === scan.matched + scan.clean + scan.skipped + scan.timed_out &&
+        (scan.stopped == null || code(scan.stopped)) && (scan.complete == null || typeof scan.complete === 'boolean') &&
+        [scan.findings_queued, scan.findings_dropped].every(n => n == null || u32(n)));
+    }
+  }
+
   async function status() {
     const data = await read('status');
     const s = data[0];
-    check(data.length === 1 && uuid(s?.host_id) && uuid(s.boot_id) && decimal(s.uptime_ns) &&
+    check(data.length === 1 && canonicalUuid(s?.host_id) && canonicalUuid(s.boot_id) && unsigned(s.uptime_ns) &&
       Number.isSafeInteger(s.schema_version) && s.schema_version > 0 && text(s.agent_version) !== 'Unavailable');
-    // One reason per required probe plus up to five pipeline failures.
+    if (s.coverage != null) checkCoverage(s.coverage);
+    // Native health includes probe, pipeline, delivery and coverage failures.
     const problems = s.health_problems;
     check(problems === undefined || (Array.isArray(problems) && problems.length <= 128 + 5 &&
-      problems.every(reason => typeof reason === 'string' && reason.length > 0)));
+      problems.every(reason => typeof reason === 'string' && reason.length > 0 && reason.length <= 512)));
     for (const [name, max] of [['sensors', 64], ['pipeline', 256], ['capabilities', 128]]) {
       const list = s[name];
       if (list === undefined) continue;
@@ -109,8 +150,10 @@ window.Agent = (() => {
     check(data.length === 1 && uuid(body?.boot_id) && decimal(body.generation) &&
       (body.generation === '0' || !body.generation.startsWith('0')) &&
       ['off', 'audit', 'protect'].includes(body.configured_mode));
-    if (body.boot_id !== status?.boot_id || items(status.pipeline).some(row =>
-      row.name === 'config.reloads' && row.value !== body.generation)) throw failure('stale snapshot');
+    if (body.boot_id !== status?.boot_id || (status.coverage && status.coverage.generation !== body.generation) ||
+        items(status.pipeline).some(row => row.name === 'config.reloads' && row.value !== body.generation)) {
+      throw failure('stale snapshot');
+    }
     return body;
   }
 
@@ -138,15 +181,16 @@ window.Agent = (() => {
     return body;
   }
 
-  function alertRecord(line) {
+  function alertRecord(line, host) {
     const body = line?.body;
     const event = body?.alert;
     const payload = event?.payload;
     const ns = payload?.evidence?.last_seen ?? event?.ts_wall;
-    check(line?.type === 'alert' && typeof body?.cursor === 'string' && /^[!-~]{1,128}$/.test(body.cursor) &&
-      event?.kind === 'alert.raise' &&
-      uuid(event.boot_id) && decimal(event.event_id) && decimal(ns) && record(payload) &&
+    check(line?.type === 'alert' && event?.kind === 'alert.raise' && canonicalUuid(event.host_id) &&
+      canonicalUuid(event.boot_id) && unsigned(event.event_id) && unsigned(ns) && record(payload) &&
       typeof payload.severity === 'string' && record(payload.evidence));
+    if (event.host_id !== host) throw failure('stale snapshot');
+    if (!validCursor(body.cursor)) throw failure('broken cursor');
     const state = body.state;
     check(state == null || (record(state) && (state.acknowledged == null || record(state.acknowledged)) &&
       (state.reopened === undefined || typeof state.reopened === 'boolean')));
@@ -161,35 +205,64 @@ window.Agent = (() => {
     };
   }
 
-  async function alerts(previous) {
+  async function alerts(previous, scope) {
     // ctl lists changes oldest first. Look past full activity-only pages, but
     // never advance the opaque cursor on a failed, malformed or repeated page.
+    let cursor = previous?.cursor;
+    let pageSize = previous?.pageSize ?? limit;
+    if ((cursor !== undefined && !validCursor(cursor)) || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > limit) {
+      throw failure('invalid desktop request');
+    }
+    const host = scope?.host_id ?? (await status()).host_id;
     const deadline = performance.now() + 1500;
     const rows = [];
-    let cursor = previous?.cursor;
-    const seen = new Set([cursor]);
+    const recent = previous?.recent ?? [];
+    const seen = new Set([cursor, ...recent, ...(previous?.allAlerts ?? []).map(row => row.body.cursor)]);
+    // Brent's cycle detector keeps one page boundary for progressively longer
+    // spans. A loop longer than the recent window still revisits a checkpoint.
+    let checkpoint = previous?.checkpoint ?? { cursor, pages: 0, span: 1 };
     let partial = false;
     let newerError = null;
-    for (let page = 0; page < 4; page++) {
+    for (let attempt = 0; attempt < 4; attempt++) {
       try {
-        const lines = await read('alerts.list', { limit, since: cursor });
-        check(lines.length <= limit);
-        const batch = lines.map(alertRecord);
+        const lines = await read('alerts.list', { limit: pageSize, since: cursor });
+        check(lines.length <= pageSize);
+        const batch = lines.map(line => alertRecord(line, host));
         for (const row of batch) {
-          check(!seen.has(row.body.cursor));
+          if (seen.has(row.body.cursor) || row.body.cursor === checkpoint.cursor) throw failure('stalled cursor');
           seen.add(row.body.cursor);
         }
         rows.push(...batch);
-        cursor = batch.at(-1)?.body.cursor ?? cursor;
-        partial = batch.length === limit;
+        if (batch.length) {
+          cursor = batch.at(-1).body.cursor;
+          const pages = checkpoint.pages + 1;
+          checkpoint = pages === checkpoint.span ?
+            { cursor, pages: 0, span: Math.min(checkpoint.span * 2, Number.MAX_SAFE_INTEGER) } : { ...checkpoint, pages };
+        }
+        partial = batch.length === pageSize;
         if (!partial || batch.some(a => !a.activity) || performance.now() >= deadline) break;
       } catch (error) {
+        if (error.title === 'Response too large') {
+          // Shrink at the same cursor. A slow read can exhaust the budget
+          // before the next attempt, so keep the smaller size across refreshes.
+          if (pageSize > 1) {
+            pageSize = Math.floor(pageSize / 4) || 1;
+            if (attempt < 3 && performance.now() < deadline) continue;
+          } else error = failure('unreadable alert');
+        }
+        if (cursor !== undefined && error.title === 'Invalid request') error = failure('broken cursor');
+        if (cursor !== undefined && error.title === 'Read unavailable') error = failure('cursor refused');
+        error.blocked = error.title === 'Invalid response' || error.title === 'Unreadable alert' ||
+          (cursor !== undefined && error.title === 'Read unavailable');
+        error.pageSize = pageSize;
         if (cursor === undefined) throw error;
         partial = true;
         newerError = error;
         break;
       }
     }
+    // Detect cycles across refreshes even when Activity has already been evicted.
+    const cursors = recent.concat(rows.map(row => row.body.cursor)).slice(-4 * limit);
     const latest = new Map();
     for (const row of [...rows.reverse(), ...(previous?.allAlerts ?? [])]) {
       if (!latest.has(row.id)) latest.set(row.id, row);
@@ -199,16 +272,30 @@ window.Agent = (() => {
     let slots = 2 * limit - history.filter(a => !a.activity).length;
     const allAlerts = history.filter(a => !a.activity || slots-- > 0).slice(0, 2 * limit);
     const truncated = Boolean(previous?.truncated) || latest.size > allAlerts.length;
-    return { allAlerts, cursor, truncated, partial, newerError };
+    return { allAlerts, cursor, truncated, partial, newerError, checkpoint, recent: cursors, pageSize: partial ? pageSize : limit };
   }
 
-  async function show(id) {
-    const [boot, event] = typeof id === 'string' ? id.split('/') : [];
-    check(uuid(boot) && decimal(event) && id === `${boot}/${event}`);
-    const lines = await read('alerts.show', { id });
-    const alert = alertRecord(lines[0]);
+  async function confirmRun(scope) {
+    if (!sameRun(scope, await status())) throw failure('stale snapshot');
+  }
+
+  async function show(id, scope) {
+    if (!alertId(id)) throw failure('invalid desktop request');
+    if (scope === null) throw failure('stale snapshot');
+    scope ??= await status();
+    let lines;
+    try {
+      lines = await read('alerts.show', { id });
+    } catch (error) {
+      if (error.title === 'Not found') await confirmRun(scope);
+      throw error;
+    }
+    const alert = alertRecord(lines[0], scope.host_id);
     const events = lines.slice(1);
     check(alert.id === id && events.length <= 32 && events.every(line => line?.type === 'event' && record(line.body)));
+    // A retained alert can predate this boot. Check the responding agent,
+    // not the stored event's boot, before displaying a separate lookup.
+    await confirmRun(scope);
     return { alert, events };
   }
 
@@ -225,7 +312,6 @@ window.Agent = (() => {
 
   const recordScopes = Object.freeze(['path', 'hash', 'lineage', 'user', 'rule']);
   const nonEmpty = value => (typeof value === 'string' ? value.length : (value.str ?? value.hex ?? '').length) > 0;
-  const unsigned = s => decimal(s) && (s === '0' || !s.startsWith('0'));
 
   function checkAction(row) {
     const { action, actor, dry_run, outcome, alert, allowlist } = row;
@@ -338,10 +424,74 @@ window.Agent = (() => {
       observationCauses.every(name => Number.isSafeInteger(value[name]) && value[name] >= 0 && value[name] <= 4294967295));
   }
 
+  function activityEndpoint(value) {
+    if (!socketAddress(value)) return false;
+    const host = value.slice(0, value.lastIndexOf(':'));
+    if (value[host.length + 1] === '0') return false;
+    if (!host.startsWith('[')) {
+      const first = Number(host.split('.')[0]);
+      return host !== '0.0.0.0' && (first < 224 || first > 239);
+    }
+    const [ip, scope] = host.slice(1, -1).split('%');
+    if (scope !== undefined && (!/^[1-9]\d{0,9}$/.test(scope) || Number(scope) > 4294967295)) return false;
+    if (ip === '::' || /^ff[\da-f]{2}:/.test(ip)) return false;
+    // Rust formats mapped IPv4 addresses in dotted decimal, unlike URL.
+    if (ip.startsWith('::ffff:') && ipv4(ip.slice(7))) return true;
+    if (/^::ffff:[\da-f]{1,4}:[\da-f]{1,4}$/.test(ip)) return false;
+    try {
+      return new URL(`https://[${ip}]`).hostname === `[${ip}]`;
+    } catch { return false; }
+  }
+
+  function flowTime(flow) {
+    check(record(flow) && Object.keys(flow).every(k => ['process', 'remote', 'started', 'established',
+      'closed', 'failed', 'sent', 'received'].includes(k)) && processKey(flow.process) && flow.process.pid > 0 &&
+      activityEndpoint(flow.remote) && typeof flow.failed === 'boolean' && unsigned(flow.started) &&
+      flow.started !== '0' && BigInt(flow.started) >= BigInt(flow.process.start_ns));
+    const established = Object.hasOwn(flow, 'established');
+    const closed = Object.hasOwn(flow, 'closed');
+    check(established || closed);
+    if (established) check(!flow.failed && unsigned(flow.established) && BigInt(flow.established) >= BigInt(flow.started));
+    if (closed) check(unsigned(flow.closed) && BigInt(flow.closed) >= BigInt(flow.established ?? flow.started));
+    if (Object.hasOwn(flow, 'sent') || Object.hasOwn(flow, 'received')) {
+      check(closed && unsigned(flow.sent) && unsigned(flow.received));
+    }
+    return BigInt(flow.closed ?? flow.established);
+  }
+
+  function datagramTime(packet) {
+    check(record(packet) && Object.keys(packet).every(k => ['local', 'remote', 'outbound', 'at', 'bytes', 'query'].includes(k)) &&
+      activityEndpoint(packet.local) && activityEndpoint(packet.remote) &&
+      packet.local.startsWith('[') === packet.remote.startsWith('[') && typeof packet.outbound === 'boolean' &&
+      unsigned(packet.at) && packet.at !== '0' && Number.isSafeInteger(packet.bytes) && packet.bytes >= 0 &&
+      packet.bytes <= (packet.local.startsWith('[') ? 65527 : 65507));
+    if (Object.hasOwn(packet, 'query')) {
+      const name = packet.query;
+      check(packet.outbound && packet.remote.endsWith(':53') && typeof name === 'string' && name.length <= 253 &&
+        packet.bytes >= 18 + name.length && name.split('.').every(label => /^[a-z0-9_-]{1,63}$/.test(label) &&
+          !label.startsWith('-') && !label.endsWith('-')));
+    }
+    return BigInt(packet.at);
+  }
+
+  // Independent of the sampled holders and their observation window.
+  function recentActivity(sample, field, time) {
+    if (!Object.hasOwn(sample, field)) return undefined;
+    const rows = observationList(sample[field], 64);
+    let previous;
+    for (const row of rows) {
+      const at = time(row);
+      check(previous === undefined || previous >= at);
+      previous = at;
+    }
+    return rows;
+  }
+
   async function observations() {
     const data = await read('observations');
     const s = data[0];
-    check(data.length === 1 && record(s) && Object.keys(s).length === 11 &&
+    check(data.length === 1 && record(s) && Object.keys(s).every(k => ['boot_id', 'observed_ns', 'age_ns',
+      'stale', 'incomplete', 'eligible', 'offered', 'processes', 'sockets', 'gaps', 'socket_gaps', 'tcp_flows', 'udp_activity'].includes(k)) &&
       uuid(s.boot_id) && canonical(s.observed_ns, 20) && canonical(s.age_ns, 20) &&
       typeof s.stale === 'boolean' && typeof s.incomplete === 'boolean' &&
       Number.isSafeInteger(s.eligible) && s.eligible >= 0 && s.eligible <= 4294967295 &&
@@ -380,13 +530,16 @@ window.Agent = (() => {
     return {
       boot_id: s.boot_id, observed_ns: s.observed_ns, age_ns: s.age_ns, stale: s.stale,
       incomplete: s.incomplete, eligible: s.eligible, offered: s.offered,
-      processes, sockets, gaps: s.gaps, socket_gaps: s.socket_gaps
+      processes, sockets, gaps: s.gaps, socket_gaps: s.socket_gaps,
+      tcp_flows: recentActivity(s, 'tcp_flows', flowTime),
+      udp_activity: recentActivity(s, 'udp_activity', datagramTime)
     };
   }
 
   // The recorded result of the last `syte-ctl update check`, not a
   // live check: the page never fetches releases or installs anything.
   const semver = x => typeof x === 'string' && /^(0|[1-9]\d{0,18})\.(0|[1-9]\d{0,18})\.(0|[1-9]\d{0,18})$/.test(x);
+  const updateErrors = ['update download failed', 'update installation failed; check installed version and service state'];
   async function updateStatus() {
     const data = await read('update.status');
     const s = data[0];
@@ -394,9 +547,13 @@ window.Agent = (() => {
       (s.latest_version === null || semver(s.latest_version)) && typeof s.verified === 'boolean' &&
       typeof s.update_available === 'boolean' && ['stable', 'beta'].includes(s.channel) &&
       (s.checked_at === null || (typeof s.checked_at === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(s.checked_at))) &&
-      (s.error === null || (typeof s.error === 'string' && s.error.length > 0 && s.error.length <= 512)) &&
-      (s.verified || s.latest_version === null) && (!s.update_available || (s.verified && s.checked_at !== null)));
-    return s;
+      (s.error === null || (typeof s.error === 'string' && s.error.length > 0 && wireText(s.error, 512) &&
+        !/[\u0000-\u001f\u007f-\u009f]/.test(s.error))) &&
+      s.verified === (s.latest_version !== null) && (!s.verified || s.checked_at !== null) &&
+      (!s.update_available || s.verified));
+    if (s.error === null) return s;
+    const error = updateErrors.find(reason => reason === s.error) ?? 'update failed; details unavailable';
+    return { ...s, error };
   }
 
   // Acknowledgement (docs/architecture/DESKTOP-ACK.md). The page only asks;
@@ -453,5 +610,5 @@ window.Agent = (() => {
     return { cancel, detach: () => { cancel(); ackListeners.delete(gen); } };
   }
 
-  return Object.freeze({ status, alerts, show, processes, actions, allowlist, rules, config, observations, updateStatus, recordScopes, items, text, processKey, ackSupport, acknowledge });
+  return Object.freeze({ status, sameRun, confirmRun, alerts, alertId, show, processes, actions, allowlist, rules, config, observations, updateStatus, recordScopes, items, text, processKey, ackSupport, acknowledge });
 })();

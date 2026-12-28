@@ -18,8 +18,9 @@ use syte_common::{
     User, UserId, WallTime,
 };
 use syte_store::{
-    AlertChangeQuery, AlertQuery, AuditedAction, IncidentClose, IncidentRecord, ManualLog,
-    NewAllowlistEntry, Pruned, Retention, Store,
+    ACK_HEADROOM_BYTES, AlertChangeQuery, AlertQuery, AuditedAction, ConditionalAck, Error,
+    IncidentClose, IncidentRecord, ManualLog, NewAllowlistEntry, PRUNE_BATCH_MAX, Pruned,
+    Retention, Store,
 };
 
 const BOOT: BootId = BootId::from_bytes([6; 16]);
@@ -821,6 +822,609 @@ fn populated(n: u64) -> Fixture {
 fn page_bytes(dir: &Path) -> u64 {
     let pages = pragma(dir, "page_count") - pragma(dir, "freelist_count");
     u64::try_from(pages * pragma(dir, "page_size")).unwrap()
+}
+
+/// Real overflow pages, using bounded, non-UTF-8 file evidence.
+fn large_alert(id: u64, first: u64, n: usize) -> (Event, Vec<Event>) {
+    let ids: Vec<_> = (first..).take(n).collect();
+    let files = ids
+        .iter()
+        .map(|&id| {
+            event(
+                id,
+                EventPayload::FileWriteClose(FileEvent {
+                    path: PathText::from_bytes(&[0xff; PathText::MAX_BYTES]),
+                    id: None,
+                    meta: None,
+                }),
+            )
+        })
+        .collect();
+    (alert(id, &ids), files)
+}
+
+/// With no eligible rows left, only free pages can justify another batch.
+/// Each call must give back at least one, so the initial count bounds the walk.
+fn finish_vacuum(f: &mut Fixture, limits: &Retention, now: WallTime, mut done: Pruned) {
+    let initial = pragma(&f.dir, "freelist_count");
+    let mut free = initial;
+    assert_eq!(done.more, free > 0);
+    for _ in 0..initial {
+        if !done.more {
+            break;
+        }
+        done = f.store.prune_acknowledged(limits, now, 1).unwrap();
+        assert_eq!((done.expired, done.capped, done.audit), (0, 0, 0));
+        assert_eq!((done.incidents, done.events), (0, 0));
+        let left = pragma(&f.dir, "freelist_count");
+        assert!(left < free, "vacuum stalled at {free} free pages");
+        free = left;
+        assert_eq!(done.more, free > 0);
+    }
+    assert_eq!((free, done.more), (0, false));
+}
+
+#[test]
+fn bounded_insert_checks_the_whole_transaction_and_accepts_the_exact_cap() {
+    let (raised, files) = large_alert(1, 101, syte_common::limits::ALERT_EVENTS_MAX);
+    let mut reference = fixture();
+    reference.store.store_alert(&raised, &files).unwrap();
+    let live = page_bytes(&reference.dir);
+    let fits = live + ACK_HEADROOM_BYTES;
+    let mut f = fixture();
+    let empty = page_bytes(&f.dir);
+    assert!(empty < live - 1);
+    for cap in [live - 1, live, fits - 1] {
+        let err = f
+            .store
+            .store_alert_bounded(&raised, &files, cap)
+            .unwrap_err();
+        assert!(matches!(err, Error::Capacity), "{err}");
+        assert_eq!(page_bytes(&f.dir), empty);
+    }
+    drop(f.store);
+    f.store = Store::open(&f.dir).unwrap();
+    assert_eq!(page_bytes(&f.dir), empty);
+    assert_eq!(f.store.last_change().unwrap().get(), 0);
+    for table in ["alerts", "events", "alert_events", "action_audit"] {
+        assert_eq!(count(&f.dir, table), 0, "{table}");
+    }
+
+    // Create reusable pages without changing alert data. The allocated
+    // database now exceeds the cap even though the live insert fits.
+    raw(&f.dir)
+        .execute_batch(
+            "INSERT INTO scan_history (profile, started_ns, detail) \
+             VALUES ('test', 0, hex(zeroblob(262144))); DELETE FROM scan_history;",
+        )
+        .unwrap();
+    let allocated = pragma(&f.dir, "page_count") * pragma(&f.dir, "page_size");
+    assert!(u64::try_from(allocated).unwrap() > fits);
+    assert_eq!(page_bytes(&f.dir), empty);
+    let seq = f.store.store_alert_bounded(&raised, &files, fits).unwrap();
+    assert_eq!(seq.get(), 1);
+    assert_eq!(page_bytes(&f.dir), live);
+    assert_eq!(fits - page_bytes(&f.dir), ACK_HEADROOM_BYTES);
+    let detail = f.store.get_alert(key(1)).unwrap().unwrap();
+    assert_eq!(detail.alert.event, raised);
+    assert_eq!(detail.events, files);
+    let err = f.store.store_alert_bounded(&raised, &[], 0).unwrap_err();
+    assert!(matches!(err, Error::DuplicateAlert(k) if k == key(1)));
+    assert_eq!(f.store.last_change().unwrap().get(), 1);
+}
+
+#[test]
+fn validation_and_link_failures_are_not_capacity_or_partial_writes() {
+    let mut f = fixture();
+    let raised = alert(1, &[101]);
+    let oversized = vec![file_event(101); syte_common::limits::ALERT_EVENTS_MAX + 1];
+    assert!(matches!(
+        f.store.store_alert_bounded(&raised, &oversized, 0),
+        Err(Error::Encode)
+    ));
+    assert!(matches!(
+        f.store.store_alert_bounded(&raised, &[file_event(102)], 0),
+        Err(Error::EventNotCited(k)) if k == key(102)
+    ));
+    // Duplicate link fails after the alert, event and first link were written.
+    assert!(matches!(
+        f.store.store_alert_bounded(&raised, &oversized[..2], 0),
+        Err(Error::Database(_))
+    ));
+    assert_eq!(f.store.last_change().unwrap().get(), 0);
+    for table in ["alerts", "events", "alert_events"] {
+        assert_eq!(count(&f.dir, table), 0, "{table}");
+    }
+}
+
+#[test]
+fn disconnected_cursor_replays_unseen_alert_once_after_size_pruning_and_restart() {
+    for restart in [false, true] {
+        let mut f = fixture();
+        let limits = Retention {
+            max_bytes: page_bytes(&f.dir),
+            ..retention(30, 30)
+        };
+        let (old, evidence) = large_alert(1, 101, 16);
+        f.store
+            .store_alert_bounded(&old, &evidence, u64::MAX)
+            .unwrap();
+        ack(&mut f, 1, 0);
+        f.store
+            .record_incident(&incident(1, None), Some(key(1)))
+            .unwrap();
+        let cursor = f.store.last_change().unwrap();
+
+        // The client disconnects. Both alerts cite event 116.
+        let (unseen, files) = large_alert(2, 116, 8);
+        f.store
+            .store_alert_bounded(&unseen, &files, 1 << 20)
+            .unwrap();
+        f.store
+            .record_incident(&incident(1, Some(2)), Some(key(2)))
+            .unwrap();
+        let end = f.store.last_change().unwrap();
+        let before = page_bytes(&f.dir);
+        let done = f.store.prune_acknowledged(&limits, wall(3), 1).unwrap();
+        assert_eq!((done.capped, done.events), (1, 15));
+        finish_vacuum(&mut f, &limits, wall(3), done);
+        assert!(limits.max_bytes < done.bytes && done.bytes < before);
+        assert_eq!(done.bytes, page_bytes(&f.dir));
+        assert!(!stored(&f, 1));
+        assert!(matches!(
+            f.store
+                .store_alert_bounded(&alert(3, &[]), &[], limits.max_bytes),
+            Err(Error::Capacity)
+        ));
+        if restart {
+            drop(f.store);
+            f.store = Store::open(&f.dir).unwrap();
+        }
+        let again = f.store.prune_acknowledged(&limits, wall(4), 1).unwrap();
+        assert_eq!((again.expired, again.capped, again.more), (0, 0, false));
+        assert_eq!(f.store.last_change().unwrap(), end);
+        let linked = f.store.get_incident(key(1)).unwrap().unwrap();
+        assert_eq!(linked.alerts, [key(2)]);
+        assert_eq!(f.store.get_alert(key(2)).unwrap().unwrap().events, files);
+        for acknowledged in [None, Some(false)] {
+            let mut query = AlertChangeQuery {
+                after: Some(cursor),
+                acknowledged,
+                limit: 1,
+            };
+            let page = f.store.list_alert_change_page(&query).unwrap();
+            assert_eq!(page.alerts.len(), 1);
+            assert_eq!(page.alerts[0].alert.event, unseen);
+            assert_eq!(page.next, page.alerts[0].alert.changed);
+            assert!(cursor < page.next && page.next < end);
+            query.after = Some(page.next);
+            let tail = f.store.list_alert_change_page(&query).unwrap();
+            assert!(tail.alerts.is_empty());
+            assert_eq!(tail.next, end, "the last change was to the incident");
+        }
+    }
+}
+
+#[test]
+fn capacity_below_the_cap_recovers_only_after_acknowledgement() {
+    for (spare, first, removed) in [(0, 201, 16), (1, 201, 16), (4, 116, 15)] {
+        retry_large_insert(spare, first, removed);
+    }
+}
+
+fn retry_large_insert(spare: u64, first: u64, removed: usize) {
+    let mut f = fixture();
+    let (old, evidence) = large_alert(1, 101, 16);
+    f.store.store_alert(&old, &evidence).unwrap();
+    let page = u64::try_from(pragma(&f.dir, "page_size")).unwrap();
+    let limits = Retention {
+        max_bytes: page_bytes(&f.dir) + ACK_HEADROOM_BYTES + spare * page,
+        ..retention(30, 30)
+    };
+    // Starting at 116 shares the last event with the row being reclaimed.
+    let (next, files) = large_alert(2, first, 8);
+    assert!(matches!(
+        f.store.store_alert_bounded(&next, &files, limits.max_bytes),
+        Err(Error::Capacity)
+    ));
+    let blocked = f.store.prune_acknowledged(&limits, wall(1), 1).unwrap();
+    assert!(blocked.bytes < limits.max_bytes);
+    assert_eq!(
+        blocked.bytes + ACK_HEADROOM_BYTES + spare * page,
+        limits.max_bytes
+    );
+    assert_eq!((blocked.capped, blocked.more), (0, false));
+    assert_eq!(f.store.get_alert(key(1)).unwrap().unwrap().events, evidence);
+    assert!(!stored(&f, 2));
+    ack(&mut f, 1, 2);
+    let cursor = f.store.last_change().unwrap();
+    assert!(page_bytes(&f.dir) <= limits.max_bytes);
+    let idle = f.store.prune_acknowledged(&limits, wall(3), 1).unwrap();
+    assert_eq!((idle.capped, idle.events, idle.more), (0, 0, false));
+    assert_eq!(f.store.get_alert(key(1)).unwrap().unwrap().events, evidence);
+    assert_eq!(f.store.last_change().unwrap(), cursor);
+    let seq = f
+        .store
+        .store_alert_bounded(&next, &files, limits.max_bytes)
+        .unwrap();
+    assert_eq!(seq.get(), 2);
+    assert_eq!(f.store.last_change().unwrap().get(), cursor.get() + 1);
+    assert!(page_bytes(&f.dir) + ACK_HEADROOM_BYTES <= limits.max_bytes);
+    assert_eq!(f.store.get_alert(key(2)).unwrap().unwrap().events, files);
+    assert!(!stored(&f, 1), "only the successful retry can reclaim it");
+    let done = f.store.prune_acknowledged(&limits, wall(4), 1).unwrap();
+    assert_eq!((done.capped, done.events), (1, removed));
+    finish_vacuum(&mut f, &limits, wall(4), done);
+    let again = f.store.prune_acknowledged(&limits, wall(5), 1).unwrap();
+    assert_eq!((again.capped, again.events, again.more), (0, 0, false));
+}
+
+#[test]
+fn abandoned_inserts_do_not_reclaim_acknowledged_data_under_budget() {
+    // The first insert could never fit. The second could fit if the old
+    // row were removed. Neither remains pending once refused.
+    for n in [syte_common::limits::ALERT_EVENTS_MAX, 8] {
+        abandon_insert(n);
+    }
+}
+
+fn abandon_insert(n: usize) {
+    let mut f = fixture();
+    let (old, evidence) = large_alert(1, 101, 8);
+    f.store.store_alert(&old, &evidence).unwrap();
+    let page = u64::try_from(pragma(&f.dir, "page_size")).unwrap();
+    let limits = Retention {
+        max_bytes: page_bytes(&f.dir) + ACK_HEADROOM_BYTES + 4 * page,
+        ..retention(30, 30)
+    };
+    let (raised, files) = large_alert(2, 201, n);
+    let result = f
+        .store
+        .store_alert_bounded(&raised, &files, limits.max_bytes);
+    assert!(matches!(result, Err(Error::Capacity)));
+    let done = f.store.prune_acknowledged(&limits, wall(1), 1).unwrap();
+    assert_eq!((done.capped, done.more), (0, false));
+    ack(&mut f, 1, 2);
+    let kept = f.store.get_alert(key(1)).unwrap().unwrap();
+    if n == syte_common::limits::ALERT_EVENTS_MAX {
+        // Even reclaiming everything eligible cannot make this write fit.
+        let cursor = f.store.last_change().unwrap();
+        let retry = f
+            .store
+            .store_alert_bounded(&raised, &files, limits.max_bytes);
+        assert!(matches!(retry, Err(Error::Capacity)));
+        assert_eq!(f.store.last_change().unwrap(), cursor);
+        assert_eq!(f.store.get_alert(key(1)).unwrap().unwrap(), kept);
+        assert_eq!(count(&f.dir, "events"), 8);
+    }
+    let done = f.store.prune_acknowledged(&limits, wall(3), 1).unwrap();
+    assert_eq!((done.capped, done.more), (0, false));
+    let seq = f
+        .store
+        .store_alert_bounded(&alert(3, &[]), &[], limits.max_bytes)
+        .unwrap();
+    assert_eq!(seq.get(), 2);
+    for _ in 0..3 {
+        let done = f.store.prune_acknowledged(&limits, wall(4), 1).unwrap();
+        assert_eq!((done.capped, done.expired, done.more), (0, 0, false));
+        assert!(done.bytes + ACK_HEADROOM_BYTES + page <= limits.max_bytes);
+    }
+    assert_eq!(f.store.get_alert(key(1)).unwrap().unwrap(), kept);
+    assert!(!stored(&f, 2));
+    assert!(stored(&f, 3));
+}
+
+#[test]
+fn admission_rolls_back_if_reclaim_would_exceed_its_row_or_link_limit() {
+    // The only large row is ninth, or success would require 40 links.
+    let cases: &[(&[usize], usize)] = &[(&[0, 0, 0, 0, 0, 0, 0, 0, 16], 8), (&[20, 20], 32)];
+    for &(sizes, incoming) in cases {
+        let mut f = fixture();
+        for (id, &n) in (1u64..).zip(sizes) {
+            let (raised, files) = large_alert(id, 100 * id, n);
+            f.store.store_alert(&raised, &files).unwrap();
+            ack(&mut f, id, 0);
+        }
+        let before = page_bytes(&f.dir);
+        let cursor = f.store.last_change().unwrap();
+        let limits = Retention {
+            max_bytes: before + ACK_HEADROOM_BYTES,
+            ..retention(30, 30)
+        };
+        let (next, files) = large_alert(10, 1000, incoming);
+        assert!(matches!(
+            f.store.store_alert_bounded(&next, &files, limits.max_bytes),
+            Err(Error::Capacity)
+        ));
+        assert_eq!(f.store.last_change().unwrap(), cursor);
+        assert_eq!(page_bytes(&f.dir), before);
+        assert!(!stored(&f, 10));
+        for (id, &n) in (1u64..).zip(sizes) {
+            let detail = f.store.get_alert(key(id)).unwrap().unwrap();
+            assert!(detail.alert.acknowledged.is_some());
+            assert_eq!(detail.events.len(), n);
+        }
+        let done = f.store.prune_acknowledged(&limits, wall(1), 8).unwrap();
+        assert_eq!((done.capped, done.events, done.more), (0, 0, false));
+    }
+}
+
+#[test]
+fn admission_does_not_delete_oversized_existing_evidence() {
+    let mut f = fixture();
+    f.store
+        .store_alert(&alert(1, &[101]), &[file_event(101)])
+        .unwrap();
+    ack(&mut f, 1, 1);
+    // Simulate a large existing event without making the admission path
+    // decode it. Trailing JSON whitespace preserves the event.
+    raw(&f.dir)
+        .execute(
+            "UPDATE events SET event = event || printf('%*s', 1048576, '')",
+            [],
+        )
+        .unwrap();
+    let cap = page_bytes(&f.dir) + ACK_HEADROOM_BYTES;
+    let (raised, files) = large_alert(2, 201, 8);
+    let result = f.store.store_alert_bounded(&raised, &files, cap);
+    assert!(matches!(result, Err(Error::Capacity)));
+    let detail = f.store.get_alert(key(1)).unwrap().unwrap();
+    assert_eq!(detail.events, [file_event(101)]);
+    assert!(!stored(&f, 2));
+    assert_eq!(page_bytes(&f.dir) + ACK_HEADROOM_BYTES, cap);
+}
+
+#[test]
+fn reclaim_for_reopen_never_removes_the_target_or_shared_evidence() {
+    let mut f = fixture();
+    let (old, evidence) = large_alert(1, 101, 16);
+    let (target, files) = large_alert(2, 116, 8);
+    f.store.store_alert(&old, &evidence).unwrap();
+    f.store.store_alert(&target, &files).unwrap();
+    f.store
+        .store_alert(&alert(3, &[115]), &evidence[14..15])
+        .unwrap();
+    f.store
+        .record_incident(&incident(1, Some(1)), Some(key(1)))
+        .unwrap();
+    ack(&mut f, 2, 2); // The update target was the oldest acknowledgement.
+    ack(&mut f, 1, 3);
+    let cursor = f.store.last_change().unwrap();
+    let previous = f.store.get_alert(key(2)).unwrap().unwrap();
+    let open = f.store.get_alert(key(3)).unwrap().unwrap();
+    let two = NonZeroU32::new(2).unwrap();
+    let page = u64::try_from(pragma(&f.dir, "page_size")).unwrap();
+    let limits = Retention {
+        max_bytes: page_bytes(&f.dir) + ACK_HEADROOM_BYTES - 4 * page,
+        ..retention(30, 30)
+    };
+    // Impossible even with the eligible row gone: undo its incident and
+    // evidence deletion, the reopen, its audit record and the cursor.
+    let impossible = ACK_HEADROOM_BYTES + 1;
+    let failed = f
+        .store
+        .update_alert_bounded(key(2), two, wall(4), impossible);
+    assert!(matches!(failed, Err(Error::Capacity)));
+    assert_eq!(f.store.last_change().unwrap(), cursor);
+    assert_eq!(f.store.get_alert(key(2)).unwrap().unwrap(), previous);
+    assert_eq!(f.store.get_alert(key(1)).unwrap().unwrap().events, evidence);
+    assert!(f.store.get_incident(key(1)).unwrap().is_some());
+    assert_eq!(count(&f.dir, "action_audit"), 2);
+
+    let change = f
+        .store
+        .update_alert_bounded(key(2), two, wall(4), limits.max_bytes)
+        .unwrap()
+        .unwrap();
+    assert!(change.reopened);
+    assert_eq!(change.changed.get(), cursor.get() + 1);
+    assert!(page_bytes(&f.dir) + ACK_HEADROOM_BYTES <= limits.max_bytes);
+    assert!(!stored(&f, 1));
+    assert!(f.store.get_incident(key(1)).unwrap().is_none());
+    assert_eq!(f.store.get_alert(key(2)).unwrap().unwrap().events, files);
+    assert_eq!(f.store.get_alert(key(3)).unwrap().unwrap(), open);
+    assert_eq!(count(&f.dir, "action_audit"), 3);
+    let replay = f.store.list_alert_changes(Some(cursor), 2).unwrap();
+    assert_eq!(replay.len(), 1);
+    assert_eq!(replay[0].event.key(), key(2));
+    assert!(replay[0].acknowledged.is_none());
+    let done = f.store.prune_acknowledged(&limits, wall(5), 1).unwrap();
+    assert_eq!((done.capped, done.events, done.incidents), (1, 14, 1));
+    finish_vacuum(&mut f, &limits, wall(5), done);
+}
+
+#[test]
+fn bounded_reopens_stop_at_saturation_and_replay_only_committed_revisions() {
+    let mut f = fixture();
+    f.store
+        .store_alert(&alert(1, &[101]), &[file_event(101)])
+        .unwrap();
+    let cap = page_bytes(&f.dir) + ACK_HEADROOM_BYTES;
+    let initial = f.store.get_alert(key(1)).unwrap().unwrap();
+    let two = NonZeroU32::new(2).unwrap();
+    assert!(matches!(
+        f.store.update_alert_bounded(key(1), two, wall(1), cap - 1),
+        Err(Error::Capacity)
+    ));
+    assert_eq!(f.store.get_alert(key(1)).unwrap().unwrap(), initial);
+    assert_eq!(f.store.last_change().unwrap(), initial.alert.changed);
+
+    // Reopens fit in existing pages at first. Audit growth must eventually
+    // hit the boundary even though no new alert is inserted.
+    for n in 2..=512u32 {
+        let at = 2 * u64::from(n);
+        ack(&mut f, 1, at);
+        let before = f.store.get_alert(key(1)).unwrap().unwrap();
+        let cursor = before.alert.changed;
+        let audit = count(&f.dir, "action_audit");
+        let bytes = page_bytes(&f.dir);
+        assert!(bytes <= cap, "acknowledgement has headroom");
+        let repeats = NonZeroU32::new(n).unwrap();
+        let seen = wall(at + 1);
+        match f.store.update_alert_bounded(key(1), repeats, seen, cap) {
+            Ok(Some(change)) => {
+                assert!(change.reopened);
+                assert_eq!(change.changed.get(), cursor.get() + 1);
+                assert!(page_bytes(&f.dir) + ACK_HEADROOM_BYTES <= cap);
+                continue;
+            }
+            Err(Error::Capacity) => assert!(n > 2),
+            other => panic!("unexpected update result: {other:?}"),
+        }
+        drop(f.store);
+        f.store = Store::open(&f.dir).unwrap();
+        assert_eq!(page_bytes(&f.dir), bytes);
+        assert_eq!(f.store.get_alert(key(1)).unwrap().unwrap(), before);
+        assert_eq!(count(&f.dir, "action_audit"), audit);
+        assert_eq!(f.store.last_change().unwrap(), cursor);
+        let failed = f.store.list_alert_changes(Some(cursor), 1).unwrap();
+        assert!(failed.is_empty());
+        let stale = NonZeroU32::new(n - 1).unwrap();
+        let no_op = f.store.update_alert_bounded(key(1), stale, seen, 0);
+        assert_eq!(no_op.unwrap(), None);
+        let change = f
+            .store
+            .update_alert_bounded(key(1), repeats, seen, cap + ACK_HEADROOM_BYTES)
+            .unwrap()
+            .unwrap();
+        assert!(change.reopened);
+        assert_eq!(change.changed.get(), cursor.get() + 1);
+        assert_eq!(count(&f.dir, "action_audit"), audit + 1);
+        let replay = f.store.list_alert_changes(Some(cursor), 2).unwrap();
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].changed, change.changed);
+        assert_eq!(replay[0].alert().unwrap().count, repeats);
+        assert!(replay[0].acknowledged.is_none());
+        assert!(f.store.alert_history(key(1), 2).unwrap().unwrap().reopened);
+        return;
+    }
+    panic!("unbounded reopen audit growth");
+}
+
+#[test]
+fn reopened_alert_and_recovery_receipt_survive_zero_budget() {
+    let mut f = fixture();
+    f.store
+        .store_alert(&alert(1, &[101]), &[file_event(101)])
+        .unwrap();
+    let receipt = f.store.record_manual(&quarantine()).unwrap();
+    f.store
+        .finish_manual(receipt, &ActionOutcome::Done)
+        .unwrap();
+    ack(&mut f, 1, 2);
+    let cursor = f.store.last_change().unwrap();
+    let repeat = f
+        .store
+        .update_alert(key(1), NonZeroU32::new(2).unwrap(), wall(3))
+        .unwrap()
+        .unwrap();
+    assert!(repeat.reopened);
+    let limits = Retention {
+        max_bytes: 0,
+        ..retention(0, 0)
+    };
+    let done = f.store.prune_acknowledged(&limits, wall(4), 8).unwrap();
+    assert_eq!((done.expired, done.capped, done.audit), (0, 0, 0));
+    assert!(!done.more);
+    drop(f.store);
+    f.store = Store::open(&f.dir).unwrap();
+    let page = f
+        .store
+        .list_alert_change_page(&AlertChangeQuery {
+            after: Some(cursor),
+            acknowledged: Some(false),
+            limit: 8,
+        })
+        .unwrap();
+    assert_eq!(page.alerts.len(), 1);
+    assert!(page.alerts[0].reopened);
+    assert_eq!(page.alerts[0].alert.alert().unwrap().count.get(), 2);
+    assert_eq!(page.next, repeat.changed);
+    let history = f.store.alert_history(key(1), 8).unwrap().unwrap();
+    assert!(history.reopened);
+    assert_eq!(history.records.len(), 2);
+    for (revision, expected) in [
+        (cursor, ConditionalAck::Stale),
+        (page.next, ConditionalAck::Acknowledged),
+    ] {
+        let result = f
+            .store
+            .acknowledge_alert_if(key(1), revision, &operator(), wall(5))
+            .unwrap();
+        assert_eq!(result, expected);
+    }
+    let done = f.store.prune_acknowledged(&limits, wall(6), 8).unwrap();
+    assert_eq!((done.expired, done.events, done.audit), (1, 1, 3));
+    assert!(!stored(&f, 1));
+    assert!(f.store.manual_receipt(receipt).unwrap().is_some());
+    let restore = ManualLog {
+        action: ManualAction::Restore,
+        receipt: Some(receipt),
+        at: wall(7),
+        ..quarantine()
+    };
+    let claim = f.store.record_manual(&restore).unwrap();
+    f.store.finish_manual(claim, &ActionOutcome::Done).unwrap();
+    assert!(f.store.manual_receipt(receipt).unwrap().is_none());
+    assert!(f.store.record_manual(&restore).is_err());
+}
+
+#[test]
+fn age_and_audit_pages_pass_pinned_and_recent_prefixes_without_spinning() {
+    let mut f = fixture();
+    for id in 1..=3 {
+        f.store.store_alert(&alert(id, &[]), &[]).unwrap();
+    }
+    f.store
+        .record_incident(&incident(1, None), Some(key(1)))
+        .unwrap();
+    ack(&mut f, 1, 0);
+    ack(&mut f, 2, days(1));
+    ack(&mut f, 3, 1);
+    let keep = retention(1, 1);
+    let now = wall(days(2));
+    // First held by its incident, second exactly at the cutoff. Neither
+    // warrants immediate retry or prevents the next periodic page.
+    for _ in 0..2 {
+        let done = f.store.prune_acknowledged(&keep, now, 1).unwrap();
+        assert_eq!((done.expired, done.audit, done.more), (0, 0, false));
+        assert!(stored(&f, 3));
+    }
+    let done = f.store.prune_acknowledged(&keep, now, 1).unwrap();
+    assert_eq!((done.expired, done.audit, done.more), (1, 1, false));
+    assert!(stored(&f, 1) && stored(&f, 2) && !stored(&f, 3));
+    f.store
+        .record_incident(&incident(1, Some(days(2))), None)
+        .unwrap();
+    let done = f.store.prune_acknowledged(&keep, now, 2).unwrap();
+    assert_eq!((done.expired, done.audit, done.incidents), (1, 1, 1));
+    assert!(stored(&f, 2));
+}
+
+#[test]
+fn cap_work_is_bounded_and_stops_on_only_unacknowledged_rows() {
+    let remaining = i64::try_from(PRUNE_BATCH_MAX + 1).unwrap();
+    let mut f = populated(u64::try_from(remaining * 2).unwrap());
+    let limits = Retention {
+        max_bytes: 0,
+        ..retention(30, 30)
+    };
+    let first = f
+        .store
+        .prune_acknowledged(&limits, wall(0), usize::MAX)
+        .unwrap();
+    assert_eq!(first.capped, PRUNE_BATCH_MAX);
+    assert!(first.more);
+    let last = f.store.prune_acknowledged(&limits, wall(0), 0).unwrap();
+    assert_eq!(last.capped, 1);
+    finish_vacuum(&mut f, &limits, wall(0), last);
+    assert_eq!(count(&f.dir, "alerts"), remaining);
+    assert_eq!(count(&f.dir, "events"), remaining);
+    assert_eq!(count(&f.dir, "incident_alerts"), remaining);
+    assert_eq!(count(&f.dir, "action_audit"), remaining);
+    let blocked = f.store.prune_acknowledged(&limits, wall(0), 1).unwrap();
+    assert_eq!((blocked.capped, blocked.more), (0, false));
+    assert_eq!(blocked.bytes, page_bytes(&f.dir));
 }
 
 /// Prunes until nothing is left to do, adding up what was removed.

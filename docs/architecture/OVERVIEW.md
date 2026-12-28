@@ -9,22 +9,29 @@ current Linux preview, see [what works](../status/README.md).
 |---|---|---|---|
 | Agent daemon | `crates/agent` | root, systemd service | Wires everything below; one per host |
 | Linux sensors | `crates/sensor-linux`, `crates/sensor-linux-ebpf` | inside agent | Collect raw telemetry, enrich, emit events |
-| Detection engine | `crates/engine` | inside agent | Process tree state, rules, first-seen, provenance, IOC, YARA-X, FIM, risk scoring |
+| Detection engine | `crates/engine` | inside agent | Process tree, behavior rules and sequences, IOC, YARA-X, alerts and incident grouping |
 | Response | `crates/response` | manual worker in agent | Check and execute confirmed local root requests only |
-| Local store | `crates/store` | inside agent | SQLite: alerts with event context, first-seen; planned FIM baseline, scan history, quarantine index |
+| Local store | `crates/store` | inside agent | SQLite: alerts with event context, incidents, first-seen paths, allowlists and action audit |
 | Shared types | `crates/common` | library | Event schema, IPC messages, config, ids, errors; the platform boundary: sensor and response traits and types, provenance (P1.2.4) |
 | Trusted files | `crates/trusted-files` | library, in agent and ctl | Unix files the agent trusts, read with owner, mode and type checks: the `agent.toml` reader (P1.4.9) |
 | CLI | `crates/ctl` | admin group (read-only) or root (changes) | Local control over the unix control socket |
 | Session helper | `crates/ctl` (`syte-session`) | graphical user, user unit or XDG autostart | Desktop notifications from committed alerts; top bar Watcher status indicator (StatusNotifierItem, P10.3.1) |
-| Desktop app | P10 | the user, unprivileged | GUI client of the control socket; optional; its one install also installs and starts the agent (ADR-0017) |
+| Desktop app | `crates/desktop` | the user, unprivileged | Read-only views through `syte-ctl`; the optional desktop bundle includes the agent (ADR-0017) |
 | Detection content | `rules/` | data | Behavior rules, YARA rules, IOC lists, FIM watchlists |
 
 ## Data flow on one host
 
-Target design. Live process, outbound TCP and file events update the tree
-and tap, run through single-event and bounded sequence rules and send alerts
-to the local store. This event path never takes action, even in `protect`
-mode. Only a separate [manual request](RESPONSE.md) can reach an executor.
+**Linux event path.** When attached, the process hooks report exec, fork,
+exit and outbound TCP attempts. File notifications cover selected paths.
+Events that reach the consumer update the process tree and tap, then feed
+single-event and bounded sequence rules. Matches can produce alerts for
+the local store. This path never takes action, even in `protect` mode.
+The portable build requires a separate [manual request](RESPONSE.md) to
+reach an executor. Recent TCP flows and optional UDP/DNS observations
+are separate from rule inputs.
+
+**Target design.** The diagram includes proposed sources, enrichment and
+outputs. It is not a list of active sensors or delivery guarantees.
 
 ```text
  kernel                                  agent daemon (root)
@@ -49,17 +56,18 @@ mode. Only a separate [manual request](RESPONSE.md) can reach an executor.
 
 ## Process and thread model
 
-- One daemon process. Dedicated OS threads poll the eBPF ring buffer and the
-  fanotify notification group. Only the [preexec-lab experiment](RESPONSE.md#experimental-pre-exec-denial)
+- One daemon process. Dedicated OS threads poll the eBPF rings and the
+  fanotify notification group. Optional home watches use a separate inotify
+  sensor. An opt-in UDP worker uses `AF_PACKET` for bounded observations
+  and counters, never packet events for detection. Only the [preexec-lab experiment](RESPONSE.md#experimental-pre-exec-denial)
   adds a separate permission responder and analysis worker.
 - No async runtime (ADR-0020). One `control` thread serves the control
   socket with a `poll(2)` loop over the listening socket, the client
   sockets (non-blocking) and an `eventfd` for wake-ups; it sleeps until
   the nearest client deadline or a wake-up. The pipeline (P1.4.2) uses
   threads, a mutex and condition variables; the `events.tail` tap feeds
-  the control thread from the consumer thread without blocking. Later
-  outputs and update checks start as blocking clients on their own
-  threads with bounded queues; a runtime needs a new ADR.
+  the control thread from the consumer thread without blocking. Update
+  checks run in `syte-ctl`, not an agent thread. A runtime needs a new ADR.
 - Pipeline threads (P1.4.2, `crates/agent`): one per sensor
   (`sensor-<name>`), which waits on its source at most
   `MAX_POLL_TIMEOUT` (100 ms) before it checks the stop signal; one
@@ -73,8 +81,8 @@ mode. Only a separate [manual request](RESPONSE.md) can reach an executor.
   variable until `ctl scan` or a best-effort single-file rescan after a
   restore wakes it; a `manual` worker when available, waiting for
   a root `respond` request; the main thread,
-  waiting for shutdown or reload, with a one-second reporting deadline
-  only when the store could not start. A one-shot
+  waiting for shutdown or reload, with a one-second deadline to report
+  delivery failures or aggregate activity without a store. A one-shot
   `process-seed` worker waits for exec attachment before reading `/proc`.
   The consumer does not poll for it. While exits need reclamation the
   consumer wakes after at most 1 s of idle time to expire records on
@@ -83,29 +91,33 @@ mode. Only a separate [manual request](RESPONSE.md) can reach an executor.
 - Signals: SIGTERM and SIGINT shut down; SIGHUP reloads the
   configuration (P1.4.6): the `signals` thread only forwards the request,
   the main thread performs the reload (section "Configuration") and goes
-  back to waiting. Shutdown cancels seeding, stops the sensors, closes the
-  queue and lets the consumer drain it and flush outstanding health flags.
+  back to waiting. Shutdown stops scan admission and waits at most 1 s for
+  the scanner before draining the pipeline. It cancels seeding, stops the
+  sensors and closes the queue. The consumer seals the scan inbox before
+  its final drain and flushes outstanding health flags. Late findings are
+  refused. If the consumer fails or times out, the daemon counts any
+  findings it removes from the inbox as lost.
   The pipeline joins the seed worker last, with no extra time for blocked
-  I/O. The daemon then removes the control socket, sends subscribers `end`
-  (`shutdown`) and closes every connection. It drains pending alert writes
-  and closes the store, all within `SHUTDOWN_DEADLINE` (5 s), of which the
+  I/O. The daemon then removes the control socket, attempts to send
+  `end` (`shutdown`) and closes connections. It attempts to drain pending
+  writes and close the store within `SHUTDOWN_DEADLINE` (5 s), of which the
   `alerts` thread keeps the last 1 s (`SHUTDOWN_RESERVE`); a thread still
   running then is logged and the process exits anyway with code 1 (a hung
-  agent protects nothing; systemd restarts it). Exit codes: 0 clean, 1
+  agent protects nothing; systemd restarts it). A clean stop does not
+  guarantee every write succeeded. Exit codes: 0 clean, 1
   unclean, 2 usage, 3 configuration refused, 4 startup error (including
   another agent on the control socket).
 - A sensor that returns an error or panics (caught at its thread) is
   recorded with the kinds it no longer covers; the others keep running.
-  There is no in-process restart: systemd restarts the whole agent, which
-  repeats the initial namespace checks and the capability probe (P1.4.3).
+  A sensor failure alone does not restart the agent. A service restart
+  repeats the initial namespace checks and capability probe (P1.4.3).
 - After exec, `exec-ioc` at nice 10 hashes a verified executable. A separate
   bounded `live-scan` worker handles YARA-X on pinned descriptors and
   [watched-file checks](DETECTION.md#content-scanning-and-updates).
   Neither delays the sensor or consumer. Archive unpacking and optional
   `clamd` requests are planned.
-- Background and scheduled scans run at idle CPU and I/O priority
-  (`nice`/`ionice`) and throttle or pause on battery or high host load
-  (P3.3.6).
+- Idle CPU and I/O priorities and battery or load throttling are design
+  goals for scheduled scans (P3.3.6), not guarantees of the live workers.
 - The experimental responder owns the [permission group](LINUX-SENSORS.md#file-sensor).
   It answers the kernel independently of the detection queue. Only its
   analysis worker checks the actor, hashes the file and requests an audit
@@ -120,11 +132,11 @@ mode. Only a separate [manual request](RESPONSE.md) can reach an executor.
 Every event shares an envelope:
 
 - `event_id`: u64, monotonic per agent boot, plus `boot_id` for uniqueness.
-- `host_id`: UUID generated at install.
+- `host_id`: UUID loaded or created in the state directory at agent startup.
 - `ts_mono_ns` (ordering) and `ts_wall` (display).
 - `kind`: `process.exec`, `process.exit`, `file.write_close`, `net.connect`,
   `alert.raise`, ...
-- `proc`: a process key plus a cached snapshot (see below).
+- `proc`: optional process key with an optional snapshot (see below).
 - `payload`: kind-specific fields.
 
 **Process key** = (pid, process start time in ns). Never resolve by pid
@@ -209,18 +221,14 @@ the old image rather than leaving stale facts. Count evictions, refusals,
 expiry, seed rejections and guard overflow separately (see the
 [agent counters](../../crates/agent/README.md#process-lineage-p134)).
 
-When present, the `proc` snapshot carries only part of that state:
-parent key, process name, exe path and file id, uids and gids,
-kernel session id, tty, login origin IP, cgroup id and container. A sensor
-shares one snapshot per process state between events, so attaching it costs
-no copy. Argv, cwd, selected environment variables (`LD_PRELOAD`,
-`LD_LIBRARY_PATH`, `PATH`), what stdin, stdout and stderr are, the fileless
-flag and capabilities come once, in the `process.exec` payload, and the tree
-keeps them along with the exit time. The optional `requested_path` in that
-payload is an unverified filename, not the snapshot’s `exe`. Rules can read
-it only on the exec event. Planned enrichment includes the lazy exe hash,
-binary provenance in alert evidence and risk score.
-A typical exec event with its snapshot is about 840 bytes of JSON.
+The live exec snapshot can include parent key, process name, exe path and
+file id, credentials, kernel session id, tty and cgroup id. The payload
+can include bounded argv, standard stream types, fileless evidence and
+capabilities. Linux live exec does not supply cwd, environment, login
+origin IP or container identity. Missing fields are unknown. When the
+snapshot lacks a verified `exe`, the optional `requested_path` is only an
+unverified filename. Rules can read it only on the exec event. Later
+content checks do not rewrite the event.
 
 **File id** is opaque: `(dev, inode)` on Linux, the volume and file id on
 Windows later. Rules and the store use `file.id`, never a raw inode, and users
@@ -268,18 +276,18 @@ Precise forms, fixed by P1.2.1 and P1.2.2 (crate docs have the details):
   that meets an unknown kind skips and counts that event.
 - `proc` is `null` for events without a process (for example
   `net.promisc`).
-- Kinds by domain: `process` (`exec`, `fork`, `exit`, `cred_change`,
+- Schema kinds by domain: `process` (`exec`, `fork`, `exit`, `cred_change`,
   `rename`, `ptrace`, `vm_write`, `memfd_create`), `file` (`create`,
   `write_close`, `rename_to`, `delete`, `attr_change`, `sensitive_read`),
   `net` (`connect`, `accept`, `listen`, `close`, `raw_socket`, `promisc`),
   `auth` (`login`, `sudo`, `su`), `kernel` (`module_load`,
   `module_unload`, `bpf_load`, `kexec_load`, `mount`) and `alert.raise`.
-  Every kind has a payload; `usb.attach` returns with its payload in
-  P6.5.3.
+  A payload type in the schema does not imply a live Linux source.
 - `file.rename_to` is one event: the destination in `path` and `id`, as
   for the other file kinds, and the source in `from`. Fileless execution is
-  a `fileless` flag (`memfd` or `deleted`) on `process.exec`, not a kind;
-  the live exec sensor does not set it yet (P2.3.2).
+  a `fileless` flag (`memfd` or `deleted`) on `process.exec`, not a kind.
+  The sensor needs an unlinked image at exec and verified enrichment;
+  absence of the flag is not proof of a disk-backed executable.
 - `file.id` is the string `<volume>:<object>` in decimal (device and inode
   on Linux). User and group ids are strings (the decimal uid or gid today).
 - Paths, names and command lines are bounded (limits in
@@ -294,11 +302,10 @@ Precise forms, fixed by P1.2.1 and P1.2.2 (crate docs have the details):
   name as written.
 - An alert carries references to the events and processes it cites plus a
   bounded copy of the facts outputs need (process chain, user, login IP,
-  files, connections, the second process of the event); the store keeps
-  the full cited events and tree. It also carries its first and last seen
-  times and its dedupe key: repeats inside the dedupe window raise the
-  stored alert's count and move its last seen instead of raising a new
-  alert (DETECTION.md, alert model). An alert is an `alert.raise` event,
+  files, connections, the second process of the event). The store keeps
+  the supplied cited events, not a full process tree. A committed dedupe
+  update advances count and last seen without replacing the original
+  evidence (DETECTION.md, alert model). An alert is an `alert.raise` event,
   so the pipeline's stamp gives it its identity; the engine's dedupe table
   learns that key right after stamping (P3.2.1).
 
@@ -322,8 +329,8 @@ Linux-specific interfaces behind shared types.
   `kernel.kexec_load`) are never emitted elsewhere.
 - **Binary provenance:** `packaged_unmodified`, `packaged_modified`,
   `local_known` or `unknown`, with the owning package when there is one.
-  The resolver (P3.6.2) sets it; the tree keeps it per process and alert
-  evidence carries it per process; events do not.
+  These are schema values for the proposed resolver (P3.6.2). Sampled
+  package metadata is not a provenance verdict in the tree or alerts.
 - **Sensors:** a `Sensor` has a stable name, the kinds it can emit and a
   `run` that polls its source on a dedicated OS thread until stop is
   requested. It hands each event to an `EventSink` that never blocks: a
@@ -345,27 +352,29 @@ Linux-specific interfaces behind shared types.
 
 ## Service and clients (ADR-0016)
 
-- The agent is a systemd system service, enabled on install, started at
-  boot before any login, restarted on exit (P5.3.6). It is never started on
-  demand by a client.
+- The portable install enables the system service. It is ordered before
+  `systemd-user-sessions.service`; failure does not block login. Restart
+  policy excludes usage and configuration errors and has a start limit.
+  Opening a client does not start the agent.
 - The [portable test installer](../../packaging/README.md#portable-linux-test-bundle)
-  stages before stopping the old service and retains backups through the
-  replacement's health checks. It owns one boot link, not all links to
-  the unit. Recovery restores files and prior running state, not database
-  contents: unknown schema transitions and unresolved configuration paths
-  block an update before the service is stopped.
-- `ctl`, the session helper and the desktop app are clients. They hold no
-  sensors, rules or state; starting or closing them changes nothing in
-  protection. The [desktop list pager](../../crates/desktop/ui/README.md#list-pages)
+  stages before stopping the old service. It owns one boot link, not all
+  links to the unit. When agent bytes change, it saves existing SQLite
+  originals and activates on copies. The [upgrade interlocks](UPDATES.md#transactional-upgrade)
+  block store open during the file switch and manual response through
+  activation. The startup gate checks selected signals only. Rollback is
+  best effort and does not undo host actions.
+- `ctl`, the session helper and the desktop app are clients. Closing
+  them does not stop monitoring. The [desktop list pager](../../crates/desktop/ui/README.md#list-pages)
   partitions the already loaded records in the window. Resize and page turns
   never request another agent batch or widen the read bounds.
 - [Desktop acknowledgement](DESKTOP-ACK.md) proposes a separately supervised
   [desktop-only helper](../decisions/0022-desktop-ack-helper.md) for one
   polkit-authorized change. Neither service activates or depends on the
   other. Socket roles are unchanged; the window remains read-only.
-- Alerts go to the store even with no client connected. Clients can
-  read unacknowledged alerts on connect, so nothing raised
-  while they were closed is lost.
+- Alert writes do not require a connected client. Committed alerts still
+  unacknowledged remain available for catch-up across disconnects and agent
+  restarts on the same store. A refused write or a change that never
+  committed has no replay position.
 - Each client connection has a bounded buffer; a slow client is dropped and
   counted, never allowed to stall the pipeline. P1.4.4 implements it for
   `events.tail`: `control.client_buffer_bytes` of encoded lines per
@@ -379,32 +388,25 @@ Linux-specific interfaces behind shared types.
   connection (the agent could not write that `end` before its write
   deadline), which it cannot tell from an agent that went away, so
   `--reconnect` retries it with the same backoff.
-- Clients report a stopped agent clearly and reconnect when it returns.
-  `ctl` exits 3 with the socket path when the agent is not running
+- `ctl` exits 3 with the socket path when the agent is not running
   (P1.4.4). `ctl events tail --reconnect` and `ctl alerts tail
   --reconnect` (P1.4.7) subscribe again after a shutdown, a lost
   connection or `busy`, with a backoff of 0.1 s doubling to 5 s; the
   first contact, a denied socket, protocol errors and `too_slow` exit
   as without the option, and no request that changes something is
   retried. `alerts tail` resumes from its checkpoint (`--since`): the
-  agent replays the changes after it, then streams live ones, so a
-  restart leaves no silent gap. `events tail` compares the boot id and
+  agent replays the latest retained states changed after it, then
+  streams live changes. `events tail` compares the boot id and
   `next_event_id` of the new acknowledgement with the last event and
   names the ids not received; within one agent run and without a kind
   filter it bounds their number from above, never exactly, since behavior
   and health alerts share the counter but never reach `events.tail`
   (crates/ctl/README.md).
-- Absent, disconnected and frozen clients cost the agent nothing beyond
-  their limits (P1.4.7). An alert raised while no client is connected is
-  stored and sent to the next `alerts tail --since`. A client that
-  disconnects, or is dropped as too slow, gives back its connection
-  slot (at most 16 connections, 4 of them kept for root and the agent's
-  user) and its buffer at once; a frozen one holds at most its buffer
-  until `too_slow`. Loss bounds: a subscriber loses only what does not
-  fit its buffer, and learns of every loss from a `lost` line or, after
-  a reconnect, from `ctl`'s gap notice. Events are never replayed; alert
-  changes are, so `alerts tail --reconnect` misses no alert, only
-  intermediate states superseded by a later change of the same alert.
+- On `lost`, `ctl alerts tail` keeps its checkpoint before the first
+  gap. A reconnect or a fresh list from there can repeat rows; replace
+  them by alert key. The store is not a change log. Intermediate states
+  can be superseded, pruning sends no deletion notice and a cursor does
+  not identify the database. Events are never replayed.
 
 ## Local IPC (ctl to agent)
 
@@ -442,7 +444,9 @@ Linux-specific interfaces behind shared types.
   Request lines are at most 64 KiB, agent lines at most 1 MiB.
 - Requests (MVP): `status` (agent version, schema version, host and boot
   id, uptime, per-sensor seen, filtered, sent and dropped counters,
-  pipeline counters, namespace checks), `events.tail` (live
+  pipeline counters, namespace checks and optional `coverage` with monitor
+  settings, observed checks, delivery evidence and the latest manual scan
+  summary when available), `events.tail` (live
   events, optional kind filter, no replay), `alerts.list` (stored alerts
   changed after an opaque cursor, in increasing change position, not event
   time, pages of at most 1000, optionally only acknowledged or only
@@ -450,8 +454,9 @@ Linux-specific interfaces behind shared types.
   connected; an alert changed again is sent again at its later position,
   also within one page, and clients keep the latest line per alert;
   `end` carries the cursor to continue from, which never moves back),
-  `alerts.get` (one alert with its state, its latest 16 audit records in
-  audit order and whether older ones exist, and the events it cites),
+  `alerts.get` (one alert with its state, its latest 16 acknowledgement
+  or reopen records in audit order, whether older ones exist, and the
+  cited events the store holds),
   `alerts.ack` (acknowledge one alert; change role; the operator is the
   peer's uid from its credentials and the time the agent's clock, never
   from the request; acknowledging again keeps the first acknowledgement;
@@ -464,27 +469,29 @@ Linux-specific interfaces behind shared types.
   position, inside its write transaction; otherwise `stale` with no
   write, audit record, change position or publication. An agent without
   this support rejects the unknown fields with `invalid_request`; a
-  client never drops the conditions or retries without them) and `alerts.tail` (live
-  alert changes, optionally after a cursor first, with no gap; answers
-  `unavailable` until P1.6.3 connects it). Other commands come with their tasks
-  (P5.1.x) as new request types.
+  client never drops the conditions or retries without them) and
+  `alerts.tail` (committed alert changes with optional catch-up from a
+  cursor, `unavailable` without the store or feed).
 - `processes.list`, `rules.list`, `config.show` and `observations` (read
-  role) each answer one line from state the agent already holds: the live
-  process view, the running rule generation (64 rules per `offset` page,
-  `next_offset` or `null`), public running settings (no paths, group
-  names or secrets) and a sample of the whole live process list. The
-  `observe` thread takes that sample on demand, one at a time for every
-  client, starting at most once per 5 s with a 2 s deadline; the control
-  thread never reads `/proc` and waits for a sample in flight, without
-  reading further requests, at most until that deadline; a sample past
-  it is not waited for. A sample carries `boot_id`,
+  role) each return one bounded projection. The process view contains up
+  to 512 observed live records, not a host census. Rule pages contain
+  metadata for up to 64 rules per `offset` (`next_offset` or `null`),
+  not expressions. `config.show` omits paths, group names and monitor
+  switches; `status` reports the four switches separately. The `observe`
+  thread samples a window of the process view on demand, shared across
+  clients. It starts a sample at most once
+  per 5 s with a 2 s deadline. The control thread waits only until that
+  deadline and does not sample `/proc` itself. A sample carries `boot_id`,
   `observed_ns` (BOOTTIME), `age_ns`, `stale` (a refresh failed or
   older than 10 s), `eligible` and `offered` counts and the process and
   socket gap counts as two separate groups. `incomplete` flags gaps or
   cuts. Optional `session_leader`, `net_namespace`, `executable.package`,
   `executable.package_checksum` and socket `tcp_state` describe the sample
-  only. The agent does not join socket holders to events. Missing
-  values are unknown and need not imply a coverage gap. Without a
+  only. The agent does not join socket holders to events. Optional
+  `tcp_flows` and `udp_activity` are separate [recent histories](LINUX-SENSORS.md#recent-network-activity)
+  of up to 64 entries each, newest first, not restricted to sampled keys.
+  To fit one line the agent drops older history before holders and sets
+  `incomplete`. Missing values are unknown, not necessarily a gap. Without a
   sample the answer is `unavailable`, never an empty sample. See the
   [CLI contract](../../crates/ctl/README.md#process-observations).
 - `scan` (change role, P3.3.8): the `scan` thread scans one file or
@@ -493,8 +500,10 @@ Linux-specific interfaces behind shared types.
   or crossing file systems, within
   bounds on file size, time, entries, depth and bytes. The control thread
   waits for it without reading further requests, then writes one
-  `scan_file` line per entry, a `scan` summary and `end`. Matches become
-  alerts through the consumer. See the
+  `scan_file` line per entry, a `scan` summary and `end`. The summary
+  distinguishes completed checks from gaps and counts findings queued and
+  dropped. A drop leaves the match visible but the scan incomplete. A queued
+  finding is not proof of a committed alert. See the
   [CLI contract](../../crates/ctl/README.md#scan).
 - `incidents.list` and `incidents.show` (read role, P5.1.6) each
   return one line through the same store queue: `incidents`, a page of
@@ -503,8 +512,8 @@ Linux-specific interfaces behind shared types.
   first, with `cursor` to continue from and `more` when the page is
   full; `incident`, one incident by id (the key of the alert that opened
   it) with the keys of its alerts, at most 64, or `not_found`. Rows carry
-  state, severity, times, root and session process keys and the alert
-  count; no new status counters.
+  state, severity, times, root and session process keys and a count of
+  retained alert links, possibly zero.
 - Local policy changes (change role, uid 0 only, P5.1.9):
   `allowlist.add` and `allowlist.remove` run on the `alerts` thread:
   the entry is checked with the engine's `Entry::parse` (no uid 0, no
@@ -544,8 +553,9 @@ Linux-specific interfaces behind shared types.
   is the last visible key or `null`. The serving boot id does not replace
   any originating alert key. Read-only peers get no allowlist operator name
   or free-form note. Action pages expose actor kind and subject identifiers,
-  never raw targets, operator identities or arbitrary details. See the
-  [CLI examples](../../crates/ctl/README.md#stored-allowlist-and-action-history).
+  never raw targets, operator identities, receipt links or arbitrary
+  details. These are audit records, not live state or proof of recovery
+  eligibility. See the [CLI examples](../../crates/ctl/README.md#stored-allowlist-and-action-history).
 - Alert requests (P5.1.1) are served by the `alerts` thread, the
   store's only owner: the control thread submits them without waiting
   and reads no further request on that connection until the answer is
@@ -573,39 +583,40 @@ Linux-specific interfaces behind shared types.
   `unsupported_version`, `permission_denied`, `not_found`, `stale`,
   `unavailable`, `busy`, `internal`, `malformed`). `stale`: a
   conditional change found its target changed and wrote nothing (review
-  again). `unavailable`: the
-  agent knows the request but cannot serve it in this build or state (a
-  client does not retry it on this agent); `busy`: a transient limit (a
-  client retries later); `internal`: an unexpected failure inside the
-  agent. Requests on a connection are answered in order, never
+  again). `unavailable`: the agent cannot serve or finish the request
+  in this build or state. `busy` can mean a capacity limit or a timeout
+  after submission. Neither code proves a change did not take effect.
+  For an unconfirmed manual apply, check `syte-ctl actions list` and
+  actual host state; never retry automatically. `internal` indicates an
+  unexpected agent failure. Requests are answered in order, never
   interleaved; clients may pipeline. An unknown request type gets
   `unknown_request` and the connection stays usable.
 - Connection errors are the only lines without an id: `malformed` for a
   line without a readable header or id, or over the limit, and `busy` for
   a connection over the client limit (sent at accept, before any
-  request). The agent closes the connection after one. A client that
-  pipelined requests knows from the ids which were answered; none after
-  them was served. Timeouts and a shutdown of a connection that is not
-  subscribed close it without a line (P1.2.6).
+  request). The agent closes the connection after one. A timeout or
+  disconnect can leave a request without a final reply.
+- On shutdown the agent queues `end` with reason `shutdown` for streams,
+  pending alert answers and scans, even if results are incomplete. For a
+  pending manual request it queues `unavailable` with outcome unknown.
+  Other pending requests can close without a reply. The shutdown deadline
+  limits flushing; a missing reply does not prove a request was not served.
 - A subscription takes its connection over (the last request on it). Its
   first line is `subscribed`, sent once the stream is live, before any
   item: the agent's boot id and, for `events.tail`, `next_event_id`:
-  every sensor event from that id on that the filter selects is sent in id
-  order or counted in `lost`, and no earlier one is sent, so a client
-  knows exactly which events it may have missed around the subscription
-  (`alerts.tail` carries the live boundary as `cursor`: the store's
-  last change when the `alerts` thread attached the subscriber; with
-  `since`, the changes up to it are replayed first, and until then a
-  client resumes from `since` or its last received cursor; a `since`
-  past the boundary is refused with `invalid_request`, which a numeric
-  cursor from a replaced store not past it escapes). A
-  refused subscription gets an `error` line instead. The agent sends
-  `lost` with a count when it dropped items for a slow client, and `end`
-  with a reason (`complete`, `too_slow`, `shutdown`). After lost alerts,
-  a client lists again from its last cursor before the first loss (the
-  alerts' latest states). Clients older than
-  `subscribed` skip it as an unknown line type; `ctl` also works with
-  agents that do not send it (P1.2.6).
+  the filter applies to stamped events from that id onward. Events lost
+  before stamping have no id and are not counted by subscriber `lost`.
+  `alerts.tail` carries the live boundary as `cursor`: the store's
+  last change when the `alerts` thread attached the subscriber. With
+  `since`, retained states through the boundary are replayed first;
+  a client resumes from `since` or its last safe cursor. A `since` past
+  the boundary is refused with `invalid_request`. A refused subscription
+  gets an `error` line instead. The agent sends `lost` with a count of
+  dropped stream items and `end` with a reason (`complete`, `too_slow`,
+  `shutdown`). After lost alerts, a client lists again from the last
+  cursor before the first loss. `ctl` tolerates a missing `subscribed`
+  only for `events.tail`. For `alerts.tail`, it requires `subscribed`
+  with a cursor before accepting alert items.
 - Every request type declares its role in one table: read-only (admin
   group or root) or change (root). Requests are untrusted input: every
   field is bounded, request bodies reject unknown fields, agent lines
@@ -617,16 +628,14 @@ Linux-specific interfaces behind shared types.
   is closed. A request line unfinished after 10 s, a connection idle for
   60 s and answers unread for 10 s close the connection; at most 200
   requests per second per connection; answers beyond 64 KiB pause reading
-  of further requests. The alert requests answer `unavailable` ("not
-  available yet") until their handlers exist (P5.1.1), which will reach
-  the store through the `alerts` thread (section "Local storage") and map
-  the store's change position to the opaque cursor.
+  of further requests. Alert requests reach the store through the
+  `alerts` thread (section "Local storage").
 
 ## Pipeline and efficiency rules
 
-- **Bounded queues:** on overflow, drop the oldest low-priority events first
-  (never alerts), count drops per sensor, raise a health alert. The
-  pipeline (P1.4.2) has one queue for all sensors, at most
+- **Bounded queues:** sensor queue overflow can evict lower-priority events
+  or refuse a send. Loss is counted and sets a health flag. The pipeline
+  (P1.4.2) has one queue for all sensors, at most
   `pipeline.queue_capacity` events and `pipeline.queue_bytes` bytes of
   their size estimates (P1.4.8), a FIFO ring per priority class under one
   lock, so send, evict and take are O(1) (O(1) per evicted event). A
@@ -637,7 +646,8 @@ Linux-specific interfaces behind shared types.
   refused and the sensor counts it as dropped. The queue first checks that
   evicting all it may would make room, so it never evicts for an event it
   then refuses (an event larger than the budget is refused at once).
-  Alerts are never evicted.
+  Alert-priority entries cannot be evicted. Alert writes use a separate
+  bounded queue and can be refused.
 - **Order and stamping:** the consumer takes events in arrival order, not
   by priority, so causal order within a sensor (fork, exec, exit) holds for
   the process tree; priority decides what is lost, not what is late. The
@@ -677,25 +687,32 @@ Linux-specific interfaces behind shared types.
 - **Planned kernel filtering:** eBPF maps would hold watched paths, ignored
   processes and sampled kinds; clean files carry fanotify ignore marks that
   the kernel clears on modification (P2.1.6).
-- **Verdict cache:** cache content-scan results by file identity (device,
-  inode, mtime, ctime, size) until the file changes or rules update.
+- **Verdict cache:** exec checks cache digests by file identity and look
+  them up in the active IOC lists. Reusing a clean live YARA result
+  requires the same digest and rule set.
 - **Package checks:** sampled dpkg checksum agreement does not bypass
   scans or confer trust. Full package verification is planned (P3.4.3, P3.6.2).
 - **Indexed dispatch:** rules are indexed by event kind and matched via
   compiled multi-pattern matchers (P3.1.3).
-- **Risk-gated escalation (v1):** expensive checks (deep scan, later memory
-  scan and packet capture) run only on process trees whose risk score crosses
-  a threshold (P6.6.1).
+- **Risk-gated escalation:** a risk threshold for deeper checks is a
+  design proposal (P6.6.1), not a gate on the live content checks.
 
 ## First-run onboarding and updates
 
-- **First run (P5.3.4):** scan every running binary and loaded library
-  (P3.3.5), run a quick scan (P3.3.4), build the initial FIM baseline
-  (P3.4.1), and start in `audit` mode with a learning window to seed
-  first-seen tables (P3.6.1).
+- **Startup:** the daemon validates configuration, loads detection
+  content, establishes host and boot identities, attempts to open the
+  store and probes capabilities and namespaces. The default mode is
+  `audit`. A bounded process walk can seed lineage after exec attachment.
+  First-seen learning starts with the first stored executable observation;
+  new verified paths learned during the 24-hour window do not signal
+  first use. This is not a scan of running binaries or libraries, an
+  automatic quick scan or a persistent file integrity baseline.
+- **First-run checks:** inspect `syte-ctl status` for the loaded pack,
+  active hooks, watches, losses and store counters. Confirm read access
+  with `syte-ctl alerts list --limit 1`. Service readiness alone is not
+  evidence of coverage.
 - **Updates:** [signed whole-bundle updates](UPDATES.md) include the pack.
-  Scheduled independent pack downloads with rollback are planned for v1
-  (P6.7.3, ADR-0012).
+  Independent pack distribution is a separate design (ADR-0012).
 
 ## Loading detection content (P3.1.6)
 
@@ -796,30 +813,26 @@ SQLite (bundled in the binary) in WAL mode: `/var/lib/syte/store.db`,
 root-only (`0600` files in a `0700` directory). The store creates them with
 those modes and refuses to open a directory or file that is group- or
 world-accessible, owned by another user or a symlink, rather than repair it
-(P1.4.5). The rolling event window stays in memory (bounded), so normal
-activity causes no disk writes; an alert stores the events it cites, and
-the process chain from the session leader down inside its evidence.
+(P1.4.5). The event queue and process tree stay in memory. First-seen
+paths, for example, can cause writes even when no alert is raised.
 
-- `alerts`, `events`, `alert_events`: alerts with their event context,
-  kept until acknowledged plus retention period (below). A dedupe update sets an
-  alert's count and last seen in its stored event and its columns in one
-  transaction. Every alert write (insert, update, acknowledgement) takes
-  the next change position from one counter (`alert_change_counter`,
-  never reused), so a client that catches up by change position sees an
-  updated alert again, once, with its new state; that position is the
-  `alerts.list` cursor (P5.1.1).
-- `incidents`, `incident_alerts`: alerts grouped by process tree or
-  login session, with severity and time span; incident writes take their
-  change position from the same counter, so one cursor catches up on both
-  ([INCIDENTS.md](INCIDENTS.md), P3.2.2).
+- `alerts`, `events`, `alert_events`: alerts with bounded evidence and
+  supplied event context. Dedupe updates change count and last seen in
+  the stored event and its columns together. Each insert, update and
+  acknowledgement takes a change position from `alert_change_counter`.
+  Catch-up selects the latest retained state, not each transition.
+- `incidents`, `incident_alerts`: grouping by process tree or login
+  session is written separately after the alert commits. Links can lag
+  or be lost. Incident and alert pages share a change counter but must
+  be read separately ([INCIDENTS.md](INCIDENTS.md), P3.2.2).
 - Planned `fim_baseline`: path, hash, size, mode, owner, group, xattrs,
   mtime, ctime, package owner, class. The current digest history lives
   only in the scanner's memory; integrity alerts use normal alert storage.
 - `first_seen`: executable paths (P3.6.1), bounded and never pruned;
   parent-child pairs, process destinations, SSH origins and sudo users are
   planned.
-- `scan_history`, `scan_findings`: scan runs, profiles, counts and
-  findings for `ctl report` (P5.1.4).
+- `scan_history`, `scan_findings`: reserved schema. On-demand results go
+  to the caller; committed scan alerts use normal alert storage.
 - Planned `quarantine` index. Manual quarantine uses a private metadata
   file and the original audit row, not a browsable inventory.
 - `allowlists`: entries with scope, expiry and who added them
@@ -827,57 +840,63 @@ the process chain from the session leader down inside its evidence.
 - `action_audit`: manual previews, refusals, intents and outcomes alongside
   other audited changes (P4.1.3).
 
-**Retention (P5.3.3).** The `alerts` thread prunes the store to the
-`[store]` limits: right after start, then every minute, one bounded
-transaction per run (at most 256 alerts by age and 256 by the cap) and
-the next run right after the next request while work is left.
+**Retention and admission (unreleased source).** The `alerts` thread uses
+[`prune_acknowledged` and bounded writes](../../crates/store/README.md#retention).
+Unlike the legacy `prune` API, both protect unacknowledged alerts.
 
-- An acknowledged alert goes `store.retention_ms` after its
-  acknowledgement, unless an open incident holds it. Unacknowledged
-  alerts never age out.
-- Above `store.max_bytes` of pages in use, the least recently changed
-  alerts go, acknowledged first, whatever their age or incident; each is
-  counted (`alerts.pruned_capped`) and raises the health alert
-  `agent:store-capped` (medium).
-- An alert goes with its links, the cited events no other alert cites,
-  and its incident if that is closed and has no alert left; no incident
-  lists a removed alert. Audit records go `store.audit_retention_ms`
-  after they were written, once their alert is gone. Unretired pending
-  manual intents and successful reversible receipts are exempt, except
-  for unclaimed block receipts after a 20-minute safety window measured
-  by both wall time and monotonic observation on this store connection.
-- New databases use incremental auto-vacuum: each run gives back at
-  most 4 MiB of free pages. A database made before keeps reusing its free
-  pages; its file does not shrink.
-- Open reads the whole file (`quick_check`), so the cap also bounds start
-  time: about half a second for 128 MiB in a debug build; pages and prune
-  batches take milliseconds whatever the size (tested with 100k and 1M
-  alerts, `crates/store/tests/retention.rs`).
+- `store.max_bytes` measures SQLite pages in use across the database,
+  excluding free pages and the WAL. It is not a disk quota. Alert inserts
+  and applied repeats must leave 64 KiB of acknowledgement headroom. If
+  needed, one bounded pass reclaims space from the least recently changed
+  acknowledged alerts, regardless of age or incident. The write, evidence,
+  any reopen audit, cursor advance and removals commit together or roll
+  back together. Other writes can still take the store over budget.
+- Maintenance runs at startup, then normally every minute. A batch with
+  more work schedules another pass after 100 ms. A capacity refusal brings
+  the next pass forward, at most once between successful alert writes. It
+  does not lower the size threshold.
+- A batch removes up to 256 alerts acknowledged longer ago than
+  `store.retention_ms` unless held by open incidents, 256 eligible audit
+  records and 256 acknowledged alerts by size while above `store.max_bytes`.
+  `alerts.pruned_capped` includes committed admission removals reported by
+  the next successful batch. The first in a series of batches reporting size
+  removals signals `agent:store-capped`; a refusal alone does not.
+- Pruning removes alert links, events no other alert cites and an incident
+  if already closed when its last link goes. An open incident can lose
+  every link and stay empty even after closure. Pruning publishes no
+  deletion or change position.
+- Audit records become eligible after `store.audit_retention_ms` if no
+  stored alert holds them. Unresolved intents and reversible receipts
+  have [additional protections](../../crates/store/README.md#retention).
+- New databases use incremental auto-vacuum: each run can return up to
+  1024 free pages (4 MiB at the default page size). Older stores without
+  auto-vacuum reuse free pages without shrinking the file.
+- `quick_check` on open and incident recovery can scan the database.
+  The pruning target does not bound startup time.
 
-Commits are durable on power loss (`synchronous=FULL`), deleted rows are
-zeroed (`secure_delete`), and the file is integrity-checked on open. The
-schema version is `PRAGMA user_version`; migrations are embedded,
-append-only and each runs in one transaction; a database from a newer build
-is refused unchanged. The API is synchronous, one connection, bound
-parameters only. Columns, forms and indices: `crates/store/SCHEMA.md`.
+SQLite syncs the WAL on commit (`synchronous=FULL`). `secure_delete`
+reduces deleted data left in pages but does not guarantee erasure. The
+schema version is `PRAGMA user_version`. Migrations are embedded and
+append-only; each runs in one transaction. The store refuses a schema
+newer than its last known migration without modifying the database. It
+does not compare agent build versions. The API is synchronous, one
+connection, bound parameters only. Columns, forms and indices:
+`crates/store/SCHEMA.md`.
 
 In the agent (P1.6.2, `crates/agent/src/alerts.rs`):
 
-- **One owner.** The `alerts` thread opens the store in
-  `agent.state_dir` before the pipeline starts and is the only code
-  that touches it; a second open of the same directory in the process is
-  refused while that thread lives, also after a shutdown that ran out of
-  time. Writes, dedupe updates and client reads run there one at a time,
-  in submission order, each write one transaction. No lock is held across
-  a database call; the consumer and the control thread never wait on it.
-- **Bounds.** One request channel: at most 32 queued writes and at most
-  8 MiB of their estimated bytes (the alert and its cited events,
-  `Event::size_estimate`), at most 4 client reads (each holds its
-  channel place until taken and its answer place until the client drops
-  it; pages of at most 100 alerts), and one place always free for the
-  stop request. A refused write is counted (`alerts.store_refused`) and
-  its dedupe entry forgotten, so the next match raises a full alert; a
-  refused update is counted only, the next one carries the whole count.
+- **One owner.** Before starting the pipeline, `AlertService::start`
+  opens the store in `agent.state_dir`, loads first-seen paths, refreshes
+  allowlists and attempts incident recovery. It then hands the connection
+  to the `alerts` thread. A second service in the process cannot claim
+  that directory while the thread lives. Only the owner performs SQLite
+  calls; the consumer and control threads do not block on them.
+- **Bounds.** One request channel admits at most 32 queued writes with
+  an 8 MiB estimated byte budget shared with first-seen batches, and at
+  most four ordinary client requests. Manual finalization and shutdown
+  have separate reserved places. Refused inserts (`alerts.store_refused`)
+  drop the dedupe entry. A refused update (`alerts.update_refused`) is
+  counted; a later update can carry the cumulative count.
 - **Client requests** (for the P5.1.1 handlers): a page of alerts by
   change position, optionally by acknowledgement state, with the next
   position and whether the page reached the latest change; one alert by
@@ -888,10 +907,19 @@ In the agent (P1.6.2, `crates/agent/src/alerts.rs`):
   time when it was already acknowledged. The operator comes from the
   connection's peer credentials. An unknown key is a distinct answer, not
   a failure.
-- **Failures.** A failed write sends the alert's key back to the
-  consumer, which drops its dedupe entry; the first failure after a
-  success is logged, later ones counted until a write succeeds. Nothing
-  is retried and nothing goes back into the event queue.
+- **Write attempts.** Each failed attempt increments `alerts.store_failed`
+  or `alerts.update_failed`. For transient SQLite busy, locked, I/O or full
+  errors and selected transient system I/O errors, the worker can retry the
+  same transaction twice in place, 10 ms apart. Retries require a write
+  estimate at most 2 MiB, less than 1 s since the first attempt (including
+  suspend) and an alert service not stopping. These bounds limit starts,
+  not SQLite call duration. Capacity refusals, invalid evidence and missing
+  keys are final. Incident writes and audit finalization have separate
+  retry policies; no action is replayed.
+- **Dedupe after failure.** A terminal insert failure or missing repeat
+  target sends the key back for the consumer to forget, subject to a
+  bounded feedback queue (`alerts.forget_lost`). Other failed repeats keep
+  the key so a later match can supply the cumulative count.
 - **Health alerts.** A thread that notices a problem (queue loss, a
   refused pack, skipped local rules) sets an atomic flag and wakes the
   consumer once; the consumer stamps the health alert and submits it.
@@ -905,16 +933,39 @@ In the agent (P1.6.2, `crates/agent/src/alerts.rs`):
   clock follows it if it differs. The consumer's timed wait is a relative
   duration on `CLOCK_MONOTONIC` (`Instant`), and the systemd reload
   notification keeps `CLOCK_MONOTONIC`.
-- **Degraded mode.** A store that does not open is logged at error level;
-  the agent runs without stored alerts and `ctl status` shows
-  `alerts.store_available` 0. Detection does not depend on the store.
-  Until restart, the consumer counts only complete rule hits and exhausted
-  events, without allowlist checks, dedupe or stamping alerts. The main
-  thread drains these counts once per second and at shutdown, logging a
-  warning only for nonzero activity, without event details. There are no
-  stored health alerts or incident changes; alert requests, including
-  `alerts.tail`, return `unavailable`.
-- **Status.** `alerts.store_available`, the dedupe counters
+- **Degraded mode.** A failure to start the alert service is logged.
+  `alerts.store_available` is 0. Event evaluation, sequence correlation
+  and content checks can continue, but there is no first-seen signal,
+  allowlist suppression, alert dedupe, persistent alert or incident feed.
+  The main thread logs nonzero match and exhaustion counts without event
+  details. Alert requests, including `alerts.tail`, return `unavailable`.
+  Restart is required to try opening the store again.
+- **Delivery.** `alerts.store_available` 1 means the service started, not
+  that a write succeeded or the worker is still healthy (`alerts.failed`).
+  `syte-ctl status --json` reports `coverage.delivery` for this run only.
+  The agent withholds the sample (`null`, unknown) if it detects a
+  concurrent failure or recovery, even if both occur during one read.
+  Pipeline counters and delivery evidence are not an atomic snapshot:
+  the writer increments `alerts.stored` or `alerts.updated` before it
+  publishes the change, groups incidents and records the verified write.
+  An unresolved failure sets `degraded`; `episodes` counts transitions
+  into failure, logged independently of the alert feed. `retries` counts
+  alert and incident retry attempts. `losses` counts known gaps, not
+  distinct alerts: missed matches without a store, scan inbox refusals or
+  abandoned findings, unstamped alerts, queue refusals, terminal write
+  failures, lost dedupe feedback, discarded incident changes and failed
+  publications or drops per alert subscriber.
+  Neither a transient failure alone nor normal retention counts as a loss.
+- **Recovery.** `last_write_age_s` measures seconds including suspend since
+  the last committed alert insert or applied repeat in this run. Only such
+  a write can clear `degraded`, and not if a newer failure intervened.
+  Reads, acknowledgements, stale repeats and successful pruning do not
+  count. `over_budget` compares the last successful prune's live bytes
+  (`alerts.store_bytes`) with `store.max_bytes`, not projected growth from
+  a rolled-back write. Admission can fail with `over_budget=false`. A true
+  value keeps the delivery check degraded until remeasured within budget,
+  even after a successful write. Recovery does not erase earlier losses.
+- **Status.** Counters cover dedupe
   (`alerts.raised`, `merged`, `dedupe_evicted`, `dedupe_full`,
   `suppressed`) and the write and read outcomes (`alerts.stored`,
   `store_failed`, `store_refused`, `updated`, `update_stale`,
@@ -942,33 +993,108 @@ In the agent (P1.6.2, `crates/agent/src/alerts.rs`):
   reports `ioc.ip.local.{lists,stale,future,undated}` at status time,
   including zeros. Absence means unreported. These are advisory counts
   of local IP lists, not distinct addresses or cumulative errors.
-  The CLI and desktop distinguish agent health from live hook and watch
-  gauges and cumulative drop reports. Health checks the store, consumer,
-  alert service, exec, fork, exit and required capabilities. It does not
-  certify TCP or file coverage. Drop counters do not measure current
-  attachment or prove complete capture when zero.
+  In this source, `health ok` in `syte-ctl status` requires live core
+  checks including process and TCP hooks, system watches, detector and worker
+  evidence, loss checks, store and delivery. A quiet store with no verified
+  write is unknown, not healthy. Optional checks such as `delivery_history`,
+  monitor coverage and the last manual scan can still report gaps. Missing
+  coverage on an older agent is unknown; checking status does not trigger
+  a write or scan. See [audit coverage](../../crates/agent/README.md#check-audit-coverage).
+
+## Last successful checks
+
+`coverage.checks[].last_success_age_s` dates the operation below, not an
+event. Ages are whole seconds at the status snapshot, capped at `u32::MAX`.
+Missing means unknown, not zero. Reading status never records a success.
+The snapshot is not atomic: read `state`, `reason` and losses separately.
+A batch timestamp means at least one success in that scope, not that all
+items succeeded. A later failure can leave an earlier success visible.
+Restart discards all check history.
+
+Ages use `CLOCK_BOOTTIME` (including suspend) except for uptime, manual
+scan completion and observation publication, which use `Instant` on Linux
+(excluding suspend). Do not bound BOOTTIME ages by agent uptime.
+
+**Current generation.** Startup and each accepted reload publish a new
+configuration and rule generation. Detector and manual scan ages start
+unknown. Late results from the old generation cannot update the new one.
+A refused reload preserves history. A completed detector check counts on
+a hit or miss, not on load. Cumulative digest counts do not establish
+a check: `exec_ioc_checks` and `live_file_checks` can still report
+`unknown` with an age.
+
+| Check | What succeeded |
+|---|---|
+| `configuration`, `rule_pack` | The configuration was published. The pack age also requires a verified pack. Reload samples both times before the swap. |
+| `ip_list_dates` | All loaded local IP lists (at least one, even if empty) had current dates at load. Status reassesses dates without resetting this age. |
+| `behavior_rules` | An enabled rule or sequence step ran without exhausting a pass or evicting a sequence partial on that input. |
+| `ioc_ip` | A behavior pass looked up a valid peer in a nonempty IP set, including for sequence grouping. |
+| `ioc_sha256` | A verified digest was checked against a nonempty SHA-256 set. Manual scans require `ioc_check=checked`. |
+| `yara` | A scan with public YARA rules returned a verified clean or matched verdict. |
+| `exec_ioc_checks` | A post-exec SHA-256 lookup completed. |
+| `live_file_checks` | A watched-file SHA-256 lookup (including Downloads) or a live public YARA scan (including post-exec) completed. |
+| `detectors` | At least one applicable behavior or content check ran, not necessarily all of them. |
+| `scan_worker`, `last_scan` | A complete manual scan, with or without matches. Partial scans and restore rescans do not count. |
+
+**Same agent run.** These checks survive reloads.
+
+| Check | What succeeded |
+|---|---|
+| `probes` | Required startup probes passed with an uncut report. Uptime bounds their age. |
+| `process_exec`, `process_fork`, `process_exit`, `tcp_connect` | The queue admitted an event of that kind. Later eviction is possible. A connect is an attempt. |
+| `tcp_flows` | The reader retained a new establishment or close transition, including an explicit failed connection. |
+| `consumer` | The consumer finished a nonempty batch of stamped events (up to 64), not an idle wake. |
+| `process_tree` | After seeding, a complete, untruncated page with changed live process keys was published. Skipped identities or unresolved seed parents prevent this age. |
+| `observations` | A complete process sample was published, not necessarily the latest sample. |
+| `udp_monitor` | Local addresses were revalidated and socket statistics read, even without traffic. |
+| `dns_queries` | A revalidated batch added a parsed outbound question to the worker’s history. |
+| `ld_so_preload`, `shell_startup` | The same marked `/etc` directory was identified again. Both share one age. |
+| `cron_d`, `profile_d`, `systemd_system` | The same marked directory was identified again, independently per root. |
+| `scan_downloads`, `watch_user_persistence` | A complete, stable account refresh found eligible homes. Every expected directory for that option was already marked and its entire path revalidated. |
+| `first_seen` | A verified executable path was already known or the store confirmed at least one new or existing path in a batch. |
+| `store`, `delivery` | An alert insert or changed repeat was verified. Both ages are unknown without a delivery sample. |
+| `event_stream`, `alert_stream` | A full `events.tail` or `alerts.tail` data line, including its newline, was written to a subscriber socket. Alert replay counts. |
+
+A failed directory recheck preserves history. A new mark resets only that
+system root or home option until a later recheck. Neither checks file contents.
+Buffered or partial lines, control messages and list replies do not count
+as stream writes. Writing to one socket does not prove catch-up, client
+receipt or display. Loss, queue and history rows have no success age.
 
 ## Outputs
 
-Today alerts reach SQLite, socket clients and the desktop session helper.
-The service logs diagnostics, not a journal record per alert. Planned
-outputs include journald, a JSON lines file, webhooks and email. Each
-planned output has a severity threshold. Webhook URLs and mail credentials are secrets: root-only config,
-never logged. The JSON lines alert file is `0640` (root and the admin group).
-Remote outputs (webhooks, email) redact likely secrets in command lines by
-default (for example password and token arguments, credentials in URLs);
-the redaction can be turned off per output. Local logs keep full data.
+Socket clients and the desktop session helper can read retained alerts
+from SQLite through the agent. The service logs diagnostics, not a journal
+record per alert. Per-alert journald, JSON lines, webhook and email
+outputs and remote redaction are design proposals. Treat local evidence,
+including command lines, as sensitive.
 
 The [session helper](../../crates/ctl/README.md#desktop-notifications)
 lists unacknowledged alerts and follows `alerts.tail` independently of
-journald and the app. Its minimum severity is **high**. It groups up to
-256 pending alerts. Alongside count and highest severity, a batch can show
-one fixed reason and a numeric PID if available for a recognized sequence.
-No event or rule text is forwarded. An acknowledgement cancels pending
-delivery for that alert. Critical batches
-request critical urgency. The resume cursor stays behind unsent alerts,
-including on notification failure or overflow. Shutdown or EOF during
-login or replay retries from that cursor, or lists again if none is safe.
+journald and the app. In this source it also checks `status` for delivery
+failures and recovery, so it can warn even without an alert stream. The
+minimum severity for **alert** notifications is **high**. Critical batches
+request critical urgency. Each batch exposes the count, highest severity
+and one canonical alert ID (`<boot-uuid>/<decimal-event-id>`) to the desktop
+notification service. A recognized sequence can add a fixed reason and a
+numeric PID if known. The ID identifies that example, otherwise an alert at
+the highest severity. No paths, observed command lines, addresses, rule
+text or cursors are forwarded. Use the displayed `syte-ctl alerts show <id>`
+or paste the full ID into Ctrl+K to look up a retained alert outside the
+window's loaded list or time range.
+
+On login the helper lists up to 32 unacknowledged alerts, then follows
+`alerts.tail` from the page's end cursor for replay and live changes. A
+same-run reconnect resumes from the last safe checkpoint, not the live
+boundary. Without a checkpoint, on cursor refusal or on a changed agent
+boot, it lists again, even if the new agent accepts the old cursor.
+Unknown state, failed submission and overflow hold back the checkpoint.
+Pending and failed notices share a limit of 256 distinct alert keys. An
+observed acknowledgement cancels pending delivery and clears the delivered
+mark. Relisting preserves up to 8192 such marks in memory, keyed by alert
+ID and compared by severity and reopened state. Eviction or helper restart
+can repeat a notice; latest-state replay can miss an intervening offline
+acknowledgement and reopen.
 
 ## Filesystem layout on a host
 
@@ -982,8 +1108,8 @@ Syte uses the following paths (ADR-0023).
   the private `quarantine/` vault. Separate pack updates are planned.
 - `/etc/syte/rules.d/`: local rules, overrides and IOC lists. Allowlist
   entries live only in the store ([ALLOWLISTS.md](ALLOWLISTS.md)).
-- Rule precedence, lowest first: packaged packs, updated packs, local
-  overrides.
+- Local overrides apply to packaged rules. There is no separate active
+  layer of downloaded packs.
 - `/run/syte/ctl.sock`: control socket.
 - Logs: service diagnostics in journald. Per-alert exports are planned.
 
@@ -997,7 +1123,8 @@ sensors (P1.4.6).
 `Config` in `crates/common` (`config.rs`, P1.4.1) holds the types, the
 parser and the validation; it does no I/O. The packages install
 `packaging/agent.toml` with every key commented out at its default; a test
-keeps the file and the defaults equal. A key exists only once a task reads it.
+keeps the file and the defaults equal. Portable upgrades preserve an
+existing file; older configurations can omit new optional keys.
 "Reload" says whether a change applies on reload or needs a restart (the
 `RELOAD` table in `config.rs`, kept in step with the keys by a test):
 
@@ -1005,9 +1132,13 @@ keeps the file and the defaults equal. A key exists only once a task reads it.
 |---|---|---|---|---|
 | `agent.state_dir` | `/var/lib/syte` | path | store (P1.4.2, P1.6.2) | restart: the store and host id stay open in it |
 | `agent.log_level` | `info` | `error`, `warn`, `info`, `debug`, `trace` | logging (P1.4.2) | applied |
+| `agent.udp_monitor` | `false` | boolean | local UDP endpoint and length observations | restart |
+| `agent.dns_queries` | `false` | boolean; true requires `agent.udp_monitor = true` | outgoing UDP/53 question names | restart |
+| `agent.scan_downloads` | `false` | boolean | live checks of direct Downloads entries | restart |
+| `agent.watch_user_persistence` | `false` | boolean | selected user startup and SSH authorization metadata | restart |
 | `store.retention_ms` | `7776000000` (90 days) | 1 to 3650 days | store retention (P5.3.3) | restart: the alerts thread takes the limits at start |
 | `store.audit_retention_ms` | `31536000000` (365 days) | 1 to 3650 days | store retention (P5.3.3) | restart |
-| `store.max_bytes` | `268435456` (256 MiB) | 16 MiB to 64 GiB | store size cap (P5.3.3) | restart |
+| `store.max_bytes` | `268435456` (256 MiB) | 16 MiB to 64 GiB | alert admission and pruning by live pages | restart |
 | `pipeline.queue_capacity` | `16384` events | 1024 to 262144 | pipeline (P1.4.2) | restart: the queue is built once |
 | `pipeline.queue_bytes` | `25165824` (24 MiB) | 4 MiB to 256 MiB | pipeline (P1.4.8) | restart: the queue is built once |
 | `control.socket_path` | `/run/syte/ctl.sock` | path, at most 107 bytes | control socket (P1.4.4) | restart: bound once |
@@ -1019,12 +1150,12 @@ keeps the file and the defaults equal. A key exists only once a task reads it.
 | `response.pre_exec_max_bytes` | `67108864` (64 MiB) | 1 to 67108864 bytes; Syte skips larger files | preexec-lab | applied |
 | `rules.packaged_dir` | `/usr/share/syte/rules` | path | rule loader (P3.1.6) | applied: re-read on reload |
 | `rules.local_dir` | `/etc/syte/rules.d` | path | rule loader (P3.1.6) | applied: re-read on reload |
-| `updates.enabled` | `false` | boolean | `ctl update apply --auto` (UPDATES.md) | applied: read by ctl on every run, never by the agent |
+| `updates.enabled` | `false` | boolean | `ctl update apply --auto` (UPDATES.md) | read by ctl at invocation |
 | `updates.auto_apply` | `false` | boolean | `ctl update apply --auto` | applied: read by ctl |
-| `updates.channel` | `stable` | `stable`, `beta` | `ctl update` | applied: read by ctl |
-| `updates.repo` | `tifuck/Syte` | `owner/name` | `ctl update` (GitHub Releases) | applied: read by ctl |
-| `updates.base_url` | empty (GitHub) | `https://` or `file:///` URL | `ctl update` (mirror) | applied: read by ctl |
-| `updates.public_keys` | `[]` (the built-in release key) | 0 to 2 minisign Ed25519 keys | `ctl update` | applied: read by ctl |
+| `updates.channel` | `stable` | `stable`, `beta` | `ctl update check` and `apply` | applied: read by ctl |
+| `updates.repo` | `tifuck/Syte` | `owner/name` | `ctl update check` and `apply` (GitHub Releases) | applied: read by ctl |
+| `updates.base_url` | empty (GitHub) | `https://` or `file:///` URL | `ctl update check` and `apply` (mirror) | applied: read by ctl |
+| `updates.public_keys` | `[]` (the built-in release key) | 0 to 2 minisign Ed25519 keys | `ctl update check` and `apply` | applied: read by ctl |
 
 The queue default holds about 16 MiB at about 1 KiB per queued event, a
 tenth of the memory budget (PLAN.md section 8); the byte bound binds only
@@ -1033,9 +1164,10 @@ least one line of the longest size (1 MiB).
 
 - **Errors:** an unknown key or section, a wrong type (a section that is not
   a table included), a value out of range and a duplicate key refuse the
-  whole file. The error names the key as a dotted path and its line. It
-  never shows the value of a secret key (webhook URLs, mail credentials:
-  THREAT-MODEL.md) and never quotes the source line.
+  whole file. Errors identify the key and line where available. Never
+  put credentials in `agent.toml` or mirror URLs. Configuration errors
+  hide the values of `updates.repo` and `updates.base_url`. See
+  [public update status](UPDATES.md#public-update-status).
 - **Values:** paths are absolute, at most 4095 bytes, with no `..`
   component and no control character; they must not overlap where owners
   differ (state directory, socket, packaged and local rules). Integers have
@@ -1050,13 +1182,15 @@ least one line of the longest size (1 MiB).
   most 64 KiB, UTF-8.
   The agent runs as root, so in production the file must be owned by root;
   the effective uid is accepted so tests and checks run unprivileged on a
-  user's own file. Packages install it `0600`, because output sections
-  will hold secrets.
+  user's own file. Packages install it `0600`.
 - **New keys** arrive with the task that reads them: a new section struct
   with `#[serde(default, deny_unknown_fields)]` and defaults, or a field in
   an existing one, a line in `packaging/agent.toml` and a row in
-  `RELOAD`. Adding keys keeps old files valid. Outputs (P5.2.x), FIM,
-  scanning and update settings come that way.
+  `RELOAD`. An older parser can reject new keys even at their default
+  values. Omit all four [optional monitor keys](../../crates/agent/README.md#optional-monitors)
+  on v0.1.5. In matching source builds, `status` distinguishes `requested`
+  (last accepted configuration) from `running` (startup settings) and
+  observed coverage. A mismatch is `restart_required` in either direction.
 - **Reload** (SIGHUP; `systemctl reload` sends it): the main thread reads
   the file again with the start-up checks and parser. A file that cannot
   be read, is invalid or unsafe, was removed since the agent read it, or
@@ -1066,16 +1200,16 @@ least one line of the longest size (1 MiB).
   (the text `--check-config` prints), and `ctl status` counts it
   (`config.reload_failures`, `config.last_reload_failed`). Once the rule
   generation also passes ("Loading detection content"), every reloadable
-  key takes the file's value at once, each change logged
-  with old and new value, and every restart-only key keeps its start-up
-  value with a warning that names it. The running configuration is always
-  last accepted file's reloadable keys plus the start-up values of the
-  others, held in one shared handle later consumers read. Values of secret
-  keys are never logged. Sensors, the queue, the consumer and the control
-  thread keep running; signals during a reload cause one more reload at
-  most. A removed file keeps the configuration the agent has (more likely
-  an accident or tampering than a wish for defaults; an empty file gives
-  the defaults); an agent that started without a file stays on the
-  defaults. The agent sends `RELOADING=1` (with `MONOTONIC_USEC=`) and
+  key takes the file's value at once. Changes log old and new values
+  except that update source locations are redacted. Restart-only keys
+  keep their start-up values with a warning. The running configuration is always
+  the last accepted file's reloadable keys plus the start-up values of the
+  others. `ctl update check` and `apply` read the file independently;
+  `ctl update status` reads only local installation and status records.
+  Sensors, the queue, the consumer and the control thread keep running;
+  signals during a reload cause at most one more reload. Removing a
+  previously loaded file does not reset the agent. Use an empty file for
+  defaults, subject to the same restart rules. The agent sends
+  `RELOADING=1` (with `MONOTONIC_USEC=`) and
   `READY=1` with a status text saying whether the reload applied.
   `ctl status` also shows `config.reloads` and `config.loaded_unix_s`.

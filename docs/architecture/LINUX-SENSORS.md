@@ -1,8 +1,11 @@
 # Linux sensors
 
-This design includes planned sensors. Live events today are process exec,
-fork and exit, outbound TCP attempts, and changes at selected persistence
-paths; see [coverage](../status/README.md). Research basis:
+The event path carries process exec, fork and exit, outbound TCP attempts,
+fixed system file notifications and opt-in home file notifications.
+Sampled socket holders, TCP transitions and optional UDP packets are
+separate observations, not events. The backend table also includes design
+options; see [coverage](../status/README.md) for implementation status.
+Research basis:
 [../research/2026-12-12-os-telemetry-apis.md](../research/2026-12-12-os-telemetry-apis.md).
 Decision: [../decisions/0002-linux-telemetry-ebpf-aya-fanotify.md](../decisions/0002-linux-telemetry-ebpf-aya-fanotify.md).
 
@@ -10,8 +13,16 @@ Decision: [../decisions/0002-linux-telemetry-ebpf-aya-fanotify.md](../decisions/
 
 | Backend | Gives us | Needs |
 |---|---|---|
-| eBPF (aya; CO-RE field reads via C shims, ADR-0010) | process, syscall, file attribution, network, kernel events | BTF and ring buffer; supported floor 5.14 (ADR-0011) |
-| fanotify | file create/modify/move/delete, lab-only exec permission decisions, planned clean-file ignore marks | `CONFIG_FANOTIFY_ACCESS_PERMISSIONS`; exec perm since 5.0; `FAN_MARK_IGNORE` and evictable marks probed at startup (upstream 6.0 and 5.19, backported to 5.10.220 and 5.15.154) |
+| eBPF (aya; CO-RE field reads via C shims, ADR-0010) | process lifecycle, TCP attempts and separate TCP transitions | BTF and ring buffer; supported floor 5.14 (ADR-0011) |
+| fanotify | system file notifications; separate lab-only exec permission group | directory handles for notifications; `CONFIG_FANOTIFY_ACCESS_PERMISSIONS` for permission events |
+| inotify | opt-in home write-close and move-in hints | verified local homes, root in host namespaces |
+| filtered packet socket | opt-in UDP metadata and DNS questions | unambiguous host addresses, forwarding disabled |
+| procfs | startup lineage, exec enrichment, on-demand process and socket samples | readable entries and matching process keys |
+
+Other backend options (design only):
+
+| Backend | Intended use | Context |
+|---|---|---|
 | netlink proc connector | exec/fork/exit (pid only) | fallback for kernels without usable eBPF (v1, P6.7.7) |
 | netlink sock_diag | socket snapshot with owner inode | startup snapshot, cross-view checks |
 | netlink uevent / udev | USB device attach and mount events | v1 USB monitoring |
@@ -24,8 +35,9 @@ Decision: [../decisions/0002-linux-telemetry-ebpf-aya-fanotify.md](../decisions/
 The **capability probe** (P1.4.3) checks BTF, BPF ring buffers, the BPF LSM,
 cgroup v2, fanotify and systemd at startup. The process sensor is not
 attempted when BTF or ring buffers are known missing. `ctl status` lists
-each capability, marks those a built-in sensor needs and reports the agent
-as degraded while a required capability is unavailable or a hook is not attached.
+each capability and marks required ones. The health summary also checks
+process and TCP hooks, flow tracking, system watches and losses. Attachment
+alone cannot date a [successful check](OVERVIEW.md#last-successful-checks).
 
 Optional checks do not gate the sensors. `kernel.version_floor` compares
 `/proc/sys/kernel/osrelease` with 5.14 (ADR-0011), independently of BTF
@@ -35,28 +47,28 @@ remove-only requests on empty groups. `fanotify.report_target_fid` tests
 group creation with `FAN_REPORT_TARGET_FID` and its prerequisites. No
 probe installs a mark or intercepts an open. API acceptance does not prove
 event delivery on a filesystem. The file sensor still checks `FAN_RENAME`
-itself. Fallback backends remain planned for v1 (P6.7.7).
+itself. Probe failures do not activate a fallback backend.
 
 ## Process sensor
 
 - eBPF on stable tracepoints first (`sched_process_exec`, `sched_process_fork`,
   `sched_process_exit`); kprobes or fentry only where no tracepoint exists.
-- Per exec, where known: pid, tgid, ppid, process start time, uid/gid set, exe path,
-  argv (bounded, truncated flag), cwd, tty, session id, cgroup id, file
-  identity of the exe (dev, inode), whether stdin/stdout/stderr are sockets
-  or pipes (reverse-shell signal). Not reported yet: whether the exe is a
-  memfd or deleted file (P2.3.2) and relevant environment flags
-  (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `PATH` anomalies).
+- Per `process.exec`, where known: process and parent keys, name,
+  credentials, capabilities, bounded argv with truncation flag, tty,
+  session and cgroup ids, executable identity (device and inode) and
+  standard stream kinds. Live enrichment can add an executable path and
+  `memfd` or `deleted` evidence. No cwd or environment.
 - Startup (P1.3.4): seed the tree from a bounded `/proc` walk of existing
   processes. Loaded mappings and open socket inventory belong to the
   separate full snapshot below.
-- Credential changes (`commit_creds`), capability changes, `setuid` family.
-- `ptrace`, `process_vm_writev`, `memfd_create`, `execveat` on a memfd,
-  `init_module` / `finit_module`, `bpf()` program loads by other processes,
+- Design only: credential changes (`commit_creds`), capability changes,
+  `setuid` family.
+- Design only: `ptrace`, `process_vm_writev`, `memfd_create`, `execveat`
+  on a memfd, `init_module` / `finit_module`, other processes' BPF loads,
   `mount`, `kexec_load`, `prctl(PR_SET_NAME)` and `/proc/<pid>/comm` renames
   (P2.3.5).
 - Kernel-struct reads (for example the parent task, the argument range in
-  `mm`, credentials) use CO-RE so one object runs on every supported kernel.
+  `mm`, credentials) use CO-RE to relocate field offsets against kernel BTF.
   With aya these reads live in C shims until Rust emits CO-RE relocations
   (ADR-0010).
 
@@ -65,7 +77,8 @@ itself. Fallback backends remain planned for v1 (P6.7.7).
 The process key is `(pid, start_ns)` (OVERVIEW.md, event model). The startup
 snapshot reads the start time from `/proc` and the live sensors from the
 kernel's `task_struct`; both must give the same number for the same process,
-or lineage breaks. Decided in P1.3.3 for P1.3.1 to implement.
+or lineage breaks. Compare published keys within one agent run (`boot_id`).
+A key is not an executable identity, a login or proof of current liveness.
 
 **Rule.** `start_ns` is the process's start on `CLOCK_BOOTTIME`, cut down to
 whole clock ticks of 10 ms (`USER_HZ` = 100) and expressed in nanoseconds:
@@ -111,21 +124,12 @@ whole clock ticks of 10 ms (`USER_HZ` = 100) and expressed in nanoseconds:
   Reading `group_leader->start_boottime` gives the same value for every
   thread of a process.
 
-**Resolution loss.** Two processes get the same key only if they have the
-same pid and start in the same 10 ms tick. Pids are allocated cyclically up
-to `pid_max` (`idr_alloc_cyclic` in
-[kernel/pid.c](https://github.com/torvalds/linux/blob/master/kernel/pid.c);
-`pid_max` is 4194304 on current 64-bit distributions and at least 32768), so
-reusing a pid by normal forking needs a wrap through the whole pid space:
-more than 3 million forks per second even at `pid_max` 32768. The residual
-risk is pid steering: `clone3` with `set_tid` (or `ns_last_pid`) chooses the
-pid directly, which for the host pid namespace needs `CAP_SYS_ADMIN` or
-`CAP_CHECKPOINT_RESTORE` in the initial user namespace
-([clone(2)](https://man7.org/linux/man-pages/man2/clone.2.html)), so root.
-A root attacker can thus make two processes with one key. When the tree
-observes the exit, a fork or exec at or after it starts a new lifetime
-(P1.3.4). A missed exit can hide this boundary. `start_ns` is an
-identifier, not a precise timestamp.
+**Resolution loss.** Reuse of a pid within the same 10 ms tick can give
+two lifetimes the same key. When the tree observes the exit, a subsequent
+fork or exec can start a new lifetime. A missed exit can hide the boundary.
+`start_ns` is an identifier, not a precise timestamp. See
+[kernel/pid.c](https://github.com/torvalds/linux/blob/master/kernel/pid.c)
+and [clone(2)](https://man7.org/linux/man-pages/man2/clone.2.html).
 
 **Time namespaces.** The offset added by `timens_add_boottime_ns` is that
 of the *reading* task's time namespace (`current->nsproxy->time_ns`,
@@ -167,34 +171,21 @@ state, not timestamped events.
   `CLOCK_MONOTONIC` stays only where an outside protocol asks for it
   (systemd `MONOTONIC_USEC=`), never in an event.
 - The wall time of a kernel record is a wall-clock reading minus the
-  record's age on `CLOCK_BOOTTIME`, both clocks read once when the record
-  is read (`exec::wall_ns`).
-- Test (no real clock touched): `crates/agent/src/alerts/tests.rs`
-  converts exec records with the production code and polls health alerts
-  across an injected 700 s suspend gap; both order on one timeline (boot
-  and wall clock), the dedupe window counts the gap, and the process key's
-  start tick stays apart from both. The clock id the exec sensor reads is
-  the typed constant `exec::sensor::EVENT_CLOCK`; unit tests in
-  `sensor-linux` and the agent assert it is `ClockId::Boottime` (not
-  `Monotonic`), and a live reading lies between two boot clock readings.
-  No machine was suspended in any test: on a host never suspended the two
-  clocks read about the same, so the live reading alone does not tell
-  them apart; the constant does. The kernel side
-  (`bpf_ktime_get_boot_ns`) is not checked by a test here.
+  record's age on `CLOCK_BOOTTIME`, using one clock pair per emitted
+  batch (`exec::wall_ns`). Fanotify and inotify events use the time the
+  batch is read, not the time of the underlying changes.
+- `exec::sensor::EVENT_CLOCK` selects `ClockId::Boottime`. A userspace
+  deadline for a worker is separate from the event timestamp.
 
 ### Live exec records (P1.3.1)
 
-The record layout and its decoder (`crates/sensor-linux-ebpf/src/exec.rs`),
-the program that writes it (`src/exec_sensor.rs` with the CO-RE shim
-`shim/exec_record.c`, built by `scripts/ebpf-build.sh`) and the conversion
-into a `process.exec` event (`crates/sensor-linux/src/exec.rs`). The
-reader (`ExecSensor`) and the agent's registration are below; record
-layout version 2 was loaded and checked through `ctl` in disposable Rocky
-9 and Fedora 45 VMs (results and limits:
-../../tests/integration/README.md, "exec-sensor.sh results"). The P1.1.1 spike program and its VM
-check stay as they are.
+`crates/sensor-linux-ebpf/src/exec.rs` defines the record layout and decoder.
+`src/exec_sensor.rs` writes it using the CO-RE shim `shim/exec_record.c`
+(built by `scripts/ebpf-build.sh`). `crates/sensor-linux/src/exec.rs`
+converts it into a `process.exec` event. See the
+[guest results and limits](../../tests/integration/README.md#exec-sensorsh-results-2026-12-15).
 
-- **Producer.** One record per exec, assembled in a per-CPU scratch
+- **Producer.** The hook attempts one record per exec in a per-CPU scratch
   buffer; only the bytes written for this record are copied to the 4 MiB
   ring (`bpf_ringbuf_output`); a full ring is counted, never waited on.
   The record's flags are set in the header in that map value, and the
@@ -215,12 +206,11 @@ check stay as they are.
 - **Reader (`ExecSensor`, `crates/sensor-linux/src/exec/sensor.rs`).**
   Loads the object from bytes the caller supplies (never a path it is
   given) and attaches the tracepoint. It waits on the ring buffer's
-  descriptor (`poll`), at most 100 ms and never past the next drop-counter
-  read, so stop is seen within about 100 ms plus one pass; while records
-  flow it does not sleep. A pass drains at most 256 records. Counters,
-  each apart: malformed and no-key records (read, never sent), ring and
-  assembly losses (the program's per-CPU counter, read about once a
-  second and at stop), enrichment kept or skipped by reason, and
+  descriptor (`poll`, timeout at most 100 ms). This does not bound time
+  spent in `/proc` reads. A live pass drains up to 256 main records and
+  32 separate TCP flow records. Counters distinguish malformed and no-key
+  records (read, never sent), ring and assembly losses (per-CPU counters
+  sampled about once a second and at stop), enrichment attempts and
   shutdowns with a backlog that could not be counted. Wall time is the
   wall clock minus the record's age on `CLOCK_BOOTTIME`.
 - **Object and reader must match.** Before attaching, the reader checks
@@ -232,20 +222,21 @@ check stay as they are.
   `agent:sensor-failed` is raised; garbage records stay counted as
   malformed and do not stop it.
 - **Shutdown.** Clear the live gauges, attempt every detach, flush pending
-  events, then drain at most 65536 ring records, rejects included. An
+  events, then drain at most 65536 main records, rejects included. An
   earlier exec layout stops decoding immediately, even during shutdown:
   keep the valid prefix, never read the tail. That mismatch, a failed
   detach or reaching the drain bound increments `shutdown.backlog_unknown`.
-  Sample kernel losses even on these paths.
-- **Enrichment (`exec/enrich.rs`).** Only the exe path, from
-  `/proc/<pid>/exe`, kept only when `stat` read first and last shows the
-  key's start time and the file behind `exe` has the record's device and
-  inode before and after the link is read. Records are enriched only when
-  their drain emptied the ring, and the ring is drained once more before
-  they are emitted: a later record for the same key, or a full drain
-  (more may follow), removes the path; a full batch and the shutdown drain
-  spend no `/proc` reads (`busy`). The event keeps its kernel facts in
-  every case.
+  Drain up to 65536 flow records separately and sample kernel losses
+  even on these paths.
+- **Enrichment (`exec/enrich.rs`).** `/proc/<pid>/exe` can add the exe
+  path and fileless evidence. Both `stat` reads must match the pid and
+  start tick. Before and after reading the link, the pinned regular file
+  must match the record's device and inode. A full batch or shutdown drain
+  skips enrichment (`exe.busy`). Otherwise the reader checks for a later
+  exec of the same key in the batch and drains again before emission.
+  A later exec (`exe.superseded`) or full second drain discards both fields,
+  not the kernel facts. `exe.enriched` counts successful lookups before
+  that second check, not paths or fileless labels delivered.
 - **Residual limits.** The working directory is not reported: `/proc`
   shows only the current one, which a process can change right after its
   exec. Overlayfs layers, network and FUSE filesystems, and btrfs where
@@ -254,8 +245,9 @@ check stay as they are.
   inode alone or by a mountinfo device.
   A same-file re-exec whose record is not yet in the ring when
   the reader checks (the window between the exe switch and the
-  tracepoint) is not caught. A pid reused within the same 10 ms tick
-  (only root can steer pids) passes the start-time check.
+  tracepoint) is not caught. Same-tick pid reuse passes the start-time
+  check. The path describes the observed link, not necessarily its spelling
+  at exec.
 - **File name.** Its `__data_loc` word is read through the tracepoint
   record's BTF type (`trace_event_raw_sched_process_exec`), so the loader
   relocates its offset. A `FILENAME` bit tells a name read (possibly
@@ -285,11 +277,7 @@ check stay as they are.
   `bpf_core_type_exists` (relocated against vmlinux BTF; unavailable
   where btrfs is a module). Userspace takes the superblock device only for
   ext2/3/4, xfs and tmpfs, the subvolume device on btrfs, and nothing
-  otherwise. Research: ../research/2026-12-15-btrfs-exec-identity.md. Fedora
-  45 (btrfs root subvolume, 2026-12-15): layout version 1 gave the
-  superblock device (record 33:3573, `stat` 35:3573) and so no exe path;
-  layout version 2 gave 35:3573, equal to `stat`, with the exe path.
-  Rocky 9 (xfs): equal to `stat` with both versions.
+  otherwise. Research: ../research/2026-12-15-btrfs-exec-identity.md.
 - **Registration (`crates/agent/src/sensors.rs`).** The agent embeds the
   `exec-sensor` object at build time (`SYTE_EXEC_SENSOR_OBJECT` and
   `SYTE_EXEC_SENSOR_SHA256`; `build.rs` refuses a wrong digest or
@@ -299,57 +287,14 @@ check stay as they are.
   is non-initial or unknown, the agent does not register the embedded
   sensor. It still starts, raises `agent:sensor-failed` and
   reports `sensor.process.built_in` 1 and `sensor.process.attached` 0.
-  When both checks pass, the sensor runs on its own thread. Missing BTF,
-  insufficient privileges, object-wide load failure or failure of the
-  required exec hook leaves process and connect events uncovered. Fork, exit and connect
-  failures after exec attaches are handled separately (below).
+  When the namespace and capability gates pass, the sensor runs on its
+  own thread. Missing BTF, insufficient privileges, object-wide load failure
+  or failure of the required exec hook leaves process and connect events
+  uncovered. Fork, exit and connect failures after exec attaches are
+  handled separately (below).
   A ring buffer that can no longer be waited on (a `poll` error, hang-up or invalid
   descriptor) ends the run as a failure after the usual shutdown. Its
   counters follow the pipeline's in `status` (`sensor.process.*`).
-- **VM evidence (Rocky 9 and current Fedora).** Done 2026-12-15 with
-  layout version 2, one run each (tests/integration/README.md): object
-  digest checked, loaded and attached; key, parent, uids, name, session,
-  `has_tty`, stdio (file, pipe), argv and its cut flag, a fast exit and a
-  re-exec match `/proc`; the exe path and `exe_id` match the long-lived
-  `sleep` on xfs and btrfs (default subvolume); malformed, no-key, ring
-  and assembly losses read and 0; a version 1 object is refused (Rocky
-  9). A second run each (`exec-sensor-idle.sh`, `exec-sensor-context.sh`)
-  measured one 30 s idle window (CPU about 0.03 % of one core, `VmRSS`
-  about 21 to 22 MB) and matched a non-root (65534) exec and a unix socket
-  on stdin against `/proc`. `exec-sensor-context.sh` also has an exec
-  of the installed `/usr/bin/sleep` through a file descriptor
-  (`/dev/fd/<n>`, the path form of `fexecve`, not `execveat`), run once
-  each at 8995562: exit 0, exe path and `exe_id` equal the file's, name
-  the descriptor number, descriptor closed, no observed losses.
-  P1.3.7 (2026-12-17) added the stock Ubuntu 22.04.5 kernel
-  5.15.0-208: the production object
-  `fce3f6846a883694619b7c5d0350e234a61616bf58bb1ad8b88fab02e89c9fc1` loaded,
-  attached and matched `/proc` in `exec-sensor.sh` (30 checks, 0 gaps,
-  0 drops), and the guarded CLI bundle installed, raised a stored live
-  alert, restarted, reinstalled and removed in one guest. CentOS Stream 9
-  (5.14.0-775) and Ubuntu 24.04.5 (6.8.0-155) passed the same bundle. The
-  earlier 10c8230 object was refused by 5.15.0-208 (results in
-  tests/integration/README.md). Still open from the list
-  below: a TCP socket on stdio, the kept verifier log, the startup
-  snapshot's file id (no `ctl` view of the snapshot), the
-  same-inode different-volume case, overlayfs and modular btrfs, and cost
-  and drops under exec load (P1.5.1). The full requirement: the same
-  object, not rebuilt, with its SHA-256 and the tested git revision and
-  working diff recorded: the verifier accepts `sched_process_exec` (log
-  kept); the loader resolves every CO-RE record, `__data_loc_filename`
-  included; for benign execs (an unprivileged `sleep`, a shell with stdio
-  on a pipe, a unix socket and a TCP socket, a process that exits at
-  once, a re-exec of the same pid, a command line over 8448 bytes) every
-  decoded field matches `/proc` or the known setup, the cut flags are
-  right, malformed and no-key counts are 0, and both drop counters are
-  read and reported. For the exe path: a long-lived benign executable
-  started for the test, with its backing filesystem (`findmnt`) and
-  `stat` identity recorded next to the matching record, the startup
-  snapshot's file id and the trusted path; path absent and wrong path
-  reported apart. A short-lived command is no proof of enrichment. A
-  same-inode, different-volume negative case, and support on btrfs or
-  overlayfs claimed only with evidence from a guest-provided test
-  filesystem (existing disks and mounts unchanged).
 - **Record.** `crates/sensor-linux-ebpf/src/exec.rs` (layout version 2): a 200-byte header
   (ABI version, a bit per value read, ids, times, credentials,
   capabilities, exe identity, tty, the three standard descriptors), then
@@ -361,10 +306,9 @@ check stay as they are.
   argument length equal to `min(args_size, 8448)` with the cut flag set
   exactly when `args_size` is larger (both 0 when the read failed), a
   cut file name exactly 4096 bytes, and a read terminal device never 0.
-- **Everything from the kernel at the exec.** Values are read in the
-  context of the task that exec'd, so a process that exits at once still
-  gets a full event and nothing is read through a pid that may already be
-  reused. The process key is the tgid plus
+- **Tracepoint facts.** The hook reads in the context of the task that
+  exec'd. A rapid exit need not lose the kernel record but can prevent
+  userspace enrichment. The process key is the tgid plus
   `group_leader->start_boottime` cut to ticks; the parent key is
   `real_parent->tgid` plus `real_parent->group_leader->start_boottime`,
   dropped when the parent started later than the child.
@@ -376,7 +320,7 @@ check stay as they are.
   is complete. Bytes that are not UTF-8 are
   kept as bytes.
 - **Credentials.** All eight ids (real, effective, saved, file system)
-  and the four capability sets after the exec, from `task->cred`, so a
+  and the four capability sets after the exec, from `task->real_cred`, so a
   set-user-id exec shows real and effective ids apart.
 - **Terminal.** A has-terminal value (`signal->tty` present) separate from
   the name, which is set only where the kernel fixes it (`pts/<n>`,
@@ -395,27 +339,23 @@ check stay as they are.
   the event is kept; the family counts only for a socket mode. Without a path, a
   character device is a terminal by its major number or as the
   controlling terminal, not by its name.
-- **Not in the record.** The resolved exe path and the working directory
-  (no `d_path` in tracepoints), the environment (never read: it holds
-  secrets; `LD_PRELOAD` and `PATH` checks need a bounded in-kernel scan
-  later), the fileless flag (a memory file and a deleted file both have no
-  links; P2.3.2), login origin and container. They are never inferred
-  from the exec file name or from `/proc` without a key check: the name is
-  unresolved, and a fast-exiting process's pid may already be reused.
-  Enrichment from `/proc` reads `stat` before and after and
-  keeps a value only when both show this key's start time, else leaves it
-  absent and counted. The exe file id is `st_dev:st_ino` (exe identity above), or absent
-  where the volume is not proven (overlayfs, modular btrfs; P2.1.1).
+- **Not in the record.** The resolved exe path, working directory,
+  environment, fileless classification, login origin and container. The
+  tracepoint filename supplies none of these.
+
+- **Live fileless evidence.** The kernel must report zero links at exec
+  (`exe_nlink`), and the reader must confirm zero links before and after
+  enrichment. An executable unlinked only after exec cannot set `fileless`.
+  The pinned regular file must match the recorded device and inode, with
+  consistent, complete absolute link text ending in ` (deleted)`. `memfd`
+  requires the `/memfd:` prefix and private shmem device. `deleted` requires
+  ext2/3/4, XFS or verified Btrfs and excludes ambiguous anonymous names.
+  Missing evidence leaves the flag unknown.
 
 ### Fork and exit records (P1.3.2)
 
-The `exec-sensor` object of that change (`c5a94fde…a23b`) loaded and
-attached its three programs on Rocky 9.9 and Fedora 45. Both delivered ordered events
-through `ctl`, including a short-lived child and no spurious death on a
-worker exit. See [guest results and limits](../../tests/integration/README.md#process-lifecycle-and-exec-regression-results-2026-12-15)
+See [guest results and limits](../../tests/integration/README.md#process-lifecycle-and-exec-regression-results-2026-12-15)
 and [kernel semantics](../research/2026-12-15-linux-process-lifecycle.md).
-The linked listing shows 69 CO-RE records in exec, 10 in fork and 11 in
-exit; the only BPF-to-BPF call target is `memset` (global BTF linkage).
 
 - **Hooks.** `sched_process_fork` as a raw tracepoint (its
   [arguments](https://github.com/torvalds/linux/blob/master/include/trace/events/sched.h)
@@ -541,11 +481,11 @@ exit; the only BPF-to-BPF call target is `memset` (global BTF linkage).
 
 ### Startup lineage (P1.3.4)
 
-The daemon calls `procfs::walk_seed(proc_root, cancelled)` at most once on a
-confirms exec. The callback follows every optional hook attempt; none
-has to succeed. The sensor does not wait for the walk. Registration,
-`READY=1` and the first event are not attachment signals.
-`READY=1` and the first event are not attachment signals.
+The `process-seed` worker calls `procfs::walk_seed(proc_root, cancelled)`
+at most once, after the attachment callback confirms exec. The callback
+follows all optional hook attempts; none has to succeed. The sensor does
+not wait for the walk. Registration, `READY=1` and the first event are
+not attachment signals.
 
 - **Scope.** The seed shares the process reader below but skips `maps`,
   descriptor enumeration and `/proc/net`. It checks only `fd/0` to `fd/2`.
@@ -564,11 +504,14 @@ has to succeed. The sensor does not wait for the walk. Registration,
   either `stat` shows `Z`, the consumer rejects the record rather than
   assuming the process is live or inventing an exit. A zombie leader can
   still have running threads, so this can miss a live group. `PF_EXITING`
-  alone suppresses stdio, not the whole seed. Same-key exec races, denied
-  reads and lost lifecycle events can still leave mixed or stale facts.
+  can suppress stdio without rejecting the whole seed. Same-key exec races,
+  denied reads and lost lifecycle events can leave mixed or stale facts.
 - **Handoff.** Only the records and whether a limit was hit go to the
   [consumer](OVERVIEW.md#event-model), not the walk's detailed counters.
-  The worker logs those counters once on denied, malformed or failed reads
+  The consumer timestamps the handoff once and applies up to 16 records
+  per event or idle wake. Earlier events cannot use later seed facts, and
+  keys seen in live events take precedence even if their records are gone.
+  The worker logs the counters once on denied, malformed or failed reads
   or unknown stdio. Normal process exits and pid reuse alone do not warn.
   Cancellation before opening the root, between entries or during the
   parent join discards the walk (`Ok(None)`). It cannot interrupt a
@@ -578,11 +521,10 @@ has to succeed. The sensor does not wait for the walk. Registration,
 
 The full inventory is a separate library API, not the daemon's seed.
 `procfs::walk(proc_root)` in `crates/sensor-linux` reads `/proc` once and
-returns a `Snapshot`: one `ProcessRecord` per process read, one `SocketRecord`
-per process and socket, and counters. It starts no threads, emits no events
-and caches nothing. Parsers are pure functions over bytes, reusable by the
-degraded mode (P6.7.7) and the fuzz targets (P6.3.1). Every read has a
-limit (`procfs/limits.rs`); the seed's 8 MiB budget does not apply here.
+returns a `Snapshot`: a `ProcessRecord` per process read, `SocketRecord`s
+for matched holder/inode pairs and counters. It starts no threads, emits
+no events and caches nothing. The individual read limits in
+`procfs/limits.rs` apply, not the seed's 8 MiB estimate.
 
 - **Per process.** `stat` (key, name, parent pid, session, tty, kernel
   thread flag, zombie), `status` (the eight POSIX ids, capability sets),
@@ -594,23 +536,21 @@ limit (`procfs/limits.rs`); the seed's 8 MiB budget does not apply here.
 - **Consistency.** `stat` is read first and last, with every other read of
   the process (the standard-stream stats included) between them; if the
   second read fails or shows another start time, the record is dropped
-  and counted (`exited`, `reused`). An exec during the read can still mix
-  old and new fields under the same key. A live exec observed by the
-  consumer takes precedence over the seed.
+  and counted by cause. An exec during the read can still mix old and new
+  fields under the same key.
 - **Parent.** The parent key is the parent pid plus the parent's start time
   from the same walk, only if the parent started no later than the child.
   Otherwise none (counted). `stat` gives `real_parent`, so an orphan shows
   its reaper, not its creator.
-- **Fileless.** The exe link text ends in ` (deleted)` for unlinked files,
-  but a file can really have that name. The walk stats the link text as
-  written: if it finds the same file as `exe`, the file is live; otherwise
-  the process is fileless, `memfd` when the text starts with `/memfd:`.
-  The exe text is kept as the kernel shows it.
-- **File ids.** The volume is `st_dev` as `stat(2)` reports it; `maps`
-  device numbers are converted to the same encoding. On btrfs and
-  overlayfs `st_dev` differs from the superblock device that `maps` and
-  eBPF (`i_sb->s_dev`) see; the shared volume encoding is still open
-  (P2.1.1).
+- **Fileless (both walks).** The full inventory and startup seed share a
+  weaker hint. A ` (deleted)` suffix suggests `deleted`, or `memfd` for
+  a `/memfd:` prefix, unless the literal path resolves to the same file
+  as `exe`. Even an unavailable identity can leave a hint. Neither walk
+  knows the link count at exec or verifies a private shmem device. Neither
+  produces a `process.exec` event.
+- **File ids.** `exe` uses the device and inode from `stat(2)`. The walk
+  converts `maps` device numbers to the same encoding, but they need not
+  identify the same volume on Btrfs or overlayfs. Do not join on inode alone.
 - **Cgroup id.** The inode number of the cgroup v2 directory, which is the
   kernel's cgroup id on 64-bit (`cgroup_id()` returns `kn->id`,
   [cgroup.h](https://github.com/torvalds/linux/blob/master/include/linux/cgroup.h);
@@ -648,8 +588,6 @@ limit (`procfs/limits.rs`); the seed's 8 MiB budget does not apply here.
   5:1), when it is the controlling terminal from `stat` (any name, as in
   containers), or when its name is `/dev/pts/<n>`, `/dev/tty*` or
   `/dev/console`; anything else (`/dev/null`, directories) is `other`.
-  On a development host the unprivileged live walk of 590 processes took
-  about 180 ms with these stats, against about 175 ms before.
 - **Socket families (P1.2.5).** A standard descriptor that is a socket is
   `net_socket` when its inode is in `/proc/net/{tcp,tcp6,udp,udp6}` (read
   anyway for the socket records), `unix_socket` when it is in
@@ -662,26 +600,12 @@ limit (`procfs/limits.rs`); the seed's 8 MiB budget does not apply here.
   (`UNIX_MAX_LINE`) and the path column is never split. A stat of the
   descriptor does not give the family, and `getsockopt(SO_DOMAIN)` needs
   the socket itself (`pidfd_getfd`, ptrace-level access): not used.
-  `getxattr(system.sockprotoname)` on the `fd` link names the protocol
-  of a socket in any namespace, but needs `getxattr`, which std lacks.
-  The live walk of 587 processes took about 182 ms, against about 172 ms
-  before (release build, unprivileged, same host).
-- **Family limits.** The tables list the agent's network namespace only:
-  a reverse shell inside a container with its own network namespace shows
-  `socket`, not `net_socket`, until the socket snapshot through
-  `sock_diag` (P2.2.5) or the live exec sensor (P1.3.1) covers it. Rules
-  that want coverage over precision list both values (RULES.md 4.5). The
-  tables are read after the descriptors, so a socket closed in between is
-  in no table and stays `socket`. Sockfs inode numbers come from a 32-bit
-  counter (`get_next_ino`); after it wraps, two open sockets can share a
-  number, and a unix descriptor whose number a TCP or UDP socket also has
-  shows `net_socket`: rare, a residual risk of a snapshot. A unix socket
-  path can hold a newline and so forge a `/proc/net/unix` row
-  (`unix_seq_show` writes the path raw). TCP and UDP rows hold no text a
-  process chooses and win over the unix table, so a forged row cannot
-  turn a listed network socket into `unix_socket`; a process in the
-  agent's network namespace can still make an unlisted socket (another
-  namespace's) show `unix_socket`.
+- **Family limits.** The full walk reads tables in the reader’s network
+  namespace only. A socket missing from those tables can remain `socket`.
+  The table reads follow the descriptor walk; intervening closes, inode
+  collisions and ambiguous table entries can affect classification. The
+  startup seed does not make these joins. Live exec gets the family from
+  the socket itself when readable.
 - **Stdio gaps.** `Stdio` has no unknown kind, so it is filled only when
   all three descriptors are known. A descriptor missing from a complete
   listing, or gone when read, is `closed` (`stdio_closed`). An unreadable
@@ -698,8 +622,8 @@ limit (`procfs/limits.rs`); the seed's 8 MiB budget does not apply here.
   ignored. Paths unescape `\012` to a newline; since the kernel does not
   escape backslashes, a path is a hint
   ([proc_pid_maps(5)](https://man7.org/linux/man-pages/man5/proc_pid_maps.5.html)).
-  The boot scan (P3.3.5) scans each distinct `FileId` once and must check
-  the id of what it opens.
+  The walk does not scan file contents. A caller opening a mapped file
+  must verify its identity.
 - **Sockets (full walk, not console observations).** Socket inodes from `/proc/<pid>/fd`
   (`socket:[<inode>]`) joined with `/proc/net/{tcp,tcp6,udp,udp6}`, giving
   the common `Connection` (protocol, local, remote), holder key, listening
@@ -707,26 +631,37 @@ limit (`procfs/limits.rs`); the seed's 8 MiB budget does not apply here.
   network namespace.
   Not covered: other network namespaces, raw, packet, unix and netlink
   sockets (counted as unmatched; `/proc/net/unix` serves only the
-  standard-stream family). Netlink `sock_diag` would add namespaces
-  and socket owners' uids; it is left for a later task. These are holder
-  records, not `net.listen` events or evidence that every peer is connected.
-- **Unprivileged.** Without root, other users' `exe`, `cwd`, `maps` and
-  `fd` give `EACCES`; the record keeps what was readable and the
+  standard-stream family). These are holder records, not `net.listen`
+  events or evidence that every peer is connected.
+- **Unprivileged.** Other users' `exe`, `cwd`, `maps` and `fd` may be
+  inaccessible; the record keeps what was readable and the
   `files_denied` and `stdio_denied` counters show the gap.
 
 ### On-demand console observations (P10.1.5)
 
-`procfs::observe` samples supplied process keys, not the whole host. The
-agent must authorize readers and report how many keys were offered out of
-the eligible population; it offers its whole live process list. A clean
-result covers only that list. Preserve `gaps` for processes and executable metadata; socket
-coverage also depends on `socket_gaps`. These count causes, not distinct
-processes. Never turn missing fields, cancellation or a stale cache into
-zero activity. Kernel threads have no executable, and unix and netlink
-sockets are local IPC: neither is a gap. Executable paths, service labels
-and endpoints are untrusted and private. No file contents, arguments, environment or traffic are read.
-See the [sensor contract](../../crates/sensor-linux/README.md) for identity
-checks, deadlines and the single-flight refresh policy.
+`processes.list` projects up to 512 live tree records, not a host census.
+It can shorten names and paths and does not include exec-only fields.
+`observations` offers `procfs::observe` the keys of that published list,
+not every tree entry. `eligible` and `offered` describe the input, not the
+rows returned. Both `/proc/<pid>/stat` reads must match the key and show a
+non-exiting process. Executable metadata must match device and inode across
+readlink. These checks are not atomic and cannot detect every re-exec.
+
+Authorized readers share one refresh at a time, with starts at least 5 s
+apart and a 2 s deadline from the initiating request. Late results are
+discarded, not published as fresh. A missed refresh leaves the previous
+sample stale or returns `unavailable`; a blocked worker prevents overlap.
+`gaps` and `socket_gaps` count causes, not distinct processes. Input limits,
+read gaps and trimming for the wire can set `incomplete` even on a fresh
+sample. Holder rows take priority over [recent activity](#recent-network-activity).
+
+The sampler reads metadata, not executable contents, argv, environment or
+traffic. During the same refresh the agent can separately read host dpkg
+records and compare eligible executable bytes with `md5sums`. Ownership
+and checksum agreement are hints, not trust decisions. No reader is needed
+for independent network capture. Treat paths, labels, endpoints and DNS
+names as private, untrusted data. See the
+[sensor contract](../../crates/sensor-linux/README.md) for limits.
 
 Unlike the full walk, the sampler groups holders by the device and inode
 of `/proc/<pid>/ns/net`. The agent’s namespace gets first use of the
@@ -735,12 +670,14 @@ of any sampled holder. For other namespaces the sampler checks a holder’s
 process key and namespace immediately before and after reading its
 `/proc/<pid>/net` tables. If either check fails, it discards those rows
 and tries the next holder in that namespace without refunding bytes.
-Joins stay within a namespace; sockets passed between namespaces can be
-missed. This is not a stream of network events.
+The sampler rechecks the holder's key, namespace and descriptor inode and
+requires an unambiguous table match. Shared sockets can have multiple
+holders. Sockets passed between namespaces can be missed. This is not a
+stream of network events.
 
-Both walks read the table's state column. For TCP, Linux codes 1 through
-13 map in order to `established`, `syn_sent`, `syn_recv`, `fin_wait1`,
-`fin_wait2`, `time_wait`, `close`, `close_wait`, `last_ack`, `listen`,
+The full walk and the sampler read the table's state column. For TCP,
+Linux codes 1 through 13 map to `established`, `syn_sent`, `syn_recv`,
+`fin_wait1`, `fin_wait2`, `time_wait`, `close`, `close_wait`, `last_ack`, `listen`,
 `closing`, `new_syn_recv` and `bound_inactive`. Omit `tcp_state` for UDP
 and unknown codes. The state describes the socket at the read, not its
 history, direction or bytes transferred. Neither a SYN state nor
@@ -757,58 +694,38 @@ by all keys and 4096 descriptor rechecks), metadata, directory buffers
 and allocations. These are work limits, not measured overhead or a wall
 clock bound. A blocked syscall can outlast cancellation.
 
-**Standalone sampler cost (2026-12-16).** One idle Fedora 45 Cloud KVM
-guest (7.2.11-300.fc45.x86_64, 2 vCPUs, 2 GiB) ran a single-threaded
-harness linked to the unoptimized Rust 1.100.0 dev library. Before each
-window it selected live userspace keys from guest `stat` files in PID
-order. The timed five seconds covered zero or one `observe` call and a
-sleep for the balance. Calls were at least five seconds apart with a
-five-second deadline. Key selection, reading RSS, logging and dropping the
-result were outside the timing. Only aggregate measurements were emitted.
-
-| Cap | Offered / eligible | Call wall (ms) | Call CPU (ms) | Window CPU (ms) | RSS before / after (KiB) |
-| --- | --- | --- | --- | --- | --- |
-| No call | 0 / 29 | — | — | 0.020 | 2712 / 2716 |
-| 8 | 8 / 28 | 2.334 | 2.314 | 2.328 | 2724 / 2756 |
-| 8 | 8 / 28 | 1.531 | 1.529 | 1.547 | 2756 / 2768 |
-| 128 | 28 / 28 | 5.016 | 4.985 | 5.000 | 2768 / 2804 |
-| 128 | 28 / 28 | 3.784 | 3.763 | 3.781 | 2804 / 2812 |
-
-Relative to the no-call window, process CPU time (`CLOCK_PROCESS_CPUTIME_ID`)
-added 0.031–0.046% of one core for eight keys and 0.075–0.100% for 28.
-RSS (`smaps_rollup`) includes the harness and retained result, not peak
-memory. The same process ran all windows in order, so page faults, cache
-warming and allocator reuse can affect both CPU and RSS.
-
-All four calls finished before deadline and returned executable metadata
-for every offered key. Process gaps were zero. Each eight-key call returned
-eight socket records with one limit hit and 75 unmatched holders. Each
-28-key call returned 15 socket records with one limit hit, two namespace
-mismatches and 170 unmatched holders. All other socket counters were
-zero. Two calls per size do not establish percentiles, worst-case cost
-for 128 keys or production agent overhead.
-
-**Integrated agent comparison (pending).** In a disposable Linux guest compare the
-same release agent with no reader and with authorized refreshes every five
-seconds. Run idle and fixed-build workloads with both a small window and a
-full window reaching the descriptor, holder and table limits. Record sample
-wall time (median and p99), misses, gap counters, CPU, RSS, build duration
-and p99 alert latency. Compare the whole agent against [PLAN section 8](../PLAN.md)
-and report the incremental cost separately. Check that additional readers
-share the worker and a missed deadline never publishes a fresh result.
+These limits apply to the standalone sampler, not to the cost of a full
+agent refresh including package checks. See the [plan](../PLAN.md) for
+performance goals.
 
 ## File sensor
 
-**Live today (P2.1.1, first slice):** a notification group with directory
-inode marks on `/etc/cron.d` and `/etc/systemd/system`, and on `/etc` and
-`/etc/systemd` to follow a root that is created or replaced. It reports
-changes to the roots' direct children and to the exact name `ld.so.preload`
-under `/etc`. The agent attaches a process key only in the initial PID and
-time namespaces, with a live event pidfd bracketing the `/proc` start-time
-lookup. A PID alone never suffices.
-For non-deletes, `id` and `meta` require a pinned regular child matching
-the kernel's target handle. Missing evidence is unknown. Limits and counters:
+**System paths (P2.1.1):** a fanotify `FAN_CLASS_NOTIF` group with directory
+inode marks on `/etc/cron.d`, `/etc/profile.d` and `/etc/systemd/system`,
+and on `/etc` and `/etc/systemd` to follow root creation and replacement.
+It reports direct children and the exact names `ld.so.preload`, `profile`,
+`bash.bashrc` and `crontab` under `/etc`. The agent requests target handles
+and, in the initial PID and time namespaces, pidfds. It can fall back to
+name notifications without either. A process key requires a live event
+pidfd bracketing the `/proc` start-time lookup. A PID alone never suffices;
+the key does not prove who wrote bytes. For non-deletes, `id` and `meta`
+require a pinned regular child matching the kernel's target handle. Missing
+evidence need not lose the name event. A single `DFID_NAME` with the
+padded name `.` and exactly `FAN_ONDIR | FAN_ATTRIB` identifies the
+marked directory itself. The sensor filters it without a child lookup or
+loss; an unknown handle still counts as unmatched. The name `.` in a child or
+rename record remains malformed. Overflow triggers a directory recheck,
+not a replay. Limits and counters:
 [FIM-WATCHLISTS.md 8.6](FIM-WATCHLISTS.md#86-first-slice-p211).
+
+**Optional home watches.** A separate inotify sensor treats close-write
+and moved-to names as hints. It pins and rechecks the current regular file,
+its directories and account before reporting `file.write_close` or
+`file.create` with identity and metadata, without a process or source name.
+Inotify overflow signals loss without an immediate refresh. Neither a late
+watch nor a refresh recovers missed changes. This is not a history of
+prior contents or proof of download origin. See
+[home scope and gaps](FIM-WATCHLISTS.md#home-notifications).
 
 **Experimental permission group (P2.1.7):** only the separately opted-in
 [preexec-lab responder](RESPONSE.md#experimental-pre-exec-denial) can
@@ -837,7 +754,8 @@ The kernel has no permission timeout. The mark does not cover scripts
 read as data, objects read by a loader or memory-backed execution
 outside the directory.
 
-The rest of this section is design.
+The rest of this section is design. Neither `rules/fim/` nor local FIM
+lists and overrides drive the watches above.
 
 - Two fanotify groups, because the kernel rejects permission classes on a
   group that reports file identifiers:
@@ -876,54 +794,116 @@ The rest of this section is design.
 
 ### Outbound TCP connects (P2.2.1)
 
-The only live network events so far: `net.connect` for TCP over IPv4 and
-IPv6. The bullets under "Planned coverage" are design.
+`net.connect` is the TCP attempt event for IPv4 and IPv6. It is separate
+from the holder sample and transition history.
 
 - **Hook.** A raw tracepoint on `inet_sock_set_state` in the
   `exec-sensor` object
   ([arguments](https://github.com/torvalds/linux/blob/master/include/trace/events/sock.h):
   the socket, old and new state). Only a TCP socket entering `SYN_SENT`
-  gives a record. `connect(2)` makes that transition in the caller's
+  gives a `net.connect` record. `connect(2)` makes that transition in the caller's
   context, after the peer is set and before the source port is chosen or
   the SYN is sent
   ([tcp_v4_connect](https://github.com/torvalds/linux/blob/master/net/ipv4/tcp_ipv4.c),
   [tcp_v6_connect](https://github.com/torvalds/linux/blob/master/net/ipv6/tcp_ipv6.c)).
-- **Meaning.** The process started a connection. The event never says that
-  it succeeded or that a packet left: refused, filtered and timed-out
-  connects look the same. No probe is sent and no payload is read.
+- **Meaning.** The socket entered `SYN_SENT`. This does not establish
+  success or even that a packet left. An attempt that fails before that
+  transition gives no event. No probe is sent and no payload is read.
 - **Event.** `proc` is the current tgid with its group leader's start (the
   process key, no snapshot); `protocol` `tcp`, `direction` `outbound` and
   `remote`. `local` is absent. An IPv4-mapped peer is given as IPv4. The
   IPv6 scope id is not read, so a link-local peer has none. The address is
-  the one the kernel connects to, in the process's own network namespace,
-  after any cgroup BPF rewrite.
+  the peer read from the socket after any cgroup BPF rewrite. The record
+  does not identify the socket's network namespace.
 - **Owner.** The key is read from the connecting task, never looked up. A
   connect by a kernel thread (network filesystems, extra MPTCP subflows)
   acts for a process the program cannot name: it is counted
   (`records.kernel_threads`) and gives no event. A connect the kernel makes
   inside a process's system call, such as a mount, names that process.
 - **Ring and losses.** Records (48 bytes, `CONNECT_ABI`) share the process
-  ring, so an exec precedes its process's connects. Connects are refused
-  once the ring holds more than 2 MiB unread, half its size, so a connect
-  flood cannot make it refuse process records. The event queue behind the
-  reader is still shared, so `net.connect` has low drop priority: under
-  congestion a connect never evicts exec, exit or file events. The cost:
-  they evict connects first, a connect is refused while nothing low is
-  queued, and connects and `process.fork` (also low) evict each other,
-  oldest first. A fork or connect flood can thus lose forks and connects,
-  including one an IOC would match; each loss is counted and raises
-  `agent:queue-loss`. Counters under `sensor.process.connect.`:
+  ring in reservation order. The program skips connect output when it sees
+  more than 2 MiB unread, half the ring. This is a pressure check, not a
+  reserved partition. The event queue behind the reader is still shared,
+  but `net.connect` and `process.fork` have low priority. Under pressure
+  they can evict each other, oldest first, but not exec, exit or file events.
+  Queue losses set the `agent:queue-loss` health flag; kernel losses have
+  separate counters. Under `sensor.process.connect.`:
   `attached`, `attach_failed`, `shutdown.detach_failed`, `lost.ring`
   (refused by the ring or its share), `lost.unreadable`,
   `records.kernel_threads`, `records.malformed` and `records.accepted`.
 - **Failure.** The hook is optional: a missing program or `CONNECT_COUNTS`
   map, a verifier rejection or a failed attach leaves exec, fork and exit
   running, is logged and raises `agent:sensor-failed`.
-- **Not covered.** UDP, accept, listen, close, the outcome, and
-  connections open before the agent started (startup snapshot, P1.3.3).
+- **Not in this event.** UDP, accept, listen, close, the outcome, or
+  connections already open before attachment.
 
 `tests/integration/tcp-connect.sh` checks this in a disposable guest over
 loopback.
+
+### Recent network activity
+
+`observations` can include up to 64 recent entries per protocol, newest
+first, independent of the holder sample. The worker copies histories from
+sources reporting available at refresh time. They can include activity
+outside the sampled lifetimes or after the sample started. An absent list
+does not imply no activity. Times use `CLOCK_BOOTTIME`. These histories
+never feed detection or response; `net.connect` remains the IP rule input.
+No startup reconstruction or replay.
+
+- **TCP.** After writing an attempt to the main ring, the hook can track
+  `CLOSE` to `SYN_SENT` with a socket association in `FLOW_STATE` (private
+  16,384-entry LRU). It does not wait for event queue acceptance. Peer, socket
+  association, state and time checks guard transitions. `FLOW_EVENTS`
+  (1 MiB) carries establishment and close observations with the original
+  attempt, never a kernel pointer. The original process key is not ownership
+  of subsequent traffic. Only `SYN_SENT` to `CLOSE` sets `failed`. An
+  unknown establishment is not a failure; missing close does not mean open.
+  Optional `tcp_sock.bytes_sent` and `bytes_received` are socket counters
+  sampled at close, not packet or wire totals. `sensor.process.tcp.available`
+  requires the hook and maps; older objects may support attempts only.
+  `established` and `closed` count accepted transition records, not unique
+  connections. `missed` counts known tracking gaps, `lost` flow ring losses
+  and `invalid` includes unreadable data and failed flow counter reads.
+  They cannot account for every LRU eviction.
+- **UDP.** With `agent.udp_monitor`, a separate worker samples local
+  unicast packets on Ethernet and loopback in the host namespace. Loopback
+  counts only the outgoing copy. Forwarding, bridges, enslaved interfaces,
+  ambiguous addresses or **any** non-Ethernet, non-loopback link (including
+  TUN or WireGuard) suspend capture for the whole host. The worker also
+  rejects more than 32 interfaces or 32 local addresses. No tunnel decoding.
+  The socket filter copies only IP and UDP headers except for bounded DNS
+  candidates when enabled. The worker timestamps packets at read time and
+  rechecks the address snapshot before publishing a batch and when idle.
+  Capture, recheck or statistics failure pauses monitoring, clears recent
+  packets and retries with backoff. This does not invalidate a cached
+  `observations` response. Unsupported headers and fragments are not covered.
+  `local`, `remote`, `outbound` and payload length describe the observation,
+  not a process, delivery or a reply. With the additional `agent.dns_queries`
+  opt-in the filter can copy up to 282 payload bytes from an outbound
+  UDP/53 candidate. Only a standard query with one uncompressed IN
+  question can supply a lowercase name. No other payload is reported;
+  no DNS answers, encrypted DNS or resolver-to-application attribution.
+
+### UDP gaps
+
+Under `network.udp.`, `dropped` is the saturating sum of three counts
+since agent startup:
+
+- `kernel_dropped`: losses reported by the packet socket.
+- `recheck_discarded`: pending packets discarded when the local address
+  check failed, not necessarily because an address changed.
+- `other_discarded`: pending packets discarded after a receive or
+  statistics error.
+
+`stats_failed` counts failed reads, not packets. Both a batch statistics
+read and the final read before closing the socket can fail. Even after
+capture resumes, known drops or failed reads degrade active UDP and enabled
+DNS coverage (`loss_since_start` or `drop_stats_failed`). A pending opt-out
+shows `restart_required` instead of `degraded` but keeps the loss reason.
+With zero drops, partial or conflicting detail cannot establish live coverage.
+Older agents can report just the total; its causes cannot be reconstructed.
+Filtered packets, history rotation and unseen traffic during pauses do not
+count as drops.
 
 ### Planned coverage
 
@@ -945,6 +925,8 @@ loopback.
   plaintext inspection is out of scope (decided 2026-12-12).
 
 ## Auth sensor
+
+The remaining sections describe design goals, not additional event sources.
 
 - journald entries from sshd, sudo, su, login; utmp and wtmp for sessions
   (systemd required, ADR-0011).
@@ -980,11 +962,12 @@ loopback.
 
 ## Degraded mode (v1, P6.7.7)
 
-Without usable eBPF: process events from the netlink proc connector plus
+Proposed fallback, not activated by the capability probe: without usable
+eBPF, process events from the netlink proc connector plus
 `/proc` reads (racy for short-lived processes), file events from fanotify,
-network from periodic sock_diag snapshots, auth from journald. Missing: argv
-for very short processes, syscall-level detections, byte accounting. The
-capability probe reports exactly which detections are unavailable.
+network from periodic sock_diag snapshots, auth from journald. A fallback
+could still miss argv for very short processes, syscall-level detections
+and byte accounting. The probe reports capabilities, not coverage per rule.
 
 ## Overhead rules
 

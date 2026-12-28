@@ -6,6 +6,9 @@ formats), ADR-0006 (enforcement gating).
 
 ## Layers
 
+These are design goals. The sections below distinguish the agent's event
+and scan paths from planned triggers, detectors and responses.
+
 1. **Known bad content**: SHA-256 IOC lists, YARA-X rules, and optional
    ClamAV (`clamd`, v1) on files at write-close, exec, boot/install, on
    demand and on schedule. Includes archive scanning with strict limits (v1).
@@ -31,40 +34,47 @@ formats), ADR-0006 (enforcement gating).
 - `rule_id`, title, category (`malware`, `behavior`, `integrity`, `anomaly`,
   `pua` in v1), severity (`info`, `low`, `medium`, `high`, `critical`),
   confidence (`low`, `medium`, `high`), ATT&CK technique ids.
-- Evidence: event ids, the process tree from the session leader down, binary
-  provenance, user and login origin, files, connections, and the second
+- Evidence, when known: event ids, the newest 16 processes in the chain
+  including the actor, user and login origin, files, connections, and the second
   process of the event (the ptrace or `vm_write` target, the fork child)
   apart from the chain. RULES.md 8.1 and 8.2 map rule matches to these
   fields; the builders are in `crates/engine/src/alert/` (P3.2.1).
 - Alerts without a behavior rule have rule ids in namespaces no rule file
-  can use: `fim:<entry>` (FIM-WATCHLISTS.md 5.1), `ioc:<list id>` for
-  known-bad content and `agent:<name>` for health alerts the agent raises
-  about itself (RULES.md 8.5).
+  can use: `fim:content-changed` for watched digest changes,
+  `ioc:<list id>` for hash hits, `yara:<namespace>:<rule>` for public
+  YARA hits and `agent:<name>` for agent health (RULES.md 8.5).
 - Dedupe: same rule + same process key + same object within a window is one
   alert with a count. The key is the rule id plus the alert's dedupe key
   (RULES.md 8.3), which the alert carries with its first and last seen
   times. The window is 10 minutes, fixed from the first match: a repeat
-  inside it adds to the count and moves last seen; evidence, category and
-  severity stay as first raised. The first match after the window raises a
-  new alert with fresh evidence, so a condition that goes on resurfaces at
-  least every 10 minutes, and a steady drip cannot hide behind one old
-  alert. A repeat timestamped before the first match (events arrive
-  slightly out of order) counts and moves neither time.
+  inside it adds to the count and updates last seen if newer. Cited events,
+  process chain, file digests, category and severity stay as first raised.
+  The first match at or after the end starts a new alert with fresh
+  evidence. A repeat timestamped before the first match counts and moves
+  neither time.
 - Dedupe state is in memory and bounded: at most 1024 keys, expired ones
-  evicted first. When every key is live, a match is raised as a full alert
-  and counted: a flood of distinct objects causes noise, never silence;
-  incidents and output rate limits (P5.2) handle the noise. Counters for
-  `ctl status`: raised, merged, evicted, table full. An agent restart
-  clears the state; the next match raises a new alert.
+  evicted first. When all slots are live, a new key gets a full alert
+  without a dedupe entry. `syte-ctl status` distinguishes `alerts.raised`
+  from `alerts.stored`, and reports `alerts.merged`, `alerts.dedupe_evicted`
+  and `alerts.dedupe_full`. A restart clears dedupe state.
 - The store keeps a deduplicated alert current: a repeat updates its count
   and last seen, and every change gives the alert a new change position,
   so a client catching up sees it again with its new count. A repeat of an
   acknowledged alert is new activity after the operator accepted it: the
   alert becomes unacknowledged again and the agent writes an
   `alert.reopen` record to the action audit, next to the operator's
-  `alert.acknowledge`. `ctl` shows it as open, with its count, first and
-  last seen; to stop repeats, the operator adds an allowlist entry
+  `alert.acknowledge`. `syte-ctl alerts show <id>` shows the alert state
+  and retained evidence. An allowlist can suppress eligible matches
   ([ALLOWLISTS.md](ALLOWLISTS.md)).
+- The agent reclaims acknowledged alerts, not open ones, even under size
+  pressure. A new write can be refused instead. Replay returns the latest
+  retained state per changed alert, not every revision. A cursor cannot
+  recover an uncommitted finding or prove a notification was seen.
+- `status.coverage.delivery` reports failures even without a working store.
+  The agent logs one warning per failure episode. Only a subsequent committed
+  insert or changed repeat can clear the failure, not opening the store,
+  pruning it or merely attempting a retry. Loss totals persist within that
+  run; gaps across agent restarts are unknown.
 - Health alerts: `agent:queue-loss` (category `anomaly`, severity
   `medium`, confidence `high`) when the event queue loses events;
   `Queue::note_loss` flags it and dedupe folds the repeats of one
@@ -75,14 +85,14 @@ formats), ADR-0006 (enforcement gating).
   (severity `high`) when a sensor the build promises (the process sensor
   of a build with its eBPF program, or the file sensor) cannot start, covers
   only part of its hooks or directories, or stops with an error or a panic
-  (P1.3.1, P2.1.1). Other health signals
-  (skipped list files, state evictions) get their `agent:` names when
-  they are wired. `anomaly` keeps them out of automatic response (RULES.md 9.2).
-- Incidents: alerts of the same process tree, or else the same login
-  session, are grouped into one incident with its own id, severity and
-  time span; it closes after 30 minutes without activity, and its
-  severity escalates one level when three rules fire in it.
-  Specification: [INCIDENTS.md](INCIDENTS.md) (P3.2.2).
+  (P1.3.1, P2.1.1). Skipped local IOC files share the local-rules signal.
+  `AgentAlert::ALL` in `crates/engine/src/alert/build.rs` lists the health ids.
+- Incidents: stored non-health alerts group by process tree, then login
+  session. This includes records shown as Activity. Three distinct rules
+  of at least `low` raise incident severity one level, capped at `high`;
+  a `critical` alert remains critical. A repeat can extend activity but
+  adds no rule. Session notifications use alert severity, not incident
+  severity. See [INCIDENTS.md](INCIDENTS.md) for grouping and expiry.
 
 ## Behavior rule format (v1)
 
@@ -102,18 +112,26 @@ a new generation clears partials and replay history. Missing sensor fields
 and unknown ancestors stay absent. See RULES.md 7 for the supported subset
 and limits; thresholds remain unsupported.
 
-The default pack has two experimental, high-severity, medium-confidence
-sequences. Both require a complete resolved `process.exe`, `process.exe_id`
-and a second observation under the same `process.key` within 60 seconds.
-The key identifies a process lifetime. Neither argv, `process.requested_path`
-nor a PID alone suffices.
+The unreleased [source pack](../../rules/behavior/README.md) v11 has three
+high-severity, medium-confidence sequences, up from two in pack v10 at
+`v0.1.5`. They require
+`process.exe_id` and a second observation under the same `process.key`
+within 60 seconds. Path predicates require a complete resolved `process.exe`.
+The key identifies a lifetime, not an image. An observed re-exec or exit
+clears the previous partial for these rules. Neither argv,
+`process.requested_path` nor a PID alone suffices.
 
 - `LNX-C2-0002`: execution under `/dev/shm`, then an outbound TCP
   `net.connect` attempt. The rule excludes loopback, unspecified, private,
   link-local and other ranges by CIDR, not by consulting host routes.
-  It excludes listed IPs (`net.remote.ioc: true`) to avoid duplicating
-  `LNX-C2-0001`, even if that rule is off or overridden.
   The attempt does not establish success.
+- `LNX-C2-0003`: `process.fileless` is `memfd` or `deleted`, then the same
+  outbound TCP attempt criteria and IP exclusions as `LNX-C2-0002`. A
+  complete `/dev/shm/**` path is excluded here, even when deleted, to
+  avoid duplicate sequence alerts. Neither rule consumes TCP transitions,
+  UDP observations or DNS questions. Both exclude locally listed IPs
+  even when `LNX-C2-0001` is off. The source pack contains no IP list;
+  `net.remote.ioc` is a boolean, not list attribution (IOC-LISTS.md 1).
 - `LNX-PERSIST-0005`: execution under `/tmp`, `/var/tmp` or `/dev/shm`,
   then `file.write_close` or a paired `file.rename_to` with `file.id` for
   a direct child of `/etc/cron.d` or `/etc/systemd/system`. Moves reported
@@ -122,8 +140,25 @@ nor a PID alone suffices.
   can report a change that predates exec. The pair does not identify the
   writer, date the change or prove that a job or unit was enabled.
 
-Neither sequence proves malware. Isolated first-seen paths and informational
-content changes remain Activity; independent rules can still report.
+Two sensitive, medium-severity, low-confidence path rules match only
+`file.create` (including moves in), `file.write_close` or `file.rename_to`:
+
+- `LNX-PERSIST-0006`: `/etc/profile`, `/etc/bash.bashrc`, `/etc/crontab`
+  and `/etc/profile.d/?*.sh`.
+- `LNX-PERSIST-0007`: under `/home/?*/` (excluding `.` and `..`),
+  `.ssh/authorized_keys`, `.ssh/authorized_keys2`, `.profile`, `.bashrc`,
+  `.bash_profile`, `.zshrc`, `.config/autostart/?*.desktop`,
+  `.config/systemd/user/?*.service` and `.config/systemd/user/?*.timer`.
+  The [home sensor](FIM-WATCHLISTS.md#home-notifications) is opt-in and
+  does not scan these files.
+
+In both rules `?*` matches one or more bytes within one path component.
+A suffix alone does not match.
+
+Normal updates and account maintenance can match. A file observation
+proves neither authorship nor execution. None of these rules proves malware.
+Isolated first-seen paths and informational content changes remain Activity;
+independent rules can still report.
 
 With storage, each hit goes through `Alerter::rule_match`: allowlist
 suppression precedes dedupe. Two rules can raise separate alerts citing
@@ -131,10 +166,16 @@ the same input, even if the tap dropped it. Each new alert and its cited
 events travel together in one bounded write. Sequences cite the original
 events in step order, with lineage for the last step. An unambiguous
 verified exec digest can enrich a pair; matching never waits for it.
-The consumer never waits for storage. Refusing a new alert forgets its
-dedupe key so a later match can
-raise again. `off` rules do not run; neither `audit` nor `protect` invokes
-response actions here (ADR-0006).
+The consumer never waits for storage. The writer can retry a transient
+insert or update failure in place, not the detection or a response action.
+Only a queue refusal releases a new alert's dedupe key immediately.
+If a store insert fails (including a capacity refusal) or an update finds
+no original alert, the writer tries to return the key to the consumer
+through a bounded feedback channel. Lost feedback (`alerts.forget_lost`)
+can leave a stale key that suppresses a fresh raise. Other failed or refused
+updates keep the key; the next repeat carries the cumulative count.
+`off` rules do not run; neither
+`audit` nor `protect` invokes response actions here (ADR-0006).
 
 Exhaustion discards all hits in the affected pass. It counts once per input in
 `rule_health.evaluations_exhausted` and, with storage, flags
@@ -144,9 +185,7 @@ shutdown flushes pending flags. Health alerts are not evaluated as inputs.
 Without storage, only aggregate diagnostics are logged (OVERVIEW.md,
 "Local storage").
 
-Tests feed synthetic exec events to the consumer with the packaged
-experimental `LNX-EXEC-0004` rule. The rule matches an invocation, not
-proof of script execution. Real telemetry acceptance is P1.6.1.
+`LNX-EXEC-0004` matches an invocation, not proof of script execution.
 
 The format uses YAML, one rule per document, one rule per file in a pack.
 Rules name their event kinds explicitly. `process.*` is the acting process
@@ -214,7 +253,8 @@ expected-alert test.
 ## First-seen tracking and binary provenance (MVP)
 
 - **First-seen store (P3.6.1):** holds executable paths only. For 24 hours
-  from the first stored one the agent only learns. After that
+  from the first stored path, the agent learns paths without flagging new
+  ones. Other rules still run. After that
   `process.first_seen.exe` is true once for each new verified path
   ([RULES.md](RULES.md) 4.5), a low-severity anomaly, not a sign of malware.
   A rapid exit can leave just the unverified `process.requested_path`
@@ -227,19 +267,22 @@ expected-alert test.
   process-tree risk scoring. Sensitive cases (new SSH source IP) are to
   alert directly.
 - **Binary provenance (P3.6.2):** observations can show a host dpkg path
-  owner and an optional comparison with the recorded checksum. Neither
-  verifies the running image nor affects rules. Planned: full verification
+  owner and an optional comparison with the recorded checksum. The check
+  is incremental for files up to 256 MiB (4 MiB of content and 50 ms per
+  pass). Incomplete checks remain unknown. Neither hint verifies the running
+  image nor affects rules. Planned: full verification
   against dpkg/rpm metadata and checksums before
   assigning `packaged_unmodified` or `packaged_modified`. Keep `local_known`
   and `unknown` distinct; never infer trust from a path match.
-- **Command-line analyzer (P3.6.3):** flags base64/hex blobs, encoded
-  payloads and high-entropy argument strings on shells and interpreters.
+- **Planned command-line analyzer (P3.6.3):** `process.cmdline_signals`
+  is reserved for base64/hex blobs, encoded payloads and high-entropy
+  argument strings on shells and interpreters.
 
 ## File integrity monitoring
 
 The live worker keeps the last verified SHA-256 per path in the
-[fixed watches](FIM-WATCHLISTS.md#86-first-slice-p211), not the packaged
-watchlists. The first observation establishes no trust. Up to 4,096 paths
+[fixed system watches](FIM-WATCHLISTS.md#86-first-slice-p211), not home
+paths or the packaged watchlists. The first observation establishes no trust. Up to 4,096 paths
 fit in memory; new names cannot evict old ones. A processed delete forgets
 the path, a rename forgets the old name and a restart clears the history.
 An exchange of two names or a missed filesystem event can leave a path
@@ -308,24 +351,39 @@ Planned watchlist design:
   compilation, content format 1, target
   selection, limits and verdicts in [YARA.md](YARA.md); rules are compiled
   from verified source, never deserialized). ClamAV is planned for P6.5.2.
-- **Triggers:** post-exec and watched-file events (below). Planned: boot
-  and install scans of running binaries and loaded libraries (P3.3.5), USB
-  mount (P6.5.3), scheduled (P3.3.6). On demand (`ctl scan`, P3.3.8)
-  works: one path, bounded, no symlinks followed below the requested path's
-  parent, matches stored as
-  alerts ([ctl README](../../crates/ctl/README.md#scan)).
-- **After an exec (P3.3.3):** with SHA-256 lists or YARA-X rules loaded,
-  the agent hashes each verified executable and raises a listed digest as a
-  `malware` alert that cites the exec event. It never delays, denies or
-  stops the process.
+- **On demand:** [`syte-ctl scan <path>`](../../crates/ctl/README.md#scan)
+  uses one generation for the whole request. A separate worker handles one
+  file or directory at a time. It follows no symlinks below the requested
+  path's parent. `ioc_check` and `yara_check` describe the checks per file;
+  `ioc_hashes` and `yara_rules` count loaded content. A digest alone cannot
+  give `clean`. With no applicable detector the file is `skipped`
+  (`no_detector`). Exit 0 requires a complete scan without a match, 16
+  means incomplete or unverified without a match, and 13 preserves a
+  reported match even with gaps.
+  `findings_dropped` includes omitted hits and failed enqueue attempts;
+  either makes the scan incomplete. `findings_queued` does not prove a
+  commit: suppression, deduplication or delivery failure can still leave
+  no new alert. `status.coverage.last_scan` retains the last finished
+  manual summary, even if the client disconnected. A failed manual job
+  clears it. Restore rescans and live checks do not replace it; a different
+  generation makes it stale. Both `last_scan` and `scan_worker` can date
+  an earlier complete manual scan in this generation. A single file check
+  can update [detector history](OVERVIEW.md#last-successful-checks) even
+  during a partial scan or a restore rescan. A late manual digest can
+  still match. With `ioc_check=timed_out`, that lookup updates neither
+  `ioc_sha256` nor `detectors`. A separate completed check still counts.
+- **After an exec (P3.3.3):** with SHA-256 entries or YARA-X rules loaded,
+  the agent attempts a digest check on verified executables. A listed
+  digest can raise a `malware` alert that cites the exec event. This check
+  never delays, denies or stops the process.
   - The consumer thread only queues the event. One thread at nice 10 opens
-    and hashes; at most 64 checks are pending, a file is at most 64 MiB and
-    2 seconds.
-  - No path is opened. The worker opens `/proc/<pid>`, matches the process
-    key, opens `exe` with `O_PATH`, and reads that descriptor only if its
+    and hashes; at most 64 checks are pending. The hash budget is 64 MiB
+    and 2 seconds, starting after the open and identity checks.
+  - No event path is opened. The worker opens `/proc/<pid>`, checks the key,
+    opens `exe` with `O_PATH`, and reads that descriptor only if its
     device and inode are the ones the kernel reported for the exec. Process
     and file are checked again after the hash. A deleted or memfd
-    executable is covered while its process runs.
+    executable can be checked while the same image is still running.
   - The digest is looked up in the lists in force when the check ends, so a
     reload in between never raises a removed indicator. A reload does not
     check processes that already run (P3.3.5).
@@ -335,28 +393,46 @@ Planned watchlist design:
     `_unverified` (no proven file identity: overlayfs, so most container
     images, network and FUSE file systems), `_too_large`, `_timed_out`,
     `_saturated`, `_failed` and `_abandoned` (pending at shutdown).
-    `_checked` and `_matched` count the rest. An unprivileged user can
-    fill the queue to hide an exec; the counter shows it. Only the
-    executable itself is hashed: a script's interpreter, not the script,
-    and no libraries.
+    `_checked` counts digests, not YARA verdicts; `_matched` counts IOC hits.
+    Only the executable itself is hashed: a script's interpreter, not the
+    script, and no libraries.
   - The consumer offers the pinned descriptor to `live-scan` for YARA-X.
     The worker checks identity before and after and requires the digest
     to match the exec hash. IOC lookup does not wait for YARA-X.
-- **Watched files:** `file.write_close` and `file.rename_to` can establish
-  a digest. A `file.create` is eligible only for a path with a previous
-  digest, since an atomic replacement from outside the watch can appear
-  as a creation. `live-scan` pins the regular target beneath `/` without
-  following symlinks or crossing mounts. It matches identity and metadata
+- **System watches:** `file.write_close` and `file.rename_to` can establish
+  a digest. A `file.create` normally needs a previous digest. For `/etc/profile`,
+  `/etc/bash.bashrc`, `/etc/crontab` and direct `/etc/profile.d/*.sh`, a
+  first create can trigger IOC and YARA-X checks without seeding FIM: a
+  move into scope can appear as a create. `live-scan` pins the regular
+  target beneath `/` without following symlinks or crossing mounts. It matches identity and metadata
   to the event before reading. A non-YARA target
   can still be hashed for IOC lookup and [integrity](#file-integrity-monitoring).
-- **Live scan limits:** 32 MiB, a 2 s scan budget and 80 outstanding jobs.
-  At 64 pending jobs, new exec scans stop entering the queue, reserving
-  16 slots for file events. At most eight creates can be pending.
-  `alerts.live_saturated` counts jobs refused at these limits; `_cached` counts reused
-  results and `_abandoned` unfinished jobs. A watched file can count as both
-  `_checked` and `_missed` if YARA-X times out after hashing: the verified
+- **Downloads:** with `agent.scan_downloads`, a close-write or move into
+  `/home/<user>/Downloads` can trigger the same content checks for direct
+  children, never FIM. The worker independently rechecks the local account,
+  pinned directories and target identity, ownership, single link and
+  metadata. It skips `.crdownload`,
+  `.part`, `.partial`, `.download` and `.tmp` suffixes. Downloads have
+  eight separate pending slots, not a separate worker. Only Downloads
+  jobs have a 2 s deadline from submission, checked before opening and
+  again before scanning. The scan then has its own budget. See
+  `alerts.download_checked`, `alerts.download_missed` and
+  `alerts.download_saturated`.
+- **Live scan limits:** one `live-scan` worker serves queued system events
+  first, then exec YARA checks, then Downloads. It does not interrupt a
+  running check. Each scan has a 32 MiB limit and a 2 s processing budget,
+  not a queue-to-result deadline. Exec and system paths share 80 slots.
+  At 64 pending jobs in that pool, new exec scans stop entering the queue,
+  reserving 16 slots for file events. At most eight system creates can be
+  pending. `alerts.live_saturated` counts jobs refused at these limits;
+  `_cached` counts reused results and `_abandoned` unfinished jobs. A
+  watched file can count as both `_checked` and `_missed` if YARA-X times
+  out after hashing: the verified
   digest still serves IOC and integrity checks. The consumer checks the
   active IOC lists and discards YARA-X hits from replaced rule sets.
+  Each check belongs to the generation it used. A watched-file IOC
+  lookup can therefore count for a newer generation than the YARA-X scan.
+  A digest alone is not an IOC lookup; a cache hit is not a new YARA scan.
   None of these checks is an exec permission decision.
 - **Experimental pre-exec check:** in [preexec-lab](RESPONSE.md#experimental-pre-exec-denial)
   the analyst and post-exec IOC worker share a bounded digest cache, not
@@ -365,16 +441,17 @@ Planned watchlist design:
   list containing it. Neither YARA-X nor the watched-file scanner runs
   in the permission path. After an allow, a reported exec is eligible for
   normal post-exec checks, not a guaranteed continuation of a timed-out job.
-- **Scan profiles (P3.3.4):**
+- **Planned triggers and profiles:** boot and install scans (P3.3.5), USB
+  mount (P6.5.3) and scheduled scans (P3.3.6) are design targets. The
+  following profiles (P3.3.4) are not `scan` options or live policies:
   - `quick`: persistence locations, running binaries and loaded libs, `/tmp`,
     `/var/tmp`, `/dev/shm`, user Downloads.
   - `full`: all local filesystems (excluding virtual and network filesystems).
   - `custom`: operator-specified paths and limits.
-- **Filtering and limits:** real-time scans target executables, scripts,
-  libraries and configured types, skipping large media files. Max file size,
-  max scan time, archive depth and compression-ratio limits (P6.5.1, zip-bomb
-  safe). Background scans run at idle CPU/IO priority and pause on battery or
-  high host load (P3.3.6).
+- **Planned filtering and limits:** configurable types beyond the
+  [YARA-X target selection](YARA.md#4-target-selection), archive depth and
+  compression-ratio limits (P6.5.1), and background scans at idle CPU/IO
+  priority that pause on battery or high host load (P3.3.6).
 - **Hashing (P3.3.1):** by descriptor, never by re-resolved path. Scanners
   open a path with `O_PATH | O_NOFOLLOW`, check with `fstat` that it is a
   regular file, then reopen it through `/proc/self/fd` with `O_RDONLY |
@@ -387,7 +464,7 @@ Planned watchlist design:
   same identity, or the outcome is "changed" and nothing is cached. A read
   blocked in the kernel (network or FUSE file system) can overrun the
   deadline, so hashing runs on a worker, never on the permission responder.
-  Measured on the development host (Ryzen 7 7800X3D, page cache, release):
+  Sample measurements (page cache, release build):
   1.8 GB/s with the SHA extensions (64 MiB in 37 ms), 445 MB/s with the
   portable code (64 MiB in 151 ms). ADR-0013's 64 MiB in 100 ms holds only
   on CPUs with SHA extensions and for files in the page cache; without
@@ -428,7 +505,7 @@ Planned watchlist design:
   content policy; source URL and license recorded in the `rules/yara/` and
   `rules/ioc/` READMEs, refreshed by hand with
   `scripts/refresh-scan-content.sh`. MVP packs ship with the package.
-- **Automatic updates (v1, P6.7.3):** scheduled fetch of signed rule and
+- **Planned pack updates (P6.7.3):** scheduled fetch of signed rule and
   signature packs, signature verification before load, monotonic pack version
   (downgrade protection), atomic swap, automatic rollback on validation or
   reload failure. Source and signing: ADR-0012.
@@ -549,7 +626,9 @@ v1 additions (P6.6) and Later (P7.3)
 
 - Allowlists by path, hash, process lineage, user, rule id, with expiry and
   an audit trail of who added them.
-- Per-rule enable and disable; rule packs are versioned with rollback.
-- Every rule records known benign triggers in its description.
-- PUA and hacktool detections use a separate lower-severity category (P6.5.4)
+- `syte-ctl rules set` and `syte-ctl rules reset` manage local behavior
+  overrides (RULES.md 9.5). A refused pack reload keeps the running pack;
+  that is not a rollback command.
+- Every rule records known benign triggers in `false_positives`.
+- Planned PUA and hacktool detections use a separate category (P6.5.4)
   so admin tools do not trigger malware enforcement.

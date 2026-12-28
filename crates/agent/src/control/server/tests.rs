@@ -113,6 +113,17 @@ impl Fixture {
         (fx, keys)
     }
 
+    fn assert_stream_ages(&self, expected: &[&str]) {
+        let status = self.status.status(&self.hub, &self.counters, 1);
+        let coverage = status.coverage.unwrap();
+        let rows = coverage.checks.items();
+        for name in ["event_stream", "alert_stream"] {
+            let row = rows.iter().find(|row| row.name.as_str() == name).unwrap();
+            let known = row.last_success_age_s.is_some();
+            assert_eq!(known, expected.contains(&name), "{name}");
+        }
+    }
+
     fn ctx(&self) -> Ctx<'_> {
         Ctx {
             hub: &self.hub,
@@ -264,6 +275,7 @@ fn processes_read_only_clients_get_real_observed_lifetimes() {
     let first = fx.hub.processes().unwrap();
     let second = fx.hub.processes().unwrap();
     assert!(Arc::ptr_eq(first.bytes(), second.bytes()));
+    fx.assert_stream_ages(&[]);
 }
 
 #[test]
@@ -356,6 +368,7 @@ fn every_request_is_checked_against_the_role() {
     assert_eq!(error_code(&read_line(&mut r)), ErrorCode::PermissionDenied);
     assert_eq!(fx.hub.subscribers(), 0);
     assert_eq!(fx.counters.denied.load(Ordering::Relaxed), 2);
+    fx.assert_stream_ages(&[]);
     assert_eq!(c.denied, 2);
     assert!(c.denied_logged.is_some());
 
@@ -606,6 +619,39 @@ fn status_reports_identity_and_counters() {
 }
 
 #[test]
+fn status_uses_only_unambiguous_watch_rechecks() {
+    #[derive(Debug)]
+    struct History;
+
+    impl crate::pipeline::CounterSource for History {
+        fn counters(&self, _: &mut Vec<Counter>) {}
+
+        fn watch_ages(&self) -> Option<syte_common::WatchAges> {
+            Some(syte_common::WatchAges {
+                etc: Some(0),
+                ..Default::default()
+            })
+        }
+    }
+
+    let mut fx = Fixture::new();
+    for n in 0..=2 {
+        if n != 0 {
+            fx._pipeline.add_counters(Arc::new(History));
+            fx.status.stats = fx._pipeline.stats();
+        }
+        let status = fx.status.status(&fx.hub, &fx.counters, 0);
+        let coverage = status.coverage.unwrap();
+        let rows = coverage.checks.items();
+        for name in ["ld_so_preload", "shell_startup"] {
+            let row = rows.iter().find(|row| row.name.as_str() == name).unwrap();
+            assert_eq!(row.last_success_age_s, (n == 1).then_some(0));
+            assert_eq!(row.state.as_str(), "unknown"); // No file sensor.
+        }
+    }
+}
+
+#[test]
 fn status_lists_the_namespace_probe() {
     use crate::probe::{Namespaces, NsState, PID_NS_CAPABILITY, TIME_NS_CAPABILITY};
     let cases = [
@@ -793,7 +839,7 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
     };
     assert!(!status.pipeline.is_truncated());
     let counters = status.pipeline.items();
-    assert_eq!(counters.len(), 174);
+    assert_eq!(counters.len(), 184);
     assert!(counters.len() <= STATUS_COUNTERS_MAX);
     assert!(
         counters
@@ -804,6 +850,16 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
         "sensor.process.fork.attached",
         "sensor.process.exit.attached",
         "sensor.process.connect.attached",
+        "sensor.process.tcp.available",
+        "sensor.process.tcp.established",
+        "sensor.process.tcp.closed",
+        "sensor.process.tcp.failed",
+        "sensor.process.tcp.missed",
+        "sensor.process.tcp.lost",
+        "sensor.process.tcp.invalid",
+        "alerts.download_checked",
+        "alerts.download_missed",
+        "alerts.download_saturated",
         "tree.live_events",
         "tree.exit_visible",
         "tree.expired",
@@ -1404,6 +1460,7 @@ fn alert_requests_without_a_store_are_unavailable() {
     assert_eq!(fx.hub.alert_subscribers(), 0);
     assert!(matches!(read_line(&mut r).response, Response::Status(_)));
     assert_eq!(fx.counters.unavailable.load(Ordering::Relaxed), 4);
+    fx.assert_stream_ages(&[]);
 }
 
 #[test]
@@ -1542,6 +1599,7 @@ fn alerts_are_shown_and_acknowledged_as_the_peer() {
     let open = read_line(&mut r);
     assert_eq!(alert_of(&open).alert.key(), keys[1], "only the open one");
     end_of(&read_line(&mut r));
+    fx.assert_stream_ages(&[]);
 }
 
 fn guarded_body(key: EventKey, cursor: &str, agent: BootId) -> String {
@@ -2100,6 +2158,7 @@ fn a_subscription_takes_the_connection_over() {
         fx.hub
             .observe(&stamper.stamp(test_support::event(priority, n)).unwrap());
     }
+    fx.assert_stream_ages(&[]);
     serve_input(&mut c, &w, &fx, b"ignored\n");
     for n in [2, 3] {
         let line = read_line(&mut r);
@@ -2109,6 +2168,7 @@ fn a_subscription_takes_the_connection_over() {
         };
         assert_eq!(test_support::tag_of(&event), n, "only process.exit");
     }
+    fx.assert_stream_ages(&["event_stream"]);
     drop(w);
     drop(r);
     for _ in 0..4 {
@@ -2402,6 +2462,41 @@ fn written_bytes_are_taken_off_the_buffer_exactly() {
     assert_eq!((c.out.len(), c.out_off, c.out_bytes), (1, 2, 5));
     c.advance(3);
     assert_eq!((c.out.len(), c.out_off, c.out_bytes), (0, 0, 0));
+}
+
+#[test]
+fn a_partial_tail_write_needs_the_newline_even_during_shutdown() {
+    let fx = Fixture::new();
+    let mut ids = EventStamper::new(fx.status.boot_id, fx.status.host_id);
+    for broken in [true, false] {
+        let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+        c.mode = Mode::Subscribed(fx.hub.subscribe(RequestId::new(1), None));
+        let event = ids.stamp(test_support::event(Priority::Low, 1)).unwrap();
+        fx.hub.observe(&event);
+        let now = Instant::now();
+        c.shut_down(&fx.hub, now);
+
+        // Stop a real socket write before the newline without relying on buffer sizes.
+        let (line, _) = c.out.front().unwrap();
+        let [head, body] = line.slices(0);
+        let prefix = body.strip_suffix(b"\n").unwrap();
+        (&c.stream).write_all(&head).unwrap();
+        (&c.stream).write_all(prefix).unwrap();
+        c.advance(head.len() + prefix.len());
+        assert!(c.completed_stream.is_none());
+        fx.assert_stream_ages(&[]);
+        if broken {
+            drop((w, r));
+            c.flush_batch(&fx.counters, now);
+            assert!(c.done);
+            fx.assert_stream_ages(&[]);
+            continue;
+        }
+        c.flush_batch(&fx.counters, now);
+        assert!(matches!(read_line(&mut r).response, Response::Event(_)));
+        assert_eq!(end_of(&read_line(&mut r)).reason, EndReason::Shutdown);
+        fx.assert_stream_ages(&["event_stream"]);
+    }
 }
 
 #[test]
@@ -2735,6 +2830,7 @@ fn seq_of(item: &AlertItem) -> ChangeSeq {
 fn alerts_tail_replays_after_since_then_streams_live_changes() {
     let (fx, keys) = Fixture::with_store("tail-replay", 3);
     let (before, end) = listed(&fx);
+    fx.assert_stream_ages(&[]);
     let (mut a, wa, mut ra) = pair_with_writer(Access::ReadOnly);
     let body = format!(r#"{{"since":"{}"}}"#, before[0].cursor.as_str());
     serve_input(
@@ -2755,6 +2851,7 @@ fn alerts_tail_replays_after_since_then_streams_live_changes() {
         assert_eq!(alert_of(&line).cursor, stored.cursor);
     }
     assert_eq!(fx.hub.alert_subscribers(), 1);
+    fx.assert_stream_ages(&["alert_stream"]);
 
     // Live: one line per change; acknowledging again is no change.
     acknowledge(&fx, keys[0]);
@@ -2839,6 +2936,7 @@ fn a_slow_alert_subscriber_gets_lost_then_too_slow() {
     assert_eq!(end_of(&read_line(&mut ra)).reason, EndReason::TooSlow);
     assert_eq!(fx.counters.too_slow.load(Ordering::Relaxed), 1);
     assert_eq!(fx.hub.alert_subscribers(), 0);
+    fx.assert_stream_ages(&[]);
 }
 
 #[test]
@@ -2977,12 +3075,14 @@ fn the_boundary_moves_with_activity_and_gaps_are_positions() {
     assert_eq!(change_seq(&boundary).unwrap().get(), ahead);
     // Nothing after it yet: the next line is live.
     acknowledge(&fx, keys[0]);
+    fx.assert_stream_ages(&[]);
     for _ in 0..4 {
         c.service(PollFlags::empty(), &fx.ctx(), Instant::now());
     }
     let line = read_line(&mut r);
     assert_eq!(alert_of(&line).alert.key(), keys[0]);
     assert!(seq_of(alert_of(&line)).get() > ahead);
+    fx.assert_stream_ages(&["alert_stream"]);
 }
 
 #[test]
@@ -3145,6 +3245,13 @@ fn lost_scan_clients_release_only_their_own_outstanding_ticket() {
 
 #[test]
 fn scans_need_root_a_whole_absolute_path_and_stream_their_lines() {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    use sha2::Digest;
+    use syte_common::{Config, Sha256};
+    use syte_trusted_files::config_file::Origin;
+
     use crate::control::scan::{ScanBounds, Scanner};
 
     let mut fx = Fixture::new();
@@ -3166,6 +3273,31 @@ fn scans_need_root_a_whole_absolute_path_and_stream_their_lines() {
     serve_input(&mut c, &w, &fx, &input("/"));
     assert_eq!(error_code(&read_line(&mut r)), ErrorCode::Unavailable);
 
+    // A real SHA-256 list can rule out both files below and match the third.
+    let content = TempDir::new("scan-content");
+    let local = content.path().join("local");
+    fs::create_dir(&local).unwrap();
+    fs::set_permissions(&local, Permissions::from_mode(0o755)).unwrap();
+    let list = local.join("scan.ioc.txt");
+    let fixture = b"generated scan fixture";
+    let digest = Sha256::from_bytes(sha2::Sha256::digest(fixture).into());
+    fs::write(
+        &list,
+        format!(
+            "#ioc-list 1\n#type: sha256\n#id: local-scan\n#source: in-house\n\
+             #license: MIT OR Apache-2.0\n{digest} Fixture\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&list, Permissions::from_mode(0o644)).unwrap();
+    let config = Config::from_toml_str(&format!(
+        "[rules]\nlocal_dir = {local:?}\npackaged_dir = {:?}\n",
+        content.path().join("pack")
+    ))
+    .unwrap();
+    let rules = crate::rules::load(&config, None, &content.path().join("passwd")).unwrap();
+    assert!(rules.ioc().lookup_sha256(&digest).is_some());
+    fx.status.config = Arc::new(ConfigState::new(config, Origin::File, rules));
     let (scanner, thread) = Scanner::start(
         Arc::clone(&fx.status.config),
         Arc::clone(&fx.hub),
@@ -3174,7 +3306,8 @@ fn scans_need_root_a_whole_absolute_path_and_stream_their_lines() {
         None,
     )
     .unwrap();
-    fx.status.scanner = Some(scanner);
+    assert_eq!(scanner.status_snapshot(), (None, None));
+    fx.status.scanner = Some(Arc::clone(&scanner));
     for bad in ["relative", "/a\0b"] {
         serve_input(&mut c, &w, &fx, &input(bad));
         assert_eq!(
@@ -3207,6 +3340,8 @@ fn scans_need_root_a_whole_absolute_path_and_stream_their_lines() {
         assert_eq!(file.path.to_string(), format!("{root}/{name}"));
         assert_eq!(file.outcome.as_str(), "clean");
         assert!(file.sha256.is_some());
+        assert_eq!(file.ioc_check.as_ref().unwrap().as_str(), "checked");
+        assert_eq!(file.yara_check.as_ref().unwrap().as_str(), "unavailable");
     }
     let line = read_line(&mut r);
     let Response::Scan(summary) = line.response else {
@@ -3214,6 +3349,220 @@ fn scans_need_root_a_whole_absolute_path_and_stream_their_lines() {
     };
     assert_eq!((summary.files, summary.clean, summary.bytes), (2, 2, 2));
     assert_eq!(summary.stopped, None);
+    assert_eq!(summary.complete, Some(true));
+    assert_eq!(summary.findings_queued, Some(0));
+    assert_eq!(summary.findings_dropped, Some(0));
+    let (latest, success) = scanner.status_snapshot();
+    assert_eq!(latest.as_ref(), Some(summary.as_ref()));
+    assert_eq!(success.unwrap().0, summary.generation);
     assert_eq!(end_of(&read_line(&mut r)).reason, EndReason::Complete);
+
+    // No alert consumer here: the matching result still reaches the client.
+    let hit = missing.path().join("hit");
+    fs::write(&hit, fixture).unwrap();
+    serve_until_answered(&mut c, &w, &fx, &input(hit.to_str().unwrap()));
+    let Response::ScanFile(file) = read_line(&mut r).response else {
+        panic!("missing scan file");
+    };
+    assert_eq!(file.outcome.as_str(), "matched");
+    assert_eq!(file.sha256, Some(digest));
+    let Response::Scan(summary) = read_line(&mut r).response else {
+        panic!("missing summary");
+    };
+    assert_eq!(summary.complete, Some(false));
+    assert_eq!(summary.findings_queued, Some(0));
+    assert_eq!(summary.findings_dropped, Some(1));
+    assert_eq!(end_of(&read_line(&mut r)).reason, EndReason::Complete);
+    let status = fx.status.status(&fx.hub, &fx.counters, 1);
+    let coverage = status.coverage.unwrap();
+    assert_eq!(coverage.generation, summary.generation);
+    assert_eq!(coverage.last_scan, Some(*summary));
     assert!(thread.shutdown(Instant::now() + WAIT));
+}
+
+fn mixed_scan_config(tmp: &TempDir, digest: syte_common::Sha256) -> Arc<ConfigState> {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    use sha2::Digest;
+    use syte_common::{Config, Sha256};
+    use syte_trusted_files::config_file::Origin;
+
+    let pack = tmp.path().join("pack");
+    for dir in [pack.clone(), pack.join("ioc"), pack.join("yara")] {
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(dir, Permissions::from_mode(0o700)).unwrap();
+    }
+    let list = format!(
+        "#ioc-list 1\n#type: sha256\n#id: demo-hashes\n#source: in-house\n\
+         #license: MIT OR Apache-2.0\n{digest} Fixture\n"
+    );
+    let rule = r#"rule marker { strings: $a = "scan marker" condition: $a }"#;
+    let mut manifest = String::from(
+        "#pack-manifest 1\n#pack: default\n#version: 1\n#min_agent: 0.0.0\n\
+         #created: 2026-12-13\n#format_ioc: 1\n#format_yara: 1\n\n",
+    );
+    for (name, text) in [
+        ("ioc/demo-hashes.ioc.txt", list.as_str()),
+        ("yara/demo.yar", rule),
+    ] {
+        let hash = Sha256::from_bytes(sha2::Sha256::digest(text.as_bytes()).into());
+        manifest.push_str(&format!("{hash} {} {name}\n", text.len()));
+        fs::write(pack.join(name), text).unwrap();
+        fs::set_permissions(pack.join(name), Permissions::from_mode(0o600)).unwrap();
+    }
+    let path = pack.join("pack.manifest");
+    fs::write(&path, manifest).unwrap();
+    fs::set_permissions(path, Permissions::from_mode(0o600)).unwrap();
+    let config = Config::from_toml_str(&format!(
+        "[rules]\npackaged_dir = {pack:?}\nlocal_dir = {:?}\n",
+        tmp.path().join("local")
+    ))
+    .unwrap();
+    let rules = crate::rules::load(&config, None, &tmp.path().join("passwd")).unwrap();
+    Arc::new(ConfigState::new(config, Origin::File, rules))
+}
+
+#[test]
+fn scan_clients_keep_both_matches_with_one_free_inbox_slot_or_none() {
+    use std::fs;
+
+    use sha2::Digest;
+    use syte_common::{ScanParams, Sha256};
+    use syte_engine::ioc::open_regular;
+
+    use crate::control::scan::{Finding, INBOX_MAX, Inbox, Matched, ScanAlerts};
+
+    let tmp = TempDir::new("scan-pressure");
+    let bytes = b"generated scan marker\n";
+    let digest = Sha256::from_bytes(sha2::Sha256::digest(bytes).into());
+    let mut fx = Fixture::new();
+    fx.status.config = mixed_scan_config(&tmp, digest);
+    let inbox = Arc::new(Inbox::default());
+    let (service, path) = AlertService::start(&tmp.path().join("state"), alerts::KEEP_ALL).unwrap();
+    fx.alerts = Some(service.client(Some(Arc::clone(&fx.hub))));
+    fx.status.alerts = Some(service.stats());
+    // Register the same inbox for delivery accounting, but do not run the consumer.
+    let (consumer, _) = alerts::LiveRules::new(
+        Arc::clone(&fx.status.config),
+        Some(path),
+        Arc::clone(&inbox),
+    );
+    let prior = tmp.path().join("prior.txt");
+    fs::write(&prior, bytes).unwrap();
+    let file_id = open_regular(&prior).unwrap().identity().file_id();
+    let rules = fx.status.config.rules();
+    let at = alerts::health_clock();
+    for _ in 0..INBOX_MAX - 1 {
+        assert!(inbox.push(Finding {
+            path: PathText::from(prior.to_str().unwrap()),
+            file_id,
+            digest,
+            matched: Matched::Ioc(Arc::clone(rules.ioc())),
+            at,
+        }));
+    }
+    let (scanner, thread) = Scanner::start(
+        Arc::clone(&fx.status.config),
+        Arc::clone(&fx.hub),
+        fx.status.boot_id,
+        Default::default(),
+        Some(ScanAlerts {
+            inbox: Arc::clone(&inbox),
+            wake: Box::new(|| {}),
+        }),
+    )
+    .unwrap();
+    fx.status.scanner = Some(scanner);
+    let (mut c, w, mut r) = pair_with_writer(Access::Full);
+    let mut scan = |name: &str, queued: u32, dropped: u32, losses: u64| {
+        let target = tmp.path().join(name);
+        fs::write(&target, bytes).unwrap();
+        let path = PathText::from(target.to_str().unwrap());
+        let input = RequestLine {
+            id: RequestId::new(1),
+            request: Request::Scan(ScanParams { path: path.clone() }),
+        }
+        .encode()
+        .unwrap();
+        serve_until_answered(&mut c, &w, &fx, &input);
+        let Response::ScanFile(file) = read_line(&mut r).response else {
+            panic!("missing scan file");
+        };
+        assert_eq!(file.path, path);
+        assert_eq!(file.outcome.as_str(), "matched");
+        assert_eq!(file.sha256, Some(digest));
+        assert_eq!(file.ioc_check.as_ref().unwrap().as_str(), "checked");
+        assert_eq!(file.yara_check.as_ref().unwrap().as_str(), "checked");
+        assert!(!file.matches.is_truncated());
+        assert_eq!(
+            file.matches.items(),
+            [
+                NameText::from("ioc:demo-hashes"),
+                NameText::from("yara:demo:marker"),
+            ]
+        );
+        let Response::Scan(summary) = read_line(&mut r).response else {
+            panic!("missing scan summary");
+        };
+        assert_eq!(end_of(&read_line(&mut r)).reason, EndReason::Complete);
+        assert_eq!((summary.ioc_hashes, summary.yara_rules), (1, 1));
+        assert_eq!((summary.files, summary.matched, summary.clean), (1, 1, 0));
+        assert_eq!((summary.skipped, summary.timed_out), (0, 0));
+        assert_eq!(summary.stopped, None);
+        assert_eq!(summary.findings_queued, Some(queued));
+        assert_eq!(summary.findings_dropped, Some(dropped));
+        assert_eq!(summary.complete, Some(dropped == 0));
+        assert_eq!(inbox.dropped(), losses);
+
+        serve_until_answered(&mut c, &w, &fx, request(2, "status", "{}").as_bytes());
+        let Response::Status(status) = read_line(&mut r).response else {
+            panic!("missing status");
+        };
+        let coverage = status.coverage.unwrap();
+        assert_eq!(coverage.generation, summary.generation);
+        assert_eq!(coverage.last_scan, Some(*summary));
+        let last = coverage
+            .checks
+            .items()
+            .iter()
+            .find(|c| c.name.as_str() == "last_scan")
+            .unwrap();
+        let expected = if dropped == 0 {
+            ("live", "checks_complete")
+        } else {
+            ("degraded", "finding_dropped")
+        };
+        assert_eq!((last.state.as_str(), last.reason.as_str()), expected);
+        assert_eq!(last.last_success_age_s.is_some(), dropped == 0);
+        let delivery = coverage.delivery.unwrap();
+        assert_eq!((delivery.losses, delivery.episodes), (losses, 1));
+        assert!(delivery.degraded);
+        assert_eq!(delivery.last_write_age_s, None);
+        assert!(listed(&fx).0.is_empty(), "queued is not stored");
+        path
+    };
+
+    let first = scan("one.sh", 1, 1, 1);
+    scan("full.sh", 0, 2, 3);
+    let mut pending = inbox.drain();
+    assert_eq!(pending.len(), INBOX_MAX);
+    let accepted = pending.pop_back().unwrap();
+    assert_eq!(accepted.path, first);
+    assert!(matches!(accepted.matched, Matched::Ioc(_)));
+    assert!(pending.iter().all(|older| older.file_id == file_id));
+
+    let recovered = scan("recovered.sh", 2, 0, 3);
+    let ready = inbox.drain();
+    assert_eq!(ready.len(), 2);
+    assert!(ready.iter().all(|finding| finding.path == recovered));
+    assert!(matches!(&ready[0].matched, Matched::Ioc(_)));
+    assert!(matches!(&ready[1].matched, Matched::Yara(hit) if hit.rule() == "marker"));
+
+    let deadline = Instant::now() + WAIT;
+    assert!(thread.shutdown(deadline));
+    assert!(fx._pipeline.shutdown(deadline).is_clean());
+    drop(consumer);
+    drop(fx.alerts);
+    assert!(service.shutdown(deadline));
 }

@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use syte_common::{FileId, ObservedTcpState, ProcessInfo, ProcessList};
+use syte_common::{FileId, ObservedTcpState, ProcessInfo, ProcessList, TcpFlow, UdpObservation};
 use syte_sensor_linux::procfs::parse::parse_stat;
 
 use super::*;
@@ -204,7 +204,151 @@ fn full_sample(text: &[u8]) -> ObservationSample {
             .collect(),
         gaps: ObservationGaps::default(),
         socket_gaps: ObservationGaps::default(),
+        tcp_flows: None,
+        udp_activity: None,
     }
+}
+
+#[test]
+fn inactive_sources_do_not_claim_empty_network_coverage() {
+    let tmp = TempDir::new("observe-inactive");
+    let observer = Observer {
+        exec: Some(Arc::default()),
+        udp: Some(Arc::default()),
+        ..Observer::new(hub_with([], false), tmp.path().to_owned())
+    };
+    let (sample, _) = observer.sample(0, far()).unwrap();
+    assert_eq!(sample.tcp_flows, None);
+    assert_eq!(sample.udp_activity, None);
+}
+
+fn add_activity(sample: &mut ObservationSample) {
+    let remote = "198.51.100.1:53".parse().unwrap();
+    sample.tcp_flows = Some(List::from_items((1..=64).rev().map(|n| TcpFlow {
+        process: ProcessKey::new(900, 1),
+        remote,
+        started: MonoTime::from_nanos(n + 1),
+        established: Some(MonoTime::from_nanos(n + 2)),
+        closed: Some(MonoTime::from_nanos(n + 3)),
+        failed: false,
+        sent: Some(1000),
+        received: Some(2500),
+    })));
+    sample.udp_activity = Some(List::from_items((1..=64).rev().map(|n| UdpObservation {
+        local: "192.0.2.1:3210".parse().unwrap(),
+        remote,
+        outbound: true,
+        at: MonoTime::from_nanos(n),
+        bytes: 32,
+        query: Some(NameText::from("example.com")),
+    })));
+}
+
+#[test]
+fn recent_network_activity_keeps_newest_entries_without_displacing_holders() {
+    let mut sample = full_sample(&[0; 512]);
+    sample.observed_ns = MonoTime::from_nanos(100);
+    let mut baseline = sample.clone();
+    let cut = fit(&mut baseline).unwrap();
+    add_activity(&mut sample);
+    assert!(sample.valid_activity());
+    let mut empty = first(&sample, 0);
+    assert_eq!(fit(&mut empty), None);
+    assert_eq!(empty.tcp_flows, sample.tcp_flows);
+    assert_eq!(empty.udp_activity, sample.udp_activity);
+
+    // Leave one row of room for a prefix of the independent histories.
+    let mut near = first(&sample, baseline.processes.items().len() - 1);
+    let before = near.clone();
+    assert!(!fits(&near));
+    assert_eq!(fit(&mut near), None);
+    assert!(fits(&near) && near.incomplete);
+    assert_eq!(near.processes, before.processes);
+    assert_eq!(near.sockets, before.sockets);
+    assert_eq!(near.gaps, before.gaps);
+    // Text is capped at 512 bytes. Use distinct sockets to make the last
+    // holder too large even without either history.
+    let mut oversized = ObservationSample {
+        tcp_flows: None,
+        udp_activity: None,
+        ..before.clone()
+    };
+    let tail = observed(800, &[0; 512]);
+    let expected_cut = tail.key;
+    oversized.processes = before
+        .processes
+        .items()
+        .iter()
+        .cloned()
+        .chain([tail])
+        .collect();
+    let sockets = (0..128).map(|i| ObservedSocket {
+        inode: u64::MAX - i,
+        ..holder(expected_cut.pid())
+    });
+    oversized.sockets = before
+        .sockets
+        .items()
+        .iter()
+        .cloned()
+        .chain(sockets)
+        .collect();
+    assert!(!oversized.sockets.is_truncated());
+    assert!(!fits(&oversized));
+    add_activity(&mut oversized);
+    assert_eq!(fit(&mut oversized), Some(expected_cut));
+    assert!(fits(&oversized) && oversized.incomplete);
+    assert_eq!(oversized.processes, near.processes);
+    assert_eq!(oversized.sockets, near.sockets);
+    assert_eq!(oversized.gaps.limited, 1);
+    assert_eq!(oversized.tcp_flows, near.tcp_flows);
+    assert_eq!(oversized.udp_activity, near.udp_activity);
+
+    let tcp = near.tcp_flows.unwrap();
+    let udp = near.udp_activity.unwrap();
+    let n = tcp.items().len();
+    assert!((1..64).contains(&n));
+    assert_eq!(tcp.items(), &before.tcp_flows.unwrap().items()[..n]);
+    assert_eq!(udp.items(), &before.udp_activity.unwrap().items()[..n]);
+
+    assert_eq!(fit(&mut sample), Some(cut));
+    assert_eq!(sample.processes, baseline.processes);
+    assert_eq!(sample.sockets, baseline.sockets);
+    assert_eq!(sample.gaps, baseline.gaps);
+    assert!(fits(&sample) && sample.incomplete && sample.valid_activity());
+    // Refitting after a process cut retains exactly the activity that
+    // would fit had that holder prefix been sampled in the first place.
+    add_activity(&mut baseline);
+    assert_eq!(fit(&mut baseline), None);
+    assert_eq!(sample.tcp_flows, baseline.tcp_flows);
+    assert_eq!(sample.udp_activity, baseline.udp_activity);
+}
+
+#[test]
+fn oversized_first_holder_keeps_a_socket_prefix_and_advances() {
+    let mut sample = first(&full_sample(&[0; 4096]), 2);
+    let mut socket = holder(1);
+    let local = "[2001:db8:ffff:ffff:ffff:ffff:ffff:ffff]:65535";
+    let remote = "[2001:db8:aaaa:aaaa:aaaa:aaaa:aaaa:aaaa]:65535";
+    socket.connection.local = Some(local.parse().unwrap());
+    socket.connection.remote = Some(remote.parse().unwrap());
+    sample.sockets = (0..4096)
+        .map(|i| ObservedSocket {
+            inode: u64::MAX - i,
+            ..socket.clone()
+        })
+        .collect();
+    sample.tcp_flows = Some(List::new());
+    sample.udp_activity = Some(List::new());
+    assert!(!fits(&first(&sample, 1)));
+    let before = sample.clone();
+    assert_eq!(fit(&mut sample), Some(before.processes.items()[1].key));
+    assert!(fits(&sample) && sample.incomplete);
+    assert_eq!(sample.processes.items(), &before.processes.items()[..1]);
+    let n = sample.sockets.items().len();
+    assert!((1..4096).contains(&n));
+    assert_eq!(sample.sockets.items(), &before.sockets.items()[..n]);
+    assert_eq!((sample.gaps.limited, sample.socket_gaps.limited), (1, 1));
 }
 
 #[test]
@@ -352,9 +496,65 @@ fn cancellation_discards_the_sample_and_keeps_the_old_one_stale() {
 }
 
 #[test]
+fn retained_handles_see_panics_and_worker_exit_even_with_a_recent_cached_sample() {
+    let tmp = TempDir::new("observe-exit");
+    for panic in [false, true] {
+        let mut observer = Observer::new(hub_with([], false), tmp.path().to_path_buf());
+        assert!(!observer.healthy(), "no worker was started");
+        observer.launched = true;
+        let (sample, _) = observer.sample(0, far()).unwrap();
+        lock(&observer.state).sample = Some(Arc::new(sample));
+        assert!(!observer.current(false).unwrap().stale);
+        assert!(observer.healthy());
+        observer.supervise(|| {
+            if panic {
+                panic!("synthetic observation failure");
+            }
+        });
+        assert!(!observer.healthy());
+        assert_eq!(observer.request(Instant::now()), Ticket::Late);
+        assert!(observer.current(false).unwrap().stale);
+        assert!(observer.finished_since(0));
+    }
+}
+
+#[test]
+fn only_a_complete_publication_advances_the_last_success_clock() {
+    let tmp = TempDir::new("observe-success");
+    let hub = hub_with([], true);
+    let (observer, thread) = Observer::start(Arc::clone(&hub), tmp.path().into()).unwrap();
+    assert_eq!(observer.last_success_age_s(), None);
+    let mut now = Instant::now();
+    let mut success = None;
+    for incomplete in [true, false, true] {
+        assert!(hub.publish_processes(ProcessList {
+            boot_id: BOOT,
+            seeding: false,
+            incomplete,
+            processes: List::new(),
+        }));
+        let Ticket::Wait { finished, .. } = observer.request(now) else {
+            panic!("a new sample");
+        };
+        wait_until("sample publication", || observer.finished_since(finished));
+        assert_eq!(observer.current(false).unwrap().incomplete, incomplete);
+        if !incomplete {
+            success = lock(&observer.state).last_success;
+            assert!(success.is_some());
+        }
+        assert_eq!(observer.last_success_age_s().is_some(), success.is_some());
+        assert_eq!(lock(&observer.state).last_success, success);
+        now += INTERVAL;
+    }
+    assert!(thread.shutdown(far()));
+    assert!(observer.last_success_age_s().is_some());
+}
+
+#[test]
 fn one_sample_in_flight_for_every_client_and_at_most_one_per_interval() {
     let hub = hub_with([own_key()], false);
     let (observer, thread) = Observer::start(Arc::clone(&hub), "/proc".into()).unwrap();
+    assert!(observer.healthy(), "idle before first request");
     assert!(
         observer.current(false).is_none(),
         "nothing before the first sample"
@@ -387,6 +587,7 @@ fn one_sample_in_flight_for_every_client_and_at_most_one_per_interval() {
         Ticket::Wait { finished, .. } if finished == ticket + 1
     ));
     assert!(thread.shutdown(Instant::now() + WAIT));
+    assert!(!observer.healthy(), "stopped but still referenced");
 }
 
 #[test]
@@ -428,6 +629,7 @@ fn a_stalled_sample_is_not_waited_for_past_its_deadline_and_never_published() {
 
     // The read returns after the deadline: its sample is discarded.
     wait_until("the deadline passes", || Instant::now() >= until);
+    assert!(!observer.healthy(), "overdue while the worker is blocked");
     std::fs::write(&fifo, b"x").unwrap();
     wait_until("the late sample ends", || observer.finished_since(finished));
     {
@@ -437,6 +639,7 @@ fn a_stalled_sample_is_not_waited_for_past_its_deadline_and_never_published() {
         assert_eq!(kept.observed_ns, old.observed_ns, "never published");
     }
     assert!(observer.current(false).unwrap().stale);
+    assert!(observer.healthy(), "idle despite the stale cached sample");
     // Once it ended, the next request starts a new sample.
     std::fs::remove_file(&fifo).unwrap();
     let Ticket::Wait { finished, .. } = observer.request(asked + INTERVAL) else {

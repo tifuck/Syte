@@ -1,12 +1,12 @@
 # rules/fim
 
-Default file integrity monitoring (FIM) watchlists, in the YAML format of
-[FIM-WATCHLISTS.md](../../docs/architecture/FIM-WATCHLISTS.md). What each
-class does when a path changes: [DETECTION.md](../../docs/architecture/DETECTION.md),
-section "File integrity monitoring".
-
-Status: default lists v1 (P2.1.3). The loader and baseline are P3.4.1.
-Design: docs/architecture/FIM-WATCHLISTS.md
+Proposed default file integrity monitoring (FIM) watchlists in the YAML
+format of [FIM-WATCHLISTS.md](../../docs/architecture/FIM-WATCHLISTS.md).
+The agent verifies their bytes against the pack manifest but does not
+parse the lists, create watches or build a baseline from them. See the
+[fixed system and optional home watches](../../docs/architecture/FIM-WATCHLISTS.md#86-first-slice-p211)
+and [digest comparisons](../../docs/architecture/DETECTION.md)
+for the separate event-driven checks.
 
 ## Files
 
@@ -17,9 +17,9 @@ Design: docs/architecture/FIM-WATCHLISTS.md
 
 One watchlist per file, file stem equal to the list id. Entries are
 grouped by family in a stable order; entry ids are permanent
-(FIM-WATCHLISTS.md 2.4). The agent's own binary, configuration, rules and
-state are not in these files: the agent adds them itself (FIM-WATCHLISTS.md
-section 10).
+(FIM-WATCHLISTS.md 2.4). Section 10 proposes a separate built-in list
+for the agent's own binary, configuration, rules and state. The agent
+does not install those self-watches.
 
 ## How the lists were made
 
@@ -67,9 +67,8 @@ here with its URL and licence before it is added.
 
 ## Validation
 
-There is no content test harness in the repository yet. P3.4.1 adds the
-parser and should turn these checks into tests over this directory. They
-were run for P2.1.3 with a throwaway script (results in the task report):
+Content review checklist for the proposed format, separate from pack
+verification. `syte-ctl config check` checks `agent.toml`, not this YAML.
 
 1. Encoding and YAML subset (RULES.md 2.1): UTF-8, no BOM or control
    characters; no anchor, alias, tag, merge key, directive, complex key,
@@ -88,12 +87,11 @@ were run for P2.1.3 with a throwaway script (results in the task report):
    (FIM-WATCHLISTS.md 4.6): sample paths generated from every pattern are
    matched against all entries, and two entries may both match only if the
    more specific one has the higher class rank.
-7. Coverage: every path of DETECTION.md's default lists (as of P2.1.3) and
-   the tracker's additions is owned, under the ownership rule, by an entry
-   of the expected class.
+7. Coverage: each intended path is owned by an entry of the expected
+   class under the ownership rule.
 
 ## Customizing
 
-Operators do not edit these files. They add local watchlists and override
-entries (disable, re-class, change severity or writers) in
-`/etc/<name>/rules.d/*.fim.yaml`: FIM-WATCHLISTS.md section 9.
+Do not edit packaged files: a manifest mismatch can cause pack refusal.
+Local `*.fim.yaml` watchlists and overrides (FIM-WATCHLISTS.md section 9)
+are design examples, not inputs to the running agent.

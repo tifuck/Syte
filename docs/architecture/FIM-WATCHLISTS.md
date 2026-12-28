@@ -1,8 +1,11 @@
 # FIM watchlist format v1
 
-Status: specification v1 (P2.1.3). The loader and baseline (P3.4.1), the
-file sensor's watch set (P2.1.1) and scheduled verification (P3.4.2)
-implement it. Default lists: [../../rules/fim/](../../rules/fim/README.md).
+This is a **design specification**, except for [section 8.6](#86-first-slice-p211),
+which describes the running sensors. The agent verifies the bytes of the
+[pack watchlists](../../rules/fim/README.md) against the manifest but does
+not parse them, load local lists or overrides, or install the built-in
+self-watches described here. Neither watchlist patterns nor behavior rules
+add watches. `syte-ctl config check` checks `agent.toml`, not these files.
 
 Decisions: ADR-0004 (FIM watchlists are YAML under `rules/fim/`), ADR-0009
 (content licence). Context: [DETECTION.md](DETECTION.md) (FIM baseline,
@@ -339,10 +342,9 @@ condition key (for example `os_family` from `ID` and `ID_LIKE`).
 
 ## 8. From patterns to watches
 
-This section is what the sensor (P2.1.1) derives from the loaded lists.
-fanotify marks inodes, mounts or filesystems, not patterns. The sensor
-marks directories or filesystems and the engine filters events by pattern
-in userspace.
+Sections 8.1–8.5 describe how a watchlist loader would derive watches.
+Fanotify marks inodes, mounts or filesystems, not patterns. The design
+uses directory or filesystem marks and filters events in userspace.
 
 ### 8.1 Watch roots
 
@@ -372,8 +374,7 @@ ancestor. The baseline of the patterns below stays "absent" meanwhile.
 
 ### 8.3 Marks and cost
 
-The sensor chooses the mark type and measures it (P2.1.1). The facts that
-decide it:
+Mark choices for the proposed watch set:
 
 - **Directory inode marks** report events on the directory's direct
   children only. A `tree` root needs a mark on every directory below it,
@@ -387,13 +388,10 @@ decide it:
   mounted filesystem"). No per-directory cost and no race, but every event
   on that filesystem reaches userspace and is filtered there, so cost
   follows the filesystem's write rate, not the list size.
-- **Mount marks** are not usable for this group: fanotify_mark(2) does
-  not allow directory-entry events (create, delete, move) on mount marks
-  (not re-checked on 2026-12-12; P2.1.1 confirms).
-- Mark counts are bounded per user by `/proc/sys/fs/fanotify/max_user_marks`
-  unless the group is created with `FAN_UNLIMITED_MARKS` (needs
-  `CAP_SYS_ADMIN`, which the agent has); both are from fanotify_init(2)
-  and fanotify(7) and were not re-checked today.
+- **Mount marks** cannot provide the directory-entry events (create,
+  delete, move) required here (fanotify_mark(2)).
+- The notification group in 8.6 uses directory inode marks and does not
+  request `FAN_UNLIMITED_MARKS`.
 - Sizes measured for P2.1.3: the default lists give about 54 roots with
   one home and about 11 more per home (263 with 20 homes), before missing
   roots are replaced. The `tree` roots hold few directories each, except
@@ -414,45 +412,85 @@ decide it:
 
 ### 8.5 Rule paths
 
-The directory prefixes of behavior rules' `file.path` patterns (P3.1.5)
-are added to the watch set for event delivery only. They create no
-baseline rows and no FIM alerts.
+The proposed loader would add directory prefixes of behavior rules'
+`file.path` patterns for event delivery only, without creating baseline
+rows or FIM alerts. Adding a behavior rule does not install a mark.
 
 ### 8.6 First slice (P2.1.1)
 
-The file sensor does not read watchlists yet. Its fixed scope is the direct
-children of `/etc/cron.d` and `/etc/systemd/system` and the exact name
-`/etc/ld.so.preload`:
+The system sensor uses a `FAN_CLASS_NOTIF` fanotify group for direct
+children of `/etc/cron.d`, `/etc/profile.d` and `/etc/systemd/system`, plus
+`/etc/ld.so.preload`, `/etc/profile`, `/etc/bash.bashrc` and `/etc/crontab`:
 
-- Directory inode marks on both, and on `/etc` and `/etc/systemd` for
-  creations, deletions and renames of the names on the way to them, which
-  handles missing and replaced roots (8.2) without polling. Directories
-  are opened without following symlinks. The `/etc` mark also covers the
-  preload name even when absent, not a subtree or a filename prefix.
+- Directory inode marks on the three roots and on `/etc` and `/etc/systemd`
+  track missing or replaced roots. The sensor rechecks the directories on
+  root-name changes, on queue overflow and every 30 seconds. It does not
+  replay changes or rescan contents. Directories are opened without following
+  symlinks. The `/etc` mark covers each exact name even when absent, not
+  a subtree or filename prefix.
 - Events are matched by filesystem id and directory file handle, not by
   pathname. Process and target evidence are independently optional
   ([sensor checks](LINUX-SENSORS.md)). See the [live scan criteria](DETECTION.md#content-scanning-and-updates)
-  for verified writes, renames and replacements of previously observed files.
-- A rename from an unwatched directory reports a creation of the
-  destination: `file.rename_to` requires a source path, and the sensor
-  does not guess one. This also applies to replacing `ld.so.preload` from
-  a temporary sibling: the source is outside the watch. A rename away from
-  the preload name or out of the watched directories reports a deletion.
+  for verified writable closes, renames and eligible creates.
+- `file.rename_to` requires a paired rename and a known source. For
+  destinations in `cron.d` or `systemd/system`, a marked parent can supply
+  the source. For exact names and `profile.d`, the source must itself be
+  in scope. Otherwise a move in gives `file.create`, including replacement
+  of `ld.so.preload` from an unwatched sibling. A paired move from a
+  watched child in `cron.d`, `systemd/system` or `profile.d` onto an exact
+  watched `/etc` name emits `file.delete` for the source followed by
+  `file.rename_to` for the destination. A move away from an exact name or
+  out of scope also reports a deletion. Without `FAN_RENAME`, the sensor
+  reports in-scope ends separately (`rename_pairs` 0).
 - Coverage, failed marks, unsupported filesystems, queue overflows and
   ambiguous records are the `sensor.file.` counters of `ctl status`. An
   overflow raises `agent:queue-loss`, an unwatchable root
-  `agent:sensor-failed`; a missing root only clears its gauge.
+  `agent:sensor-failed`. A missing child root clears its gauge without an
+  alert; missing `/etc` is a sensor failure.
 
-Not in this slice: watchlist roots, `tree` roots, subdirectories (such as
-`*.service.d` and `*.wants`), a rescan after a root appears
-(counted as `roots.late`) and filesystems mounted over a root. Details:
+`roots.late` counts roots marked after startup, not missed events. Marks
+are not recursive: subdirectories such as `*.service.d` and `*.wants` are
+outside scope. A mark does not follow a covering mount or a symlink to
+its target. A writable close does not prove that bytes changed. Details:
 `crates/agent/src/daemon/file.rs`.
+
+#### Home notifications
+
+The optional inotify sensor is separate from system marks and rule
+`~` expansion. It accepts at most 32 local accounts from trusted `/etc/passwd`,
+UIDs 1000–59999 with matching `/home/<user>` paths. `/home` must be trusted
+and local (ext2/3/4, Btrfs or XFS); only this component may cross a mount.
+The home and watched subdirectories must belong to the account, with no
+group or other write access, symlinks or further mount crossings.
+
+The sensor treats `IN_CLOSE_WRITE` and `IN_MOVED_TO` as hints. It rechecks
+account and directory identity and pins the regular file now at the name.
+The resulting `file.write_close` or `file.create` carries the path, identity
+and metadata, not a writer, source name or proof of the original contents.
+
+- `agent.scan_downloads`: direct children of `Downloads` only, owned by the
+  account and with one link. Eligible events can trigger a
+  [bounded scan](DETECTION.md#content-scanning-and-updates), not an integrity
+  baseline. No recursive or retroactive scan.
+- `agent.watch_user_persistence`: metadata only for `.profile`, `.bashrc`,
+  `.bash_profile`, `.zshrc`, `.ssh/authorized_keys`, `.ssh/authorized_keys2`,
+  direct `.config/autostart/*.desktop` entries and direct children of
+  `.config/systemd/user`. The behavior rule selects only `?*.service` and
+  `?*.timer` names there. No private-key watches or persistence content scans.
+
+Both default off and require restart. New or replaced directories can miss
+changes until the 30-second refresh. A changed or unreadable account file
+invalidates the watches; without an account snapshot the sensor retries
+after one second. Inotify overflow increments `sensor.home.lost.overflow`
+and raises `agent:queue-loss`; it does not force a refresh or catch-up scan.
+`sensor.home.*` also reports marked directories, limits, expiry, late
+watches, unsupported roots, account failures and rejected observations.
 
 ## 9. Local customization
 
 ### 9.1 Local lists
 
-An operator adds paths with a local watchlist in `rules.d/*.fim.yaml`:
+In this design an operator adds paths with `rules.d/*.fim.yaml`:
 list id `local-...`, any class including `custom` (which needs
 `severity`). Local entries follow the ownership rule of 4.6; to change a
 packaged entry, use an override, not a second entry.
@@ -482,15 +520,15 @@ as RULES.md 9.4 does for rules. Keys (any other is F009):
   own files stay watched (section 10).
 - An operator may disable a packaged `sensitive` entry or re-class it
   below `sensitive`: it is their host. Every load then reports warning
-  F104 with the override file, and `ctl status` and `ctl config check`
-  show the downgraded entries until the override is removed. Nothing but
-  an override does this; learning never does (5.1).
+  F104 with the override file. The proposed status view would show the
+  downgraded entries until the override is removed. Nothing but an override
+  does this; learning never does (5.1).
 
 ## 10. The agent's own files
 
-The agent watches its own files through a built-in list with id `agent`.
-It is not a file, because the paths come from the running agent and its
-configuration, and the project name is not final (OVERVIEW.md: `<name>`).
+The proposed built-in list `agent` would watch the agent's own files.
+It is not a pack file because the paths depend on the running agent and
+its configuration.
 A placeholder in pack patterns would need a substitution syntax and still
 could not know configured directories.
 
@@ -544,7 +582,8 @@ Findings carry file, line, column, list and entry id when known, the key
 path (for example `entries[3].paths[1]`), a code and a message, as
 RULES.md 11.1. Failure policy: RULES.md 11.3 (packs all or nothing, local
 files per file, the new set compiled completely before it replaces the
-running one). `ctl config check` (P1.4.6) runs the same validation.
+running one). These are proposed watchlist diagnostics, not output from
+`syte-ctl config check`.
 
 ### 12.2 Codes
 
@@ -702,8 +741,7 @@ comment: dnsmasq manages DNS on this host
 
 ## 15. Open points
 
-Ambiguities in DETECTION.md (semantics unchanged here; owner or P3.4.1
-decides):
+Design assumptions and ambiguities in DETECTION.md:
 
 1. "Full severity" has no value; this specification defaults `sensitive`
    to `high` and `system` to `medium` (3.2).
@@ -718,22 +756,13 @@ decides):
    `/etc/resolv.conf`, but they write through shell scripts and cannot be
    identified by executable (section 6). A later format could accept a
    writer's parent (`dhclient`, `dhcpcd`) with hook directories watched.
-5. LINUX-SENSORS.md says sensitive paths are always watched; 9.2 lets an
-   operator disable a packaged `sensitive` entry, visibly. Owner to
-   confirm.
-
-For other tasks:
-
-- P2.1.1: derive the watch set of section 8, choose marks and measure
-  them; confirm the mount-mark and mark-limit facts of 8.3.
-- P3.4.1: parser (reusing the rule parser's YAML reader), ownership table
-  (4.6), change types (5.3), writer check (section 6), the built-in list
-  (section 10), the content tests named in `rules/fim/README.md`.
-  SCHEMA.md stores `sha256` only for regular files; 4.4 needs the target
-  text of symlinks in the baseline.
-- P3.4.3: transaction detection drives step 3 of 5.1; it should report the
-  package manager's executable path so the same provenance check applies.
-- RULES.md 5.6 does not canonicalize home directories; a home that is a
-  symlink (merged-`/usr` `/bin` homes of system accounts, `/home` linked
-  to `/var/home` on image-based Fedora variants) gives patterns that
-  never match.
+5. LINUX-SENSORS.md proposes always watching sensitive paths; 9.2 lets an
+   operator disable a packaged `sensitive` entry, visibly.
+6. SCHEMA.md stores `sha256` only for regular files; 4.4 needs the target
+   text of symlinks in the baseline.
+7. Transaction detection in step 3 of 5.1 would need the package manager's
+   executable path for the same provenance check.
+8. RULES.md 5.6 does not canonicalize home directories; a home that is a
+   symlink (merged-`/usr` `/bin` homes of system accounts, `/home` linked
+   to `/var/home` on image-based Fedora variants) gives patterns that
+   never match.

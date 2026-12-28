@@ -12,7 +12,8 @@
 //! precedes its connections. The first word is [`CONNECT_ABI`], another
 //! family than the exec and lifecycle layouts. A record is sent only when
 //! every value was read; the rest is counted ([`counts`]). Host byte order,
-//! except the address.
+//! except the address. Follow-up observations use a separate `FLOW_EVENTS`
+//! ring, always carrying the original admitted attempt.
 
 use core::mem::{offset_of, size_of};
 
@@ -74,13 +75,13 @@ pub struct ConnectRecord {
 /// Why a record was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeError {
-    /// Not exactly [`CONNECT_RECORD_SIZE`] bytes.
+    /// Not exactly one record of the requested layout.
     Size,
     /// Another [`CONNECT_ABI`] value.
     Abi,
     /// A family other than [`AF_INET`] and [`AF_INET6`].
     Family,
-    /// Process id 0, or bytes after an IPv4 address.
+    /// Invalid identity, address padding, flow flags or timestamps.
     Inconsistent,
 }
 
@@ -124,6 +125,7 @@ impl ConnectRecord {
 
     /// The bytes of this record as the program writes them: the inverse of
     /// the decoder, for tests.
+    #[inline(always)]
     pub fn to_bytes(&self) -> [u8; CONNECT_RECORD_SIZE] {
         let r = self;
         let mut b = [0u8; CONNECT_RECORD_SIZE];
@@ -147,6 +149,182 @@ impl ConnectRecord {
     }
 }
 
+/// Native-endian connect record, four u64s, flags and a zero reserved word.
+pub const FLOW_RECORD_SIZE: usize = 88;
+/// Terminal observation, not necessarily a successful connection.
+pub const FLOW_CLOSED: u32 = 1;
+/// Explicit `SYN_SENT` to `CLOSE` only.
+pub const FLOW_FAILED: u32 = 2;
+/// Both `tcp_sock` byte counters were readable at close.
+pub const FLOW_BYTES: u32 = 4;
+
+/// Indexes of the per-CPU `FLOW_COUNTS` array.
+pub mod flow_counts {
+    /// Observable tracking misses, not unique lost sockets: map operation
+    /// failures, stale attempts displaced by a new SYN_SENT, and outbound
+    /// transitions leaving SYN_SENT without state. The LRU reports no
+    /// eviction count. After establishment an evicted socket's close is
+    /// indistinguishable from an untracked inbound close and is not counted.
+    pub const MISSED: u32 = 0;
+    pub const LOST: u32 = 1;
+    pub const INVALID: u32 = 2;
+    pub const LEN: u32 = 3;
+}
+
+/// One establishment or close, attributed to the original connecting
+/// process, not the task that happened to observe the state change.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlowRecord {
+    pub attempt: ConnectRecord,
+    /// `CLOCK_BOOTTIME`, nanoseconds.
+    pub at_ns: u64,
+    /// `CLOCK_BOOTTIME`, nanoseconds, or zero if not observed.
+    pub established_ns: u64,
+    /// Socket counters, not wire traffic. Valid only with [`FLOW_BYTES`].
+    pub sent: u64,
+    pub received: u64,
+    pub flags: u32,
+}
+
+impl FlowRecord {
+    /// Write only defined fields, never Rust padding or kernel-private state.
+    #[inline(always)]
+    pub fn to_bytes(&self) -> [u8; FLOW_RECORD_SIZE] {
+        let mut b = [0; FLOW_RECORD_SIZE];
+        b[..CONNECT_RECORD_SIZE].copy_from_slice(&self.attempt.to_bytes());
+        b[48..56].copy_from_slice(&self.at_ns.to_ne_bytes());
+        b[56..64].copy_from_slice(&self.established_ns.to_ne_bytes());
+        b[64..72].copy_from_slice(&self.sent.to_ne_bytes());
+        b[72..80].copy_from_slice(&self.received.to_ne_bytes());
+        b[80..84].copy_from_slice(&self.flags.to_ne_bytes());
+        b
+    }
+
+    /// Decode exactly one follow-up, including the entire connect ABI.
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let b: &[u8; FLOW_RECORD_SIZE] = bytes.try_into().map_err(|_| DecodeError::Size)?;
+        let word = |at: usize| {
+            let mut v = [0; 8];
+            v.copy_from_slice(&b[at..at + 8]);
+            u64::from_ne_bytes(v)
+        };
+        let r = Self {
+            attempt: ConnectRecord::decode(&b[..CONNECT_RECORD_SIZE])?,
+            at_ns: word(48),
+            established_ns: word(56),
+            sent: word(64),
+            received: word(72),
+            flags: u32::from_ne_bytes([b[80], b[81], b[82], b[83]]),
+        };
+        let start = r.attempt.ktime_boot_ns;
+        let est = r.established_ns;
+        if b[84..] != [0; 4]
+            || start == 0
+            || r.attempt.start_boottime_ns > start
+            || r.at_ns < start
+            || (est != 0 && (est < start || est > r.at_ns))
+            || r.flags & !(FLOW_CLOSED | FLOW_FAILED | FLOW_BYTES) != 0
+            || (r.flags & FLOW_CLOSED == 0 && (r.flags != 0 || est != r.at_ns))
+            || (r.flags & FLOW_FAILED != 0 && est != 0)
+            || (r.flags & FLOW_BYTES == 0 && (r.sent != 0 || r.received != 0))
+        {
+            return Err(DecodeError::Inconsistent);
+        }
+        Ok(r)
+    }
+}
+
+/// Kernel-private state. Only the connect record and observations are copied
+/// to userspace. The socket association can disappear on orphaning, but must
+/// never change to another socket, even at the same `struct sock` address.
+#[cfg(any(test, target_arch = "bpf"))]
+pub mod tracking {
+    use super::ConnectRecord;
+
+    // include/net/tcp_states.h
+    const ESTABLISHED: i32 = 1;
+    pub const SYN_SENT: i32 = 2;
+    const SYN_RECV: i32 = 3;
+    const FIN_WAIT1: i32 = 4;
+    const FIN_WAIT2: i32 = 5;
+    const TIME_WAIT: i32 = 6;
+    pub const CLOSE: i32 = 7;
+    const CLOSE_WAIT: i32 = 8;
+    const LAST_ACK: i32 = 9;
+    const CLOSING: i32 = 11;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Step {
+        Invalid,
+        Keep,
+        Established,
+        Closed,
+        Failed,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Tracked {
+        pub attempt: ConnectRecord,
+        pub established_ns: u64,
+        socket: u64,
+        state: i32,
+        reserved: u32,
+    }
+
+    impl Tracked {
+        #[inline(always)]
+        pub fn new(attempt: ConnectRecord, socket: u64) -> Self {
+            Self {
+                attempt,
+                established_ns: 0,
+                socket,
+                state: SYN_SENT,
+                reserved: 0,
+            }
+        }
+
+        #[inline(always)]
+        pub fn same_peer(&self, family: u16, port: u16, addr: [u8; 16]) -> bool {
+            self.attempt.family == family
+                && self.attempt.remote_port == port
+                && self.attempt.remote_addr == addr
+        }
+
+        #[inline(always)]
+        pub fn advance(&mut self, old: i32, new: i32, socket: u64, now: u64) -> Step {
+            if self.state != old
+                || (socket != 0 && socket != self.socket)
+                || now < self.attempt.ktime_boot_ns
+                || now < self.established_ns
+            {
+                return Step::Invalid;
+            }
+            self.socket = socket;
+            self.state = new;
+            match (old, new) {
+                (SYN_SENT, CLOSE) => Step::Failed,
+                (SYN_SENT | SYN_RECV, ESTABLISHED) if socket != 0 => {
+                    self.established_ns = now;
+                    Step::Established
+                }
+                (SYN_SENT, SYN_RECV)
+                | (SYN_RECV, FIN_WAIT1)
+                | (ESTABLISHED, FIN_WAIT1 | CLOSE_WAIT)
+                | (FIN_WAIT1, FIN_WAIT2 | CLOSING)
+                | (CLOSE_WAIT, LAST_ACK) => Step::Keep,
+                // Linux normally switches the original sock to CLOSE when
+                // handing off to a separate timewait socket. Never follow it.
+                (FIN_WAIT1 | FIN_WAIT2 | CLOSING, TIME_WAIT)
+                | (SYN_RECV | ESTABLISHED | FIN_WAIT1 | FIN_WAIT2, CLOSE)
+                | (CLOSE_WAIT | LAST_ACK | CLOSING, CLOSE) => Step::Closed,
+                _ => Step::Invalid,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,6 +341,120 @@ mod tests {
             tgid: 4242,
             pid: 4243,
             remote_addr,
+        }
+    }
+
+    fn attempt() -> ConnectRecord {
+        ConnectRecord {
+            start_boottime_ns: 10,
+            ktime_boot_ns: 20,
+            ..v4()
+        }
+    }
+
+    #[test]
+    fn flow_layout_keeps_the_attempt_and_distinguishes_zero_from_unknown() {
+        let open = FlowRecord {
+            attempt: attempt(),
+            at_ns: 30,
+            established_ns: 30,
+            ..FlowRecord::default()
+        };
+        let close = FlowRecord {
+            flags: FLOW_CLOSED,
+            at_ns: 40,
+            established_ns: 0,
+            ..open
+        };
+        let measured = FlowRecord {
+            flags: FLOW_CLOSED | FLOW_BYTES,
+            established_ns: 30,
+            received: u64::MAX,
+            ..close
+        };
+        let failed = FlowRecord {
+            flags: FLOW_CLOSED | FLOW_FAILED,
+            ..close
+        };
+        for r in [open, close, measured, failed] {
+            assert_eq!(FlowRecord::decode(&r.to_bytes()), Ok(r));
+        }
+        let b = measured.to_bytes();
+        assert_eq!(b[..48], attempt().to_bytes());
+        assert_eq!(b[48..56], 40u64.to_ne_bytes());
+        assert_eq!(b[56..64], 30u64.to_ne_bytes());
+        assert_eq!(b[64..72], [0; 8]);
+        assert_eq!(b[72..80], [255; 8]);
+        assert_eq!(b[80..84], 5u32.to_ne_bytes());
+        assert_eq!(b[84..], [0; 4]);
+    }
+
+    #[test]
+    fn rejects_partial_or_contradictory_flows() {
+        let mut close = FlowRecord {
+            attempt: attempt(),
+            at_ns: 40,
+            flags: FLOW_CLOSED,
+            ..FlowRecord::default()
+        };
+        let mut b = close.to_bytes();
+        for n in 0..b.len() {
+            assert_eq!(FlowRecord::decode(&b[..n]), Err(DecodeError::Size));
+        }
+        assert_eq!(FlowRecord::decode(&[0; 89]), Err(DecodeError::Size));
+        b[87] = 1;
+        assert_eq!(FlowRecord::decode(&b), Err(DecodeError::Inconsistent));
+        b[87] = 0;
+        b[0] ^= 1;
+        assert_eq!(FlowRecord::decode(&b), Err(DecodeError::Abi));
+        for (flags, established_ns, sent) in [
+            (0, 0, 0),
+            (0, 30, 0),
+            (FLOW_FAILED, 0, 0),
+            (FLOW_BYTES, 40, 0),
+            (FLOW_CLOSED | 8, 0, 0),
+            (FLOW_CLOSED | FLOW_FAILED, 30, 0),
+            (FLOW_CLOSED, 19, 0),
+            (FLOW_CLOSED, 41, 0),
+            (FLOW_CLOSED, 30, 1),
+        ] {
+            close.flags = flags;
+            close.established_ns = established_ns;
+            close.sent = sent;
+            let decoded = FlowRecord::decode(&close.to_bytes());
+            assert_eq!(decoded, Err(DecodeError::Inconsistent));
+        }
+    }
+
+    #[test]
+    fn outbound_tracker_checks_identity_state_and_terminal_paths() {
+        use tracking::{Step, Tracked};
+
+        let a = attempt();
+        let t = Tracked::new(a, 1);
+        assert!(t.same_peer(AF_INET, 443, a.remote_addr));
+        assert!(!t.same_peer(AF_INET6, 443, a.remote_addr));
+        assert!(!t.same_peer(AF_INET, 80, a.remote_addr));
+        assert!(!t.same_peer(AF_INET, 443, [0; 16]));
+        let invalid = [(3, 1, 1, 30), (2, 1, 2, 30), (2, 1, 1, 19), (2, 6, 1, 30)];
+        for (old, new, socket, now) in invalid {
+            let mut flow = t;
+            assert_eq!(flow.advance(old, new, socket, now), Step::Invalid);
+        }
+        let mut refused = t;
+        assert_eq!(refused.advance(2, 7, 1, 30), Step::Failed);
+        let mut simultaneous = t;
+        assert_eq!(simultaneous.advance(2, 3, 1, 30), Step::Keep);
+        assert_eq!(simultaneous.advance(3, 7, 1, 40), Step::Closed);
+        assert_eq!(simultaneous.established_ns, 0);
+        for (first, second, last) in [(4, 5, 7), (4, 5, 6), (4, 11, 6), (8, 9, 7)] {
+            let mut flow = t;
+            assert_eq!(flow.advance(2, 1, 1, 30), Step::Established);
+            assert_eq!(flow.advance(1, first, 1, 40), Step::Keep);
+            assert_eq!(flow.advance(first, second, 0, 50), Step::Keep);
+            assert_eq!(flow.advance(second, last, 0, 60), Step::Closed);
+            assert_eq!(flow.established_ns, 30);
+            assert_eq!(flow.attempt, a);
         }
     }
 

@@ -1,9 +1,9 @@
 # Rules and Settings screen fixtures
 
-Isolated browser only. This supplies `rules.list` and `config.show` replies
-through the shared fixture channel, exercising the real JavaScript readers and
-shell. It does not exercise the native bridge, CLI, access controls or live
-agent. Keep the **Fixture** label and use the [shared capture plan](../README.md).
+Isolated browser only. This supplies `rules.list`, `config.show` and
+`update.status` replies through the shared fixture channel, exercising the
+real JavaScript readers and shell, not the native bridge, CLI, access controls
+or live agent. Keep the **Fixture** label and use the [shared capture plan](../README.md).
 From the worktree root, supplement the existing fixture in a temporary copy
 before hashing the scripts. Never add the supplement to product assets.
 
@@ -36,6 +36,24 @@ pixels wide. Append `?case=NAME` to exercise the following cases:
   `rules-retry`: unsupported CLI, denial, and first-read denial followed by
   successful retry. Preferences should still work. `rules-slow`: switch routes
   during a read; late replies must not restore an old screen.
+
+## Saved update status
+
+Open Settings on a fresh `rules.html?case=NAME` per case. Wait for
+**Updates** to finish loading and run `await window.checkUpdateStatus()`.
+Check that no private detail, markup or “up to date” claim appears.
+
+- `update-fetch`: `update download failed`, availability unknown.
+- `update-activation`: `update installation failed; check installed version and service state`.
+  Expect **Last observed version** (0.1.0), not **Installed version**,
+  alongside the verified **Recorded manifest** (0.2.0). The other valid
+  cases use **Installed version**. `update-legacy` keeps the version values
+  but shows `update failed; details unavailable`.
+- `update-success`: matching versions, no update available. `update-never`:
+  no recorded check. Neither reports an error.
+- `update-invalid`, `update-no-manifest` and `update-no-time`: invalid replies.
+  `update-read-failure`: read unavailable. All four show a fixed unavailable
+  message instead of status fields and keep **Administrator commands**.
 
 ## Experimental pre-exec status
 

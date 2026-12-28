@@ -45,7 +45,7 @@ def status():
     for key in ('alerts.store_available', SENSOR + 'built_in', SENSOR + 'attached',
                 SENSOR + 'fork.attached', SENSOR + 'exit.attached'):
         require(counters[key] == 1, key)
-    require(counters['rules.loaded'] == 10, 'rules.loaded')
+    require(counters['rules.loaded'] == 13, 'rules.loaded')
     require(counters['rules.pack_refusals'] == 0, 'pack refused')
     return counters
 
@@ -60,7 +60,7 @@ def usage(pid):
 
 
 @contextmanager
-def daemon(version=10):
+def daemon(version=11):
     with tempfile.TemporaryDirectory(dir=os.getcwd()) as state, open('daemon.log', 'w') as log:
         Path('agent.toml').write_text(f'''[agent]
 state_dir = "{state}"
@@ -83,7 +83,7 @@ local_dir = "{Path.cwd()}/local"
             text = Path(log.name).read_text()
             digest = hashlib.sha256(PACK.read_bytes()).hexdigest()
             require(f'process sensor: exec-sensor object sha256 {sys.argv[2]}' in text, 'object')
-            require(f'pack default version {version} (manifest SHA-256 {digest}, 10 rules)' in text, 'pack')
+            require(f'pack default version {version} (manifest SHA-256 {digest}, 13 rules)' in text, 'pack')
             # The process view can still be a partial startup snapshot.
             while status()['tree.seed_pending']:
                 require(time.monotonic() < end, 'seed pending')
@@ -153,8 +153,14 @@ def measure(pid, mode, label, work):
 
 def scan():
     rows = [json.loads(line) for line in ctl('scan', 'zeros.sh').splitlines()]
-    summary = rows[-1]['body']
-    require(rows[-1]['type'] == 'scan' and summary['clean'] == 1 and
+    item, summary = rows
+    require(item['type'] == 'scan_file' and item['body']['outcome'] == 'clean' and
+            item['body']['ioc_check'] == item['body']['yara_check'] == 'checked', 'missing file verdict')
+    require(summary['type'] == 'scan', 'missing summary')
+    summary = summary['body']
+    require(summary['complete'] is True and summary['files'] == summary['clean'] == 1 and
+            summary['skipped'] == summary['timed_out'] == summary['matched'] == 0 and
+            summary['findings_queued'] == summary['findings_dropped'] == 0 and summary['stopped'] is None and
             int(summary['bytes']) == 32 << 20 and int(summary['ioc_hashes']) == 311 and
             int(summary['yara_rules']) == 67, 'incomplete scan or wrong content')
 
@@ -255,7 +261,7 @@ def pad_pack():
         name = f'fim/pad{i}.yaml'
         (PACK.parent / name).write_bytes(pad)
         extra += f'{sha} {len(pad)} {name}\n'
-    text = PACK.read_text().replace('#version: 10', '#version: 11')
+    text = PACK.read_text().replace('#version: 11', '#version: 12')
     first = next(line for line in text.splitlines() if line.endswith(' fim/sensitive.yaml'))
     PACK.write_text(text.replace(first, extra + first))
 
@@ -302,7 +308,7 @@ def main():
                 modes = modes[1:] + modes[:1]
     pad_pack()
     for mode in ('alone', 'refresh'):
-        with daemon(11) as pid:
+        with daemon(12) as pid:
             measure(pid, mode, 'padded', scan)
 
 

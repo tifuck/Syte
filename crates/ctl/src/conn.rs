@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use syte_common::limits::LINE_MAX_BYTES;
 use syte_common::{
     Decoded, ErrorBody, ErrorCode, LineError, LineSplitter, Request, RequestId, RequestLine,
-    Response, ResponseLine, SCHEMA_VERSION, SkipReason,
+    Response, ResponseLine, SCHEMA_VERSION,
 };
 
 use crate::output::escape;
@@ -89,12 +89,7 @@ impl Failure {
 /// A line from the agent: decoded, or well formed but not interpretable
 /// by this `ctl` (a newer line type or event kind, or an event or alert
 /// body that does not decode).
-pub enum Item {
-    /// A line for this request.
-    Message(ResponseLine),
-    /// A line skipped by the decoder, and why.
-    Skipped(SkipReason),
-}
+pub type Item = Decoded<ResponseLine>;
 
 /// A connection to the agent.
 pub struct Conn {
@@ -256,9 +251,7 @@ impl Conn {
                         let raw = raw.to_vec();
                         return check(message).map(|message| Some((raw, Item::Message(message))));
                     }
-                    Ok(Decoded::Skipped(skipped)) => {
-                        return Ok(Some((raw.to_vec(), Item::Skipped(skipped.reason))));
-                    }
+                    Ok(item @ Decoded::Skipped(_)) => return Ok(Some((raw.to_vec(), item))),
                     Err(e) => return Err(protocol(&e)),
                 }
             }

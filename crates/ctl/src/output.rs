@@ -285,22 +285,47 @@ pub fn allowlist_changed(changed: &AllowlistChanged) -> String {
     out
 }
 
-/// One `scan_file` line: the outcome, the path, then the reason of a
-/// skip or the rule ids that matched.
+fn reported(value: Option<impl ToString>) -> String {
+    value.map_or_else(|| "unknown".into(), |v| v.to_string())
+}
+
+/// An old agent could report `clean` after only hashing a file.
 pub fn scan_file(file: &ScanFile) -> String {
-    let detail = match &file.reason {
-        Some(reason) => format!("  ({reason})"),
-        None if file.matches.items().is_empty() => String::new(),
-        None => {
-            let ids: Vec<String> = file.matches.items().iter().map(text).collect();
-            format!("  {}", ids.join(", "))
-        }
+    let check = |value: &Option<syte_common::Ident>| reported(value.as_ref());
+    let ioc = check(&file.ioc_check);
+    let yara = check(&file.yara_check);
+    let verified = !file.path.is_truncated()
+        && !file.path.as_bytes().contains(&0)
+        && file.sha256.is_some()
+        && file.reason.is_none()
+        && !file.matches.is_truncated()
+        && matches!(
+            (ioc.as_str(), yara.as_str()),
+            ("checked", "checked" | "not_target" | "unavailable") | ("unavailable", "checked")
+        );
+    let outcome = match file.outcome.as_str() {
+        _ if !file.matches.items().is_empty() => "matched",
+        "clean" if !verified => "unverified",
+        other => other,
     };
-    format!(
-        "{:<10} {}{detail}\n",
-        file.outcome.as_str(),
-        text(&file.path)
-    )
+    let mut line = format!("{outcome:<10} {}", text(&file.path));
+    if let Some(reason) = &file.reason {
+        let _ = write!(line, "  ({reason})");
+    }
+    if !file.matches.items().is_empty() {
+        let ids: Vec<String> = file.matches.items().iter().map(text).collect();
+        let _ = write!(line, "  {}", ids.join(", "));
+    }
+    if file.matches.is_truncated() {
+        line.push_str(" (matches truncated)");
+    }
+    let digest = if file.sha256.is_some() {
+        "read"
+    } else {
+        "unknown"
+    };
+    let _ = writeln!(line, "\n  digest={digest} ioc={ioc} yara={yara}");
+    line
 }
 
 /// The `scan` summary.
@@ -308,7 +333,7 @@ pub fn scan_summary(summary: &ScanSummary) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{} entries: {} matched, {} clean, {} skipped, {} timed out; {} bytes read in {:.1} s",
+        "{} entries: {} matched, {} no match reported, {} skipped, {} timed out; {} bytes read in {:.1} s",
         summary.files,
         summary.matched,
         summary.clean,
@@ -322,6 +347,18 @@ pub fn scan_summary(summary: &ScanSummary) -> String {
         "content: {} IOC hashes, {} YARA rules (generation {})",
         summary.ioc_hashes, summary.yara_rules, summary.generation
     );
+    let _ = writeln!(
+        out,
+        "scan complete={}  findings: queued={} dropped={} (queued does not mean committed)",
+        reported(summary.complete),
+        reported(summary.findings_queued),
+        reported(summary.findings_dropped),
+    );
+    if summary.complete == Some(false) {
+        out.push_str(
+            "Overall scan incomplete. Per-file verdicts apply only to completed checks.\n",
+        );
+    }
     if let Some(why) = &summary.stopped {
         let _ = writeln!(
             out,
@@ -459,7 +496,71 @@ pub fn observations(sample: &ObservationSample) -> String {
         }
         let _ = writeln!(out, " inode={}", s.inode);
     }
+    recent_activity(&mut out, sample);
     out
+}
+
+fn recent_activity(out: &mut String, sample: &ObservationSample) {
+    out.push_str("Recent activity (independent of sampled holders; CLOCK_BOOTTIME ns)\n");
+    if let Some(flows) = &sample.tcp_flows {
+        let _ = writeln!(
+            out,
+            "TCP flows: {} (original connector; socket bytes at close, not wire totals)",
+            flows.items().len()
+        );
+        let number = |n: Option<u64>| n.map_or_else(|| "?".into(), |n| n.to_string());
+        for flow in flows.items() {
+            let state = if flow.failed {
+                "failed"
+            } else if flow.closed.is_some() {
+                "closed"
+            } else {
+                "establishment observed; close not observed"
+            };
+            let _ = writeln!(
+                out,
+                "  {state} connector={} remote={} started_ns={} established_ns={} closed_ns={} \
+                 sent_bytes={} received_bytes={}",
+                flow.process,
+                flow.remote,
+                flow.started.as_nanos(),
+                number(flow.established.map(|t| t.as_nanos())),
+                number(flow.closed.map(|t| t.as_nanos())),
+                number(flow.sent),
+                number(flow.received)
+            );
+        }
+    } else {
+        out.push_str("TCP flows: not reported\n");
+    }
+    if let Some(packets) = &sample.udp_activity {
+        let _ = writeln!(
+            out,
+            "UDP packets: {} (local observations only; no proof of delivery or response)",
+            packets.items().len()
+        );
+        for packet in packets.items() {
+            let _ = write!(
+                out,
+                "  {} local={} remote={} at_ns={} payload_bytes={}",
+                if packet.outbound {
+                    "outbound"
+                } else {
+                    "inbound"
+                },
+                packet.local,
+                packet.remote,
+                packet.at.as_nanos(),
+                packet.bytes
+            );
+            if let Some(query) = &packet.query {
+                let _ = write!(out, " dns_query={}", text(query));
+            }
+            out.push('\n');
+        }
+    } else {
+        out.push_str("UDP packets: not reported\n");
+    }
 }
 
 /// Only a successful preview gives a confirmation token. Only a reversible
@@ -722,10 +823,204 @@ fn session_losses(status: &Status) -> String {
     summary
 }
 
+fn coverage(status: &Status, prefix: &str, fields: &str) -> String {
+    if status.pipeline.is_truncated() {
+        return "unknown (incomplete counters)".into();
+    }
+    if !status
+        .pipeline
+        .items()
+        .iter()
+        .any(|c| c.name.as_str().starts_with(prefix))
+    {
+        return "not reported".into();
+    }
+    fields
+        .split_ascii_whitespace()
+        .map(|field| {
+            let value = counter(&status.pipeline, &format!("{prefix}{field}"));
+            match value {
+                Some(2..) if matches!(field, "available" | "active" | "enabled") => {
+                    format!("{field}=?")
+                }
+                Some(n) => format!("{field}={n}"),
+                None => format!("{field}=?"),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn udp_diagnostics(status: &Status, udp: &mut String) {
+    let pipeline = &status.pipeline;
+    let names = [
+        "network.udp.kernel_dropped",
+        "network.udp.recheck_discarded",
+        "network.udp.other_discarded",
+        "network.udp.stats_failed",
+    ];
+    if !pipeline
+        .items()
+        .iter()
+        .any(|c| names.contains(&c.name.as_str()))
+    {
+        return;
+    }
+    let current = status
+        .coverage
+        .as_ref()
+        .is_none_or(|report| counter(pipeline, "config.reloads") == Some(report.generation));
+    let [kernel, recheck, other, failed] = if current {
+        names.map(|name| counter(pipeline, name))
+    } else {
+        [None; 4]
+    };
+    let dropped = counter(pipeline, "network.udp.dropped");
+    let sources = match (kernel, recheck, other) {
+        (Some(k), Some(r), Some(o)) if Some(k.saturating_add(r).saturating_add(o)) == dropped => {
+            format!("kernel={k} address_recheck_discards={r} other_discards={o}")
+        }
+        _ => "unknown".into(),
+    };
+    let _ = write!(
+        udp,
+        "\n{:<16}{sources}\n{:<16}failed reads={} (not packets)",
+        "UDP drops",
+        "UDP stats",
+        reported(failed),
+    );
+}
+
+fn coverage_report(out: &mut String, status: &Status) {
+    let loaded = counter(&status.pipeline, "rules.loaded");
+    let counters = status.pipeline.items();
+    let name = "rules.active";
+    let active = match (loaded, counter(&status.pipeline, name)) {
+        // Empty sets omit the counter. A duplicate also reads as None.
+        (Some(0), None) if !counters.iter().any(|c| c.name.as_str() == name) => Some(0),
+        (Some(total), Some(n)) if n <= total => Some(n),
+        _ => None,
+    };
+    let _ = writeln!(
+        out,
+        "\nbehavior rules: report only; active={} overrides={} (see `rules list` for effective modes)",
+        reported(active),
+        reported(counter(&status.pipeline, "rules.overrides"))
+    );
+    out.push_str("  off is a rule default, not a collection switch; pre-exec arming is separate\n");
+    out.push_str("  live and download scans: checked counts digests, not detector verdicts\n");
+    let Some(report) = status.coverage.as_deref() else {
+        out.push_str(
+            "coverage unknown (not reported)\ndelivery unknown\nlast manual scan unknown\n",
+        );
+        return;
+    };
+    let _ = writeln!(
+        out,
+        "coverage  generation={} observed_uptime_ns={}",
+        report.generation, status.uptime_ns
+    );
+    let want = &report.requested;
+    let run = &report.running;
+    for (name, requested, running) in [
+        ("udp_monitor", want.udp_monitor, run.udp_monitor),
+        ("dns_queries", want.dns_queries, run.dns_queries),
+        ("scan_downloads", want.scan_downloads, run.scan_downloads),
+        (
+            "watch_user_persistence",
+            want.watch_user_persistence,
+            run.watch_user_persistence,
+        ),
+    ] {
+        let _ = writeln!(out, "  {name} requested={requested} running={running}");
+    }
+    if report.checks.is_truncated() {
+        out.push_str("  (coverage checks cut at their limit; incomplete)\n");
+    } else if report.checks.items().is_empty() {
+        out.push_str("  checks unknown\n");
+    }
+    for check in report.checks.items() {
+        let scope = if check.required { "core" } else { "optional" };
+        let success = match (check.name.as_str(), check.last_success_age_s) {
+            ("probes", _) => "startup probes; uptime bound",
+            ("delivery", _) | ("store", Some(_)) => "verified write",
+            ("last_scan", _) | ("scan_worker", Some(_)) => {
+                "complete manual scan in this generation"
+            }
+            ("observations", _) => "complete published process sample",
+            ("configuration", Some(_)) => "configuration published",
+            ("rule_pack", Some(_)) => "verified rule pack published",
+            ("ip_list_dates", Some(_)) => "loaded local IP list dates current at load",
+            ("detectors", Some(_)) => "one applicable detector ran this generation",
+            ("ioc_sha256", Some(_)) => "SHA-256 lookup this generation",
+            ("ioc_ip", Some(_)) => "IP lookup this generation",
+            ("yara", Some(_)) => "public YARA check this generation",
+            ("behavior_rules", Some(_)) => "behavior rule pass this generation",
+            ("first_seen", Some(_)) => "path lookup or write confirmed",
+            ("consumer", Some(_)) => "event processing completed",
+            ("process_tree", Some(_)) => "tree update confirmed",
+            ("process_exec" | "process_fork" | "process_exit", Some(_)) => {
+                "event admitted to queue"
+            }
+            ("tcp_connect", Some(_)) => "connect attempt queued; not network delivery",
+            ("tcp_flows", Some(_)) => "validated TCP transition",
+            ("udp_monitor", Some(_)) => "local addresses revalidated",
+            ("dns_queries", Some(_)) => "parsed local DNS query",
+            ("ld_so_preload" | "shell_startup", Some(_)) => "/etc watch root rechecked",
+            ("cron_d" | "profile_d" | "systemd_system", Some(_)) => "watch root rechecked",
+            ("scan_downloads", Some(_)) => "Downloads watch root rechecked; not a scan",
+            ("watch_user_persistence", Some(_)) => "persistence watch root rechecked",
+            ("exec_ioc_checks" | "live_file_checks", Some(_)) => {
+                "content check completed in this generation"
+            }
+            ("event_stream" | "alert_stream", Some(_)) => "stream line written; not client receipt",
+            _ => "this check, not event age",
+        };
+        let _ = writeln!(
+            out,
+            "  {scope} {} state={} reason={}\n    last_success_age_s={} ({success})",
+            check.name,
+            check.state,
+            check.reason,
+            reported(check.last_success_age_s),
+        );
+    }
+    if let Some(delivery) = &report.delivery {
+        let _ = writeln!(
+            out,
+            "delivery  degraded={} episodes={} losses={} retries={} last_write_age_s={} over_budget={}",
+            delivery.degraded,
+            delivery.episodes,
+            delivery.losses,
+            delivery.retries,
+            reported(delivery.last_write_age_s),
+            delivery.over_budget,
+        );
+    } else {
+        out.push_str("delivery unknown (not reported)\n");
+    }
+    out.push_str("  this agent run only; gaps across restarts unknown\n");
+    if let Some(summary) = &report.last_scan {
+        let _ = writeln!(out, "last manual scan  boot={}", summary.boot_id);
+        out.push_str(&scan_summary(summary));
+    } else {
+        out.push_str("last manual scan not reported\n");
+    }
+}
+
 /// The human-readable `status`.
 pub fn status(status: &Status) -> String {
     let mut out = String::new();
     let problems = status.health_problems();
+    let mut udp = coverage(
+        status,
+        "network.udp.",
+        "active sent received dropped invalid",
+    );
+    if let Some(pauses) = counter(&status.pipeline, "network.udp.pauses") {
+        let _ = write!(udp, " pauses={pauses}");
+    }
+    udp_diagnostics(status, &mut udp);
     let rows = [
         ("agent version", text(&status.agent_version)),
         ("schema version", status.schema_version.to_string()),
@@ -739,6 +1034,45 @@ pub fn status(status: &Status) -> String {
             ip_dates(status).unwrap_or_else(|| "unknown".into()),
         ),
         ("session losses", session_losses(status)),
+        (
+            "TCP flows",
+            coverage(
+                status,
+                "sensor.process.tcp.",
+                "available established closed failed missed lost invalid",
+            ),
+        ),
+        ("UDP packets", udp),
+        (
+            "DNS questions",
+            coverage(status, "network.dns.", "enabled queries"),
+        ),
+        (
+            "system watches",
+            coverage(
+                status,
+                "sensor.file.",
+                "shell_startup.watched profile_d.watched marks.failed lost.overflow roots.late",
+            ),
+        ),
+        (
+            "home watches",
+            coverage(
+                status,
+                "sensor.home.",
+                "downloads.watched persistence.watched homes.limited roots.missing \
+                 roots.unsupported passwd.failed roots.late roots.expired lost.overflow \
+                 records.rejected failed",
+            ),
+        ),
+        (
+            "live scans",
+            coverage(status, "alerts.live_", "checked missed saturated abandoned"),
+        ),
+        (
+            "download scans",
+            coverage(status, "alerts.download_", "checked missed saturated"),
+        ),
         ("uptime", uptime(status.uptime_ns)),
         (
             "health",
@@ -817,6 +1151,12 @@ pub fn status(status: &Status) -> String {
         {
             let _ = writeln!(out, "  {:<21}  {:>12}", c.name.as_str(), c.value);
         }
+        if health.content.as_ref().is_some_and(|c| c.is_truncated()) {
+            out.push_str("  (content counters cut at their limit)\n");
+        }
+        if health.ip_quality.as_ref().is_some_and(|c| c.is_truncated()) {
+            out.push_str("  (IP counters cut at their limit)\n");
+        }
     }
 
     let capabilities = status.capabilities.items();
@@ -851,6 +1191,7 @@ pub fn status(status: &Status) -> String {
             let _ = writeln!(out, "({list} list cut at its limit)");
         }
     }
+    coverage_report(&mut out, status);
     out
 }
 

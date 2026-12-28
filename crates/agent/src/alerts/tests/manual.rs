@@ -426,6 +426,68 @@ fn done(seq: u64) -> ClientRequest {
     }
 }
 
+fn guarded_suspension(worker: &mut Worker, tmp: &TempDir) -> (ClientRequest, File, File) {
+    let event = critical();
+    store(worker, &event);
+    worker.refresh_allowlist(wall(1));
+    let (revision, _) = review(worker, event.key(), false);
+    let request = intent(event.key(), ManualAction::Suspend, Some(revision));
+    let state = tmp.path().join("state");
+    let installer = File::open(&state).unwrap();
+    let lock = File::open(&state).unwrap();
+    lock.try_lock_shared().unwrap();
+    (request, installer, lock)
+}
+
+#[test]
+fn portable_guard_outlives_a_timed_out_intent_until_the_writer_cancels_it() {
+    let tmp = TempDir::new("manual-queued-guard");
+    let (_, client, receiver, _) = detached();
+    let (mut worker, _) = worker_with(&tmp, Arc::clone(&client.shared));
+    let (request, installer, lock) = guarded_suspension(&mut worker, &tmp);
+    let pending = client.with_manual_guard(lock).request(request).unwrap();
+    assert!(pending.wait(Duration::ZERO).is_none());
+    drop(pending);
+    let attempt = installer.try_lock();
+    assert!(matches!(attempt, Err(fs::TryLockError::WouldBlock)));
+    worker.run(receiver.try_recv().unwrap());
+    installer.try_lock().unwrap();
+    let rows = worker.store.list_action_audit(None, 2).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].outcome, "refused");
+}
+
+#[test]
+fn portable_guard_survives_a_late_finish_and_failed_reconciliation() {
+    let tmp = TempDir::new("manual-finish-guard");
+    let (_, client, receiver, _) = detached();
+    let (mut worker, _) = worker_with(&tmp, Arc::clone(&client.shared));
+    let (request, installer, lock) = guarded_suspension(&mut worker, &tmp);
+    let answer = ask_with_guard(&mut worker, request, Some(Arc::new(lock)));
+    let ClientAnswer::ManualRecord(Ok(seq)) = answer else {
+        panic!("pending suspension");
+    };
+    // Only the writer's flight owns the lock. The finish caller times out.
+    let pending = client.request(done(seq)).unwrap();
+    assert!(pending.wait(Duration::ZERO).is_none());
+    drop(pending);
+    let attempt = installer.try_lock();
+    assert!(matches!(attempt, Err(fs::TryLockError::WouldBlock)));
+    let empty = Store::open(&tmp.path().join("empty")).unwrap();
+    let original = std::mem::replace(&mut worker.store, empty);
+    worker.run(receiver.try_recv().unwrap());
+    worker.reconcile_manual();
+    let attempt = installer.try_lock();
+    assert!(matches!(attempt, Err(fs::TryLockError::WouldBlock)));
+    worker.store = original;
+    worker.reconcile_manual();
+    installer.try_lock().unwrap();
+    let rows = worker.store.list_action_audit(None, 2).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].outcome, "done");
+    assert!(worker.store.manual_receipt(seq).unwrap().is_some());
+}
+
 #[test]
 fn shutdown_waits_for_the_exact_owner_not_for_its_answer_to_drop() {
     let tmp = TempDir::new("manual-drain");

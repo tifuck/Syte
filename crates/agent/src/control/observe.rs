@@ -15,9 +15,10 @@
 //!   marked stale, and starts no second sample until that one ends.
 //! - Window: the whole published live list, which holds at most
 //!   [`OBSERVE_MAX_KEYS`] keys. When the longest answer (largest request
-//!   id and age) would not fit one response line, the sample keeps its first
-//!   processes with their sockets, counts one `limited` gap, and the next
-//!   window starts at the first process cut.
+//!   id and age) would not fit one response line, trim independent recent
+//!   network activity first. If still too large, keep the first processes
+//!   with their sockets, count one `limited` gap and start the next window
+//!   at the first process cut.
 //! - Shutdown or a missed deadline discards a sample (also when rechecked
 //!   under the lock at publication): the previous sample stays with its
 //!   own time, marked stale. Without one the answer is `unavailable`,
@@ -38,9 +39,12 @@ use syte_common::{
     BootId, List, MonoTime, NameText, ObservationGaps, ObservationSample, ObservedExecutable,
     ObservedProcess, ObservedSocket, ProcessKey, RequestId, Response, ResponseLine, Text,
 };
+use syte_sensor_linux::exec::ExecCounters;
 use syte_sensor_linux::procfs::{self, Observations, limits::OBSERVE_MAX_KEYS};
 
 use super::tap::Hub;
+use crate::daemon::datagrams::Datagrams;
+use crate::pipeline::CounterSource;
 
 mod packages;
 
@@ -75,7 +79,7 @@ pub enum Ticket {
         /// The running sample's deadline.
         until: Instant,
     },
-    /// The running sample missed its deadline: answer from
+    /// The worker ended or a refresh missed its deadline: answer from
     /// [`Observer::current`], marked stale, now.
     Late,
 }
@@ -84,6 +88,8 @@ pub enum Ticket {
 struct State {
     /// The latest published sample, with `age_ns` 0 and `stale` false.
     sample: Option<Arc<ObservationSample>>,
+    /// Publication time of the last complete sample, even across later gaps.
+    last_success: Option<Instant>,
     /// A refresh was asked for and the worker has not taken it yet.
     wanted: bool,
     running: bool,
@@ -101,6 +107,9 @@ struct State {
 pub struct Observer {
     hub: Arc<Hub>,
     proc_root: PathBuf,
+    exec: Option<Arc<ExecCounters>>,
+    udp: Option<Arc<Datagrams>>,
+    launched: bool,
     stop: AtomicBool,
     state: Mutex<State>,
     wake: Condvar,
@@ -110,17 +119,28 @@ impl Observer {
     /// A sampler over `proc_root` for the live list `hub` publishes, and
     /// its worker thread (named `observe`).
     pub fn start(hub: Arc<Hub>, proc_root: PathBuf) -> io::Result<(Arc<Self>, ObserverThread)> {
-        let observer = Arc::new(Self::new(hub, proc_root));
+        Self::start_with_sources(hub, proc_root, None, None)
+    }
+
+    pub(crate) fn start_with_sources(
+        hub: Arc<Hub>,
+        proc_root: PathBuf,
+        exec: Option<Arc<ExecCounters>>,
+        udp: Option<Arc<Datagrams>>,
+    ) -> io::Result<(Arc<Self>, ObserverThread)> {
+        let observer = Arc::new(Self {
+            exec,
+            udp,
+            launched: true,
+            ..Self::new(hub, proc_root)
+        });
         let worker = Arc::clone(&observer);
         let (ended_tx, ended) = mpsc::channel::<()>();
         let thread = thread::Builder::new()
             .name("observe".to_owned())
             .spawn(move || {
                 let _ended = ended_tx;
-                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.run()));
-                if run.is_err() {
-                    log::error!("observations: the sampler panicked; samples are unavailable");
-                }
+                worker.supervise(|| worker.run());
             })?;
         Ok((
             Arc::clone(&observer),
@@ -136,15 +156,45 @@ impl Observer {
         Self {
             hub,
             proc_root,
+            exec: None,
+            udp: None,
+            launched: false,
             stop: AtomicBool::new(false),
             state: Mutex::new(State::default()),
             wake: Condvar::new(),
         }
     }
 
+    fn supervise(&self, run: impl FnOnce()) {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+        self.stop.store(true, Ordering::Release);
+        self.hub.waker().wake();
+        if result.is_err() {
+            log::error!("observations: the sampler panicked; samples are unavailable");
+        }
+    }
+
+    /// Idle samplers need no heartbeat. A refresh is overdue at its shared
+    /// deadline even if the thread is still blocked in a kernel read.
+    pub(crate) fn healthy(&self) -> bool {
+        let state = lock(&self.state);
+        self.launched
+            && !self.stopped()
+            && (!state.running || state.started.is_some_and(|at| at.elapsed() < DEADLINE))
+    }
+
+    /// No sample is requested or cloned on a status read.
+    pub(crate) fn last_success_age_s(&self) -> Option<u32> {
+        let at = lock(&self.state).last_success?;
+        Some(u32::try_from(at.elapsed().as_secs()).unwrap_or(u32::MAX))
+    }
+
     /// Starts a refresh when one is due and none runs (module docs).
     pub fn request(&self, now: Instant) -> Ticket {
         let mut state = lock(&self.state);
+        if self.stopped() {
+            return Ticket::Late;
+        }
         if state.running {
             let until = state.started.unwrap_or(now) + DEADLINE;
             if now >= until {
@@ -168,9 +218,9 @@ impl Observer {
         }
     }
 
-    /// Whether a refresh finished after `ticket` was taken.
+    /// Whether a refresh finished or the worker ended after `ticket` was taken.
     pub fn finished_since(&self, ticket: u64) -> bool {
-        lock(&self.state).finished > ticket
+        self.stopped() || lock(&self.state).finished > ticket
     }
 
     /// The cached sample with its age now; `late` marks it stale (a
@@ -183,12 +233,13 @@ impl Observer {
         let mut sample = (*sample).clone();
         let now = crate::alerts::health_clock().0.as_nanos();
         sample.age_ns = now.saturating_sub(sample.observed_ns.as_nanos());
-        sample.stale = late || missed || Duration::from_nanos(sample.age_ns) > STALE_AFTER;
+        sample.stale =
+            late || missed || self.stopped() || Duration::from_nanos(sample.age_ns) > STALE_AFTER;
         Some(sample)
     }
 
     fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
+        self.stop.load(Ordering::Acquire)
     }
 
     fn run(&self) {
@@ -210,11 +261,15 @@ impl Observer {
             };
             let sampled = self.sample(start, deadline);
             let mut state = lock(&self.state);
-            let sampled = sampled.filter(|_| !self.stopped() && Instant::now() < deadline);
+            let now = Instant::now();
+            let sampled = sampled.filter(|_| !self.stopped() && now < deadline);
             state.running = false;
             state.finished += 1;
             state.missed = sampled.is_none();
             if let Some((sample, next)) = sampled {
+                if !sample.incomplete {
+                    state.last_success = Some(now);
+                }
                 state.sample = Some(Arc::new(sample));
                 state.next = next;
             }
@@ -265,6 +320,18 @@ impl Observer {
             (keys.len(), window.len()),
             partial,
         );
+        // Independent histories also cover lifetimes outside this holder window.
+        sample.tcp_flows = self.exec.as_ref().and_then(|stats| {
+            (stats.flow_counts()[0] == 1).then(|| List::from_items(stats.recent_flows()))
+        });
+        sample.udp_activity = self.udp.as_ref().and_then(|stats| {
+            let mut gauges = Vec::new();
+            stats.counters(&mut gauges);
+            gauges
+                .iter()
+                .any(|c| c.name.as_str() == "network.udp.active" && c.value == 1)
+                .then(|| List::from_items(stats.recent()))
+        });
         let next = fit(&mut sample)
             .and_then(|cut| window.iter().position(|&key| key == cut))
             .map_or(next, |cut| (start + cut) % keys.len().max(1));
@@ -312,34 +379,102 @@ fn first(sample: &ObservationSample, n: usize) -> ObservationSample {
             .filter(|s| kept.contains(&s.owner))
             .cloned()
             .collect(),
+        tcp_flows: sample.tcp_flows.clone(),
+        udp_activity: sample.udp_activity.clone(),
         gaps: sample.gaps,
         socket_gaps: sample.socket_gaps,
     }
 }
 
-/// Cuts processes from the end of `sample`, with their sockets, until its
-/// longest answer fits one line (module docs). Returns the first process
-/// cut, `None` if it already fit.
+/// Fit holders first, then use any remaining space for the newest entries
+/// of each independent history. Only a process cut rotates the window.
 fn fit(sample: &mut ObservationSample) -> Option<ProcessKey> {
     if fits(sample) {
         return None;
     }
-    // Include the limit in each size check: the count can gain a digit.
-    sample.gaps.limited = sample.gaps.limited.saturating_add(1);
     sample.incomplete = true;
-    // Without processes it fits: the other values are bounded far below.
-    let (mut kept, mut over) = (0, sample.processes.items().len());
+    let tcp = sample.tcp_flows.take();
+    let udp = sample.udp_activity.take();
+    if tcp.is_none() && udp.is_none() {
+        return fit_holders(sample);
+    }
+    let cut = if fits(sample) {
+        None
+    } else {
+        fit_holders(sample)
+    };
+    let (tcp, udp) = (tcp.as_ref(), udp.as_ref());
+    // Prefer balanced prefixes. If even one pair is too large, try each alone.
+    let choices = [(tcp, udp), (tcp, None), (None, udp)];
+    for (attempt, (flows, packets)) in choices.into_iter().enumerate() {
+        let max = flows
+            .map_or(0, |l| l.items().len())
+            .max(packets.map_or(0, |l| l.items().len()));
+        if attempt != 0 && max == 0 {
+            continue;
+        }
+        let keep = |sample: &mut ObservationSample, n| {
+            sample.tcp_flows = recent_prefix(flows, n);
+            sample.udp_activity = recent_prefix(packets, n);
+        };
+        keep(sample, 1);
+        if fits(sample) {
+            let extra = fitting_prefix(max.max(1), |n| {
+                keep(sample, n + 1);
+                fits(sample)
+            });
+            keep(sample, extra + 1);
+            break;
+        }
+        keep(sample, 0);
+        if tcp.is_none() || udp.is_none() {
+            break;
+        }
+    }
+    cut
+}
+
+fn fit_holders(sample: &mut ObservationSample) -> Option<ProcessKey> {
+    // Include the limit in each size check: the count can gain a digit.
+    let count = sample.processes.items().len();
+    if count > 1 {
+        sample.gaps.limited = sample.gaps.limited.saturating_add(1);
+    }
+    let kept = fitting_prefix(count, |n| fits(&first(sample, n)));
+    let cut = sample.processes.items().get(kept.max(1)).map(|p| p.key);
+    *sample = first(sample, kept.max(1));
+    if kept == 0 {
+        // One holder can own the entire socket budget. Keep the process
+        // and trim its sockets rather than rotating back to it forever.
+        sample.socket_gaps.limited = sample.socket_gaps.limited.saturating_add(1);
+        let sockets = std::mem::take(&mut sample.sockets);
+        let prefix = |n| sockets.items().iter().take(n).cloned().collect();
+        let n = fitting_prefix(sockets.items().len(), |n| {
+            sample.sockets = prefix(n);
+            fits(sample)
+        });
+        sample.sockets = prefix(n);
+    }
+    cut
+}
+
+/// Zero fits; `over` is excluded (too large or past the last entry).
+fn fitting_prefix(mut over: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
+    let mut kept = 0;
     while over - kept > 1 {
         let mid = kept + (over - kept) / 2;
-        if fits(&first(sample, mid)) {
+        if fits(mid) {
             kept = mid;
         } else {
             over = mid;
         }
     }
-    let cut = sample.processes.items().get(kept).map(|p| p.key);
-    *sample = first(sample, kept);
-    cut
+    kept
+}
+
+fn recent_prefix<T: Clone>(list: Option<&List<T, 64>>, n: usize) -> Option<List<T, 64>> {
+    list.filter(|_| n != 0)
+        .map(|list| list.items().iter().take(n).cloned().collect())
 }
 
 fn gaps(g: procfs::ObservationGaps) -> ObservationGaps {
@@ -432,6 +567,8 @@ fn body(
         offered: u32::try_from(offered).unwrap_or(u32::MAX),
         processes,
         sockets,
+        tcp_flows: None,
+        udp_activity: None,
         gaps: gaps(found.gaps),
         socket_gaps: gaps(found.socket_gaps),
     }
@@ -452,7 +589,7 @@ impl ObserverThread {
     pub fn shutdown(self, deadline: Instant) -> bool {
         {
             let _state = lock(&self.observer.state);
-            self.observer.stop.store(true, Ordering::Relaxed);
+            self.observer.stop.store(true, Ordering::Release);
             self.observer.wake.notify_all();
         }
         let left = deadline.saturating_duration_since(Instant::now());

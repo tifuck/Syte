@@ -4,7 +4,8 @@
 # 64-bit little-endian relocatable BPF ELF; the programs sched_process_exec,
 # sched_process_fork, sched_process_exit and inet_sock_set_state in their
 # sections; the maps EXEC_RECORDS, EXEC_RECORD_DROPS, LIFECYCLE_COUNTS,
-# CONNECT_COUNTS and EXEC_SCRATCH with their types; the license; BTF; and CO-RE relocation records in .BTF.ext.
+# CONNECT_COUNTS, FLOW_EVENTS, FLOW_COUNTS, FLOW_STATE and EXEC_SCRATCH with
+# their types; the license; BTF; and CO-RE relocation records in .BTF.ext.
 # Which fields each program relocates is ebpf-build.sh's listing check.
 #
 # Usage: sh scripts/ebpf-object-check.sh <exec-sensor object>
@@ -26,11 +27,14 @@ sched_process_exit:tracepoint/sched/sched_process_exit
 inet_sock_set_state:raw_tp/inet_sock_set_state"
 # The map name, type, key size and value size (- for any). aya's legacy map
 # definition: seven little-endian u32 (type, key size, value size, max
-# entries, flags, id, pinning). Types: 27 ring buffer, 6 per-CPU array.
+# entries, flags, id, pinning). Types: 27 ring buffer, 6 per-CPU array, 9 LRU hash.
 MAPS="EXEC_RECORDS:27:0:0
 EXEC_RECORD_DROPS:6:4:8
 LIFECYCLE_COUNTS:6:4:8
 CONNECT_COUNTS:6:4:8
+FLOW_EVENTS:27:0:0
+FLOW_COUNTS:6:4:8
+FLOW_STATE:9:8:72
 EXEC_SCRATCH:6:4:-"
 LICENSE='Dual MIT/GPL'
 
@@ -110,6 +114,15 @@ for map in $MAPS; do
 	if [ "${1-}" != "$type" ] || [ "${2-}" != "$key" ] ||
 		{ [ "$value" != - ] && [ "${3-}" != "$value" ]; }; then
 		fail "map $name: type ${1-?} key ${2-?} value ${3-?}, expected $type $key $value"
+	fi
+	case $name in
+	FLOW_EVENTS) max=1048576 flags=0 ;;
+	FLOW_COUNTS) max=3 flags=0 ;;
+	FLOW_STATE) max=16384 flags=16 ;; # BPF_F_WRONLY: no userspace reads
+	*) continue ;;
+	esac
+	if [ "${4-}" != "$max" ] || [ "${5-}" != "$flags" ] || [ "${7-}" != 0 ]; then
+		fail "map $name: expected max $max flags $flags and no pinning"
 	fi
 done
 

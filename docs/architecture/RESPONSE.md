@@ -1,7 +1,10 @@
 # Response
 
-**Audit is the default. Rules never act.** A match records an alert; it
-cannot submit a response. Setting `response.mode = "protect"` permits
+**Audit is the default. Rules never act.** A match can raise or update an
+alert, subject to suppression, deduplication, queue limits and store
+availability. It cannot submit a response. `off` disables behavior rules
+that inherit the global mode, not explicit mode overrides, sensors, content
+checks or health reporting. Setting `response.mode = "protect"` permits
 local root to confirm an eligible **manual** forward action. It never
 runs one or enables automatic rule actions. The [pre-exec experiment](#experimental-pre-exec-denial)
 requires a separate build and explicit list selection.
@@ -17,26 +20,41 @@ See [ADR-0006](../decisions/0006-enforcement-off-by-default.md) and the
    the agent. Linux `SO_PEERPIDFD` must return a live handle matching the
    original socket peer. Only x86_64 and aarch64 are supported; there is
    no fallback to opening a numeric PID. Both parties must be in the
-   initial PID and time namespaces. Admin-group membership and desktop
-   access do not authorize `respond`.
-2. Root selects an alert and action, never a PID, path or address. Without
+   initial PID and time namespaces. The agent also requires the initial
+   user namespace, root privileges, the control socket and the alert store.
+   Admin-group membership and desktop access do not authorize `respond`.
+2. The [portable upgrade interlock](UPDATES.md#transactional-upgrade)
+   applies to each preview and apply, including recovery. Before reading
+   evidence or receipts, the worker takes a nonblocking shared `flock` on
+   the agent-owned `0700` state directory. Aliases of the same inode share
+   the lock. It then checks `/var/lib/syte.portable-old` without following
+   the final link. If locking fails, the directory is unsafe or the worker
+   cannot confirm the backup path is absent (even a dangling symlink
+   counts), it returns `unavailable` before audit or effect. A matching
+   apply token is consumed even then.
+3. Root selects an alert and action, never a PID, path or address. Without
    `--apply` the worker checks evidence and live state and audits the
    request without changing the target. Only `simulated` gives a usable
    preview. Review its entire summary, including every process in a tree.
-3. Repeat the same request with `--apply <agent-boot>/<preview-seq>`
+4. Repeat the same request with `--apply <agent-boot>/<preview-seq>`
    before 60 seconds elapse, **including system suspend** (`CLOCK_BOOTTIME`).
    The worker keeps at most 32 previews in memory, oldest evicted first.
    It consumes a matching token before rechecking arguments, configuration
    generation, forward alert revision and exact target. Restart, expiry,
    eviction or a changed selection requires a fresh review. A preview is
    not a reservation or a guarantee of success.
-4. The store owner rechecks forward revision, acknowledgement and
+5. The store owner rechecks forward revision, acknowledgement and
    exemptions when recording a preview and again before writing a
    `pending` intent. Without a confirmed intent the worker cannot proceed.
    It checks the client, generation, deadline and live target again. No
-   store lock spans the effect. A late
-   disconnect or policy change cannot recall an operation already underway.
-   The worker then asks the store to finalize that sequence.
+   SQLite transaction spans the effect. A late disconnect or policy change
+   cannot recall an operation already underway. The worker then asks the
+   store to finalize that sequence.
+
+Each request holds the directory lock separately; a preview does not reserve
+it for apply. Queued store requests share the lock even after a timeout.
+The store retains it for a pending manual intent through delayed finalization
+and reconciliation. Ordinary status reads do not take this lock.
 
 ## Forward eligibility
 
@@ -46,20 +64,35 @@ See [ADR-0006](../decisions/0006-enforcement-off-by-default.md) and the
   high confidence; `kill` and `kill-tree` require **high** confidence.
   Require behavior or malware category, a complete non-agent rule ID and
   nonempty, untruncated references to earlier events of this boot. Health,
-  anomaly and passive scan results are not sufficient.
-- The worker checks stored exemptions, including for critical alerts.
-  An unreadable, invalid or oversized allowlist blocks action. **Any**
-  live entry prevents a forward tree action: descendants lack independent
-  evidence to rule out an exemption.
+  anomaly and integrity alerts do not qualify. Passive scan findings
+  have no triggering event, so they cannot supply a forward target, even
+  for quarantine. Live exec and file checks can cite a triggering event,
+  but a home download notification has no actor and its user-owned file
+  is outside the vault's allowed paths.
+- The store owner checks [exemptions](ALLOWLISTS.md#5-where-the-check-runs)
+  even for critical alerts. A match on one file suffices. Missing evidence
+  can prevent approval; an unreadable, oversized or partially validated set
+  blocks forward requests. **Any** live entry prevents a forward tree action:
+  descendants lack independent evidence to rule out an exemption.
 - One request at a time. The worker checks a rolling budget of five
   forward execution attempts per 60 seconds. A preview spends no attempt.
   Only forward apply requires the configured global mode `protect`.
 
+An available command does not imply an eligible alert. The bundled behavior
+rules, SHA-256 list and YARA alerts supply at most medium confidence, so
+none alone authorizes `kill` or `kill-tree`. A severity override does not
+change confidence. See [live coverage](../status/README.md#experimental-manual-response).
+
 ## Process actions
 
 `kill` and `suspend` select the alert subject, never a secondary target.
-A key-only subject needs a matching final process snapshot in a complete
-chain. A known root subject, container or login IP disqualifies it.
+The subject's executable device and inode must come from its snapshot or,
+for a key-only subject, a matching final snapshot in a complete chain.
+A known root subject, container or login IP disqualifies it. The live guard
+rejects a `/proc/<pid>/exe` link ending in ` (deleted)`. This excludes an
+unchanged memfd or deleted executable cited by `LNX-C2-0003`, even when
+the process key and executable ID still match.
+
 `kill-tree` walks live descendants, at most 32 tasks including the root.
 `suspend-tree` also checks descendants but refuses a tree with more than
 one member. `resume` refuses multi-member receipts, including older ones:
@@ -123,18 +156,22 @@ name. The inode retains ownership and data; ctime changes. There is no
 cross-filesystem copy, automatic exemption or deletion. A failed move or
 sync can require inspection of both locations.
 
-After the executor reports `done`, the worker requests audit finalization
+After a `done` restore, the worker requests audit finalization
 and a best-effort single-file rescan by path, identity and SHA-256. A lost
 finalization acknowledgement leaves the outcome unconfirmed but does not
 prevent scheduling. The scanner must be idle with no outstanding CLI
-result. Scheduling is not a verdict. If unavailable or incomplete, check
-the file manually.
+result. The [scan](../../crates/ctl/README.md#scan) skips files over **32 MiB**,
+even though the vault accepts up to 64 MiB. Scheduling returns no verdict;
+neither scheduling nor silence proves coverage. Check the file independently.
 
 ## IP block and firewall coexistence
 
-`block-ip` needs one contributing event and one outbound TCP connection
-with a public remote address, not a sequence or arbitrary IP. The subject
-must still match its lifetime key in the host network namespace, including
+`block-ip` needs one contributing event and one outbound TCP **attempt**
+with a public remote address. `net.connect` does not establish success.
+Multi-event sequences cannot qualify, even with only one peer. The bundled
+single-event `LNX-C2-0001` needs an IP list; the pack supplies none.
+Socket samples and flow history are not targets. The subject must still
+match its lifetime key in the host network namespace, including
 immediately before the block transaction. Guards check operator lineage,
 login addresses, port 22 and existing TCP or UDP sockets involving that
 address. The block also needs trusted iproute2 `ip` JSON and procfs data
@@ -170,8 +207,14 @@ flag and alert reference, not operator identity, target, guard detail or
 receipt linkage. The desktop reads the same history, not current state.
 **Pending means intent, not success.** If a reply is lost or the result is
 uncertain, inspect history and actual state before deciding what to do.
-Never replay automatically. Recovery needs an unclaimed, unretired
-original and independent target checks:
+Never replay automatically.
+
+If the store worker cannot finalize a manual audit record, it blocks **all
+new manual intents** until it records the outcome. This includes `--apply`
+for recovery, even if the preview succeeds. The worker retries only the
+same audit update, never the effect.
+
+Recovery needs an unclaimed, unretired original and independent target checks:
 
 - `resume`: only a `done` suspension, never `pending` or `failed`.
 - `restore`: `done` or `pending` quarantine with matching vault proof.
@@ -211,19 +254,19 @@ other checks fixed. These are expected decisions, not live operations.
 
 ## Experimental pre-exec denial
 
-**Lab-tested only, not validated for general use.** Use synthetic fixtures
-in isolated disposable guests only.
+**Lab only.** Use synthetic fixtures in isolated disposable guests.
+See [coverage and limits](../status/README.md#experimental-pre-exec-denial-lab-only).
 No configuration can enable exec permission marks in a stock agent.
 The non-default `syte-agent` feature `preexec-lab` implements a narrow
 subset of [ADR-0013](../decisions/0013-pre-exec-cache-miss-policy.md): deny one
 known-bad file open for execution. This is neither `respond` nor a rule
 executor. It never signals a process, moves a file or blocks an address.
 
-**Release blocker for pre-exec: Linux can deny an exec without a Syte
-decision or audit.** If creating the event descriptor or copying the event
-fails, the kernel can deny that exec before `read` returns. Closing the
-group releases outstanding execs but cannot undo that denial. The guards
-and timeout below apply only to [delivered events](LINUX-SENSORS.md#file-sensor).
+**Linux can deny an exec without a Syte decision or audit.** If creating
+the event descriptor or copying the event fails, the kernel can deny that
+exec before `read` returns. Closing the group releases outstanding execs
+but cannot undo that denial. The guards and timeout below apply only to
+[delivered events](LINUX-SENSORS.md#file-sensor).
 
 ### Arming and opt-out
 
@@ -234,13 +277,21 @@ and timeout below apply only to [delivered events](LINUX-SENSORS.md#file-sensor)
   loaded, verified pack, no compilation errors and no skipped local rules
   or IOC content. See [keys and defaults](OVERVIEW.md#configuration).
 - Require real and effective root, initial user, PID and time namespaces,
-  PID 1's mount namespace and working fanotify permission support. Startup
-  and reload require the process seed and healthy sensors, consumer and
-  store, including no reported write, update or allowlist load/validation
-  failures. Check live exec, fork, exit and TCP hooks and all three
-  persistence watches. Startup allows up to one second for sensor attachment.
-  If coverage arrives late, a successful reload is required; the agent does
-  not arm automatically. Only a live [permission group](LINUX-SENSORS.md#file-sensor)
+  PID 1's mount namespace and working fanotify permission support. The
+  process seed source must be present, not necessarily finished. At startup
+  and reload, all registered sensors must be running, the consumer and alert
+  service must not report failure, and `alerts.store_failed`,
+  `alerts.update_failed`, `alerts.allowlist_invalid` and
+  `alerts.allowlist_load_failed` must be zero. The invalid-row count is a
+  gauge. The other three accumulate within an agent run, so earlier failures
+  can prevent rearming even after a successful reload.
+- Require `sensor.process.built_in`, live exec, fork, exit and TCP connect
+  gauges and the original `sensor.file.` gauges `ld_so_preload.watched`,
+  `cron_d.watched` and `systemd_system.watched` at 1. There is no separate
+  gauge requirement for shell startup, `profile.d` or home watches. These
+  are arming checks, not continuous proof of coverage or lossless delivery.
+  Startup allows up to one second for attachment. If coverage arrives late,
+  the agent does not arm automatically. Only a live [permission group](LINUX-SENSORS.md#file-sensor)
   indicates arming. Service readiness does not prove coverage.
 - Empty `pre_exec_list` (default) disables the experiment even in `protect`.
   `audit`, `off` and a zero timeout install no permission mark.
@@ -249,7 +300,7 @@ and timeout below apply only to [delivered events](LINUX-SENSORS.md#file-sensor)
   proves the old group closed. After confirmed disarm, a refused reload
   keeps the previous policy for reporting but leaves pre-exec unarmed.
   A managed policy edit that fails before reload also leaves it unarmed,
-  as does any event read error, including `EAGAIN` after readiness.
+  as does any event read or reply error, including `EAGAIN` after readiness.
   A later successful reload is required to rearm, subject to all checks.
   Check `preexec.armed` in [live status](../../crates/ctl/README.md#rules-and-running-settings).
 

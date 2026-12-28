@@ -1,21 +1,21 @@
-//! The file sensor's first slice (P2.1.1): a fanotify notification group on
-//! `/etc/ld.so.preload` and the direct children of `/etc/cron.d` and
-//! `/etc/systemd/system`. It only observes: the group's class has no
+//! Fanotify notifications for exact names in `/etc` (preload, crontab and
+//! shell startup) and direct children of `/etc/cron.d`, `/etc/profile.d`
+//! and `/etc/systemd/system`. It only observes: the group's class has no
 //! permission events, so it never holds a file operation up.
 //!
 //! # Watches
 //!
-//! Inode marks on the two directories (the roots) and, to notice when a
-//! root is created, removed or replaced, on their parents `/etc` and
-//! `/etc/systemd`. The `/etc` mark also covers the exact preload name,
-//! even when absent. Each directory is opened from its parent's descriptor
-//! without following symlinks. A directory's identity is its filesystem id
-//! and file handle; an event is matched to a directory by that identity
-//! only, never by a path read afterwards. A record of any other directory
-//! is counted (`records.unmatched`) and dropped.
+//! Inode marks on the roots and, to notice when a root is created, removed
+//! or replaced, on their parents `/etc` and `/etc/systemd`. The `/etc` mark
+//! also covers the exact names, even when absent. Each directory is opened
+//! from its parent's descriptor without following symlinks. A directory's
+//! identity is its filesystem id and file handle; an event is matched to a
+//! directory by that identity only, never by a path read afterwards. A
+//! record of any other directory is counted (`records.unmatched`) and dropped.
 //!
 //! A change of a root's name in its parent, or a kernel queue overflow,
-//! resolves all four directories again. A root marked that late may hold
+//! resolves all directories again. A periodic check also recovers a lost
+//! `/etc` mark, which has no watched parent. A root marked late may hold
 //! entries nobody reported: `roots.late` counts it, no event is made up.
 //!
 //! # Events
@@ -30,14 +30,14 @@
 //!   name. The kernel merges changes of one entry into one record; its
 //!   events come in that order. `records.order_unknown` counts records with
 //!   both an appearance and a removal, whose real order is not known.
-//! - Rename onto a name in a root: `file.rename_to`, when the source is in
+//! - Rename into cron.d or systemd/system: `file.rename_to` for a source in
 //!   a watched directory (a parent included). From elsewhere the source is
 //!   not known, so it is `file.create` of the destination, counted in
 //!   `renames.source_unknown`.
-//! - Rename onto `/etc/ld.so.preload`: only a source in scope can be
-//!   included. Other sources give `file.create` and `renames.source_unknown`.
-//! - Rename out of a root or away from the preload name: `file.delete`
-//!   of the old name.
+//! - Rename onto an exact name or into profile.d: only a source in scope can
+//!   be included. Other sources give `file.create` and `renames.source_unknown`.
+//! - Rename out of scope or away from an exact name: `file.delete` of the
+//!   old name.
 //! - Kernels without `FAN_RENAME` (before 5.17, unless backported) report
 //!   the two ends separately and nothing safely joins them: `file.delete`
 //!   and `file.create` (`rename_pairs` 0).
@@ -46,9 +46,9 @@
 //!
 //! Writes through `mmap` or another hard link's directory, files still
 //! open for writing, a filesystem mounted over a watched directory, and a
-//! replaced `/etc`.
+//! replaced `/etc` until rechecked.
 //!
-//! If `/etc/ld.so.preload` is a symlink, the entry watch does not
+//! If an exact name is a symlink, the entry watch does not
 //! report writes to its target elsewhere.
 
 mod attribution;
@@ -59,17 +59,18 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{CWD, Mode, OFlags, fstatvfs, openat};
 use rustix::io::Errno;
 use syte_common::{
     Counter, EventKind, EventPayload, FileEvent, FileRename, Ident, MessageText, PathText, Sensor,
-    SensorContext, SensorError, SensorEvent,
+    SensorContext, SensorError, SensorEvent, WatchAges,
 };
 use syte_engine::alert::AgentAlert;
 
-use crate::alerts::health_clock;
+use crate::alerts::{boot_ns, health_clock};
 use crate::pipeline::{CounterSource, PipelineStats};
 use crate::runner::MAX_POLL_TIMEOUT;
 
@@ -101,9 +102,14 @@ struct Spec {
     root: Option<&'static str>,
 }
 
-const ETC: usize = 0;
+const RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 
-const SPECS: [Spec; 4] = [
+const ETC: usize = 0;
+const CRON: usize = 2;
+const SYSTEM: usize = 3;
+const PROFILE_D: usize = 4;
+
+const SPECS: [Spec; 5] = [
     Spec {
         path: "/etc",
         name: "etc",
@@ -127,6 +133,12 @@ const SPECS: [Spec; 4] = [
         name: "system",
         parent: Some(1),
         root: Some("systemd_system.watched"),
+    },
+    Spec {
+        path: "/etc/profile.d",
+        name: "profile.d",
+        parent: Some(ETC),
+        root: Some("profile_d.watched"),
     },
 ];
 
@@ -186,6 +198,8 @@ struct Record<'a> {
     /// Lookup key only. Parsing bytes never grants ownership.
     pidfd: Option<i32>,
     target: Option<Fid<'a>>,
+    /// The directory itself, never a child name for lookup.
+    directory_self: Option<Fid<'a>>,
     entry: Option<Entry<'a>>,
     /// The source of a `FAN_RENAME`.
     old: Option<Entry<'a>>,
@@ -287,7 +301,7 @@ fn collect_pidfds(
 fn parse_record(record: &[u8]) -> Option<Record<'_>> {
     let mut fields = record.get(8..)?;
     let mask = u64::from_ne_bytes(take(&mut fields)?);
-    let _fd = i32::from_ne_bytes(take(&mut fields)?);
+    let event_fd = i32::from_ne_bytes(take(&mut fields)?);
     let pid = i32::from_ne_bytes(take(&mut fields)?);
     let mut infos = infos(record)?;
     let mut parsed = Record {
@@ -295,20 +309,23 @@ fn parse_record(record: &[u8]) -> Option<Record<'_>> {
         pid,
         pidfd: None,
         target: None,
+        directory_self: None,
         entry: None,
         old: None,
         new: None,
     };
+    let mut non_pidfd_infos = 0;
     while !infos.is_empty() {
         let (kind, mut body) = take_info(&mut infos)?;
-        let slot = match kind {
-            libc::FAN_EVENT_INFO_TYPE_PIDFD => {
-                let fd = i32::from_ne_bytes(body.try_into().ok()?);
-                if parsed.pidfd.replace(fd).is_some() {
-                    return None;
-                }
-                continue;
+        if kind == libc::FAN_EVENT_INFO_TYPE_PIDFD {
+            let fd = i32::from_ne_bytes(body.try_into().ok()?);
+            if parsed.pidfd.replace(fd).is_some() {
+                return None;
             }
+            continue;
+        }
+        non_pidfd_infos += 1;
+        let slot = match kind {
             libc::FAN_EVENT_INFO_TYPE_FID => {
                 if parsed.target.replace(parse_fid(&mut body)?).is_some() {
                     return None;
@@ -320,9 +337,29 @@ fn parse_record(record: &[u8]) -> Option<Record<'_>> {
             libc::FAN_EVENT_INFO_TYPE_NEW_DFID_NAME => &mut parsed.new,
             _ => continue,
         };
-        if slot.replace(parse_entry(body)?).is_some() {
+        let fid = parse_fid(&mut body)?;
+        // FAN_REPORT_NAME supplies a NUL-terminated, four-byte-padded dot
+        // for the directory itself. Only ATTRIB can do this on our marks.
+        if kind == libc::FAN_EVENT_INFO_TYPE_DFID_NAME
+            && mask == (libc::FAN_ONDIR | libc::FAN_ATTRIB)
+            && body == b".\0\0\0"
+            && !fid.handle.is_empty()
+        {
+            parsed.directory_self = Some(fid);
+            continue;
+        }
+        if slot.replace(parse_entry(fid, body)?).is_some() {
             return None;
         }
+    }
+    // A self notification has no separate target or other name. Check
+    // after parsing every field: the optional PIDFD can come first or last.
+    if parsed.directory_self.is_some()
+        && (non_pidfd_infos != 1
+            || event_fd != libc::FAN_NOFD
+            || parsed.pidfd.is_some_and(|fd| fd < libc::FAN_EPIDFD))
+    {
+        return None;
     }
     Some(parsed)
 }
@@ -343,8 +380,7 @@ fn parse_fid<'a>(body: &mut &'a [u8]) -> Option<Fid<'a>> {
     })
 }
 
-fn parse_entry(mut body: &[u8]) -> Option<Entry<'_>> {
-    let fid = parse_fid(&mut body)?;
+fn parse_entry<'a>(fid: Fid<'a>, body: &'a [u8]) -> Option<Entry<'a>> {
     let name = &body[..body.iter().position(|b| *b == 0)?];
     (!name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/'))
         .then_some(Entry { fid, name })
@@ -385,6 +421,10 @@ fn locate<'a>(entry: Option<Entry<'a>>, ids: &Ids) -> Option<(Entry<'a>, usize)>
 /// Translates one record (module docs, events).
 fn translate(record: &Record<'_>, ids: &Ids) -> Outcome {
     let mut out = Outcome::default();
+    if let Some(dir) = record.directory_self {
+        out.unmatched = !ids.iter().flatten().any(|id| dir.matches(id));
+        return out;
+    }
     let locate = |entry| locate(entry, ids);
     let (entry, old, new) = (locate(record.entry), locate(record.old), locate(record.new));
     out.unmatched = [entry, old, new].iter().all(Option::is_none);
@@ -397,22 +437,32 @@ fn translate(record: &Record<'_>, ids: &Ids) -> Outcome {
         return out;
     }
     let watched = |(entry, dir): &(Entry<'_>, usize)| {
-        SPECS[*dir].root.is_some() || (*dir == ETC && entry.name == b"ld.so.preload")
+        SPECS[*dir].root.is_some()
+            || (*dir == ETC
+                && matches!(
+                    entry.name,
+                    b"ld.so.preload" | b"crontab" | b"profile" | b"bash.bashrc"
+                ))
     };
     if record.mask & libc::FAN_RENAME != 0 {
         let new = new.filter(watched);
-        // The preload entry and the two roots are separate scopes. A move
-        // between scopes also removes a name from the source watch.
+        // Each exact name has its own removal watch.
         if let Some((entry, dir)) = old.filter(watched)
-            && new.is_none_or(|(_, dest)| (dir == ETC) != (dest == ETC))
+            && new.is_none_or(|(to, dest)| {
+                (dir == ETC) != (dest == ETC) || (dir == ETC && entry.name != to.name)
+            })
         {
             let path = entry.path(dir);
             out.payloads.push(EventPayload::FileDelete(file(path)));
         }
         if let Some((entry, dir)) = new {
             let path = entry.path(dir);
-            // A sibling used for atomic replacement is outside the preload watch.
-            let source = if dir == ETC { old.filter(watched) } else { old };
+            // Only the original cron and systemd roots report parent staging names.
+            let source = if matches!(dir, ETC | PROFILE_D) {
+                old.filter(watched)
+            } else {
+                old
+            };
             out.source_unknown = source.is_none();
             out.payloads.push(match source {
                 Some((from, dir)) => EventPayload::FileRenameTo(FileRename {
@@ -480,6 +530,8 @@ struct Group {
     ids: Ids,
     /// Whether the kernel has `FAN_RENAME`.
     rename_pairs: bool,
+    /// Suppress repeated alerts for the same failed watch, not other losses.
+    failed: [bool; SPECS.len()],
 }
 
 /// Prefer the target identity (also prevents merging different files
@@ -515,6 +567,7 @@ impl Group {
             dirs: [const { None }; SPECS.len()],
             ids: [const { None }; SPECS.len()],
             rename_pairs: true,
+            failed: [false; SPECS.len()],
         })
     }
 
@@ -568,6 +621,10 @@ impl Group {
         let id = identify(&dir)?;
         if self.ids[index].as_ref() == Some(&id) {
             return Ok(None);
+        }
+        // An alias would share a mark: dropping one watch would break the other.
+        if self.ids.iter().flatten().any(|marked| marked == &id) {
+            return Err(Unmarked::Failed(io::ErrorKind::AlreadyExists.into()));
         }
         let marked = fanotify_mark(&self.fd, libc::FAN_MARK_ADD, self.mask(index), &dir);
         match marked {
@@ -679,6 +736,8 @@ fn identify(dir: &OwnedFd) -> Result<DirId, Unmarked> {
 pub(super) struct FileCounters {
     /// Per [`SPECS`] entry: 1 while it is marked.
     watched: [AtomicU64; SPECS.len()],
+    /// Successful identity rechecks in boot nanoseconds plus one; zero is unknown.
+    rechecked: [AtomicU64; SPECS.len()],
     rename_pairs: AtomicU64,
     late: AtomicU64,
     mark_failed: AtomicU64,
@@ -700,7 +759,48 @@ fn add(counter: &AtomicU64, happened: bool) {
     counter.fetch_add(u64::from(happened), Ordering::Relaxed);
 }
 
+impl FileCounters {
+    fn note_refresh(
+        &self,
+        index: usize,
+        result: &Result<bool, Unmarked>,
+        now: impl FnOnce() -> u64,
+    ) {
+        if index != ETC && SPECS[index].root.is_none() {
+            return;
+        }
+        let stamp = match result {
+            // Only a fresh identify matching the marked directory counts.
+            Ok(false) => now().saturating_add(1),
+            // A new mark cannot inherit the previous identity's evidence.
+            Ok(true) => 0,
+            Err(_) => return,
+        };
+        self.rechecked[index].store(stamp, Ordering::Release);
+    }
+
+    fn watch_ages_at(&self, clock: impl FnOnce() -> u64) -> WatchAges {
+        let stamps = self.rechecked.each_ref().map(|v| v.load(Ordering::Acquire));
+        let now = clock();
+        let age = |index: usize| {
+            let stamp = stamps[index].checked_sub(1)?;
+            let elapsed = Duration::from_nanos(now.checked_sub(stamp)?);
+            Some(u32::try_from(elapsed.as_secs()).unwrap_or(u32::MAX))
+        };
+        WatchAges {
+            etc: age(ETC),
+            cron_d: age(CRON),
+            systemd_system: age(SYSTEM),
+            profile_d: age(PROFILE_D),
+        }
+    }
+}
+
 impl CounterSource for FileCounters {
+    fn watch_ages(&self) -> Option<WatchAges> {
+        Some(self.watch_ages_at(boot_ns))
+    }
+
     fn counters(&self, out: &mut Vec<Counter>) {
         let roots = SPECS
             .iter()
@@ -708,6 +808,7 @@ impl CounterSource for FileCounters {
             .filter_map(|(spec, watched)| Some((spec.root?, watched)));
         for (name, value) in roots.chain([
             ("ld_so_preload.watched", &self.watched[ETC]),
+            ("shell_startup.watched", &self.watched[ETC]),
             ("rename_pairs", &self.rename_pairs),
             ("roots.late", &self.late),
             ("marks.failed", &self.mark_failed),
@@ -723,7 +824,7 @@ impl CounterSource for FileCounters {
             ("records.target_unknown", &self.target_unknown),
         ]) {
             if let Ok(name) = Ident::new(&format!("sensor.file.{name}")) {
-                let value = value.load(Ordering::Relaxed);
+                let value = value.load(Ordering::Acquire);
                 out.push(Counter { name, value });
             }
         }
@@ -745,7 +846,7 @@ impl FileHealth {
         slot.0 = Some(stats);
     }
 
-    fn raise(&self, alert: AgentAlert) {
+    pub(super) fn raise(&self, alert: AgentAlert) {
         let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         match &slot.0 {
             Some(stats) => stats.raise_health(alert),
@@ -810,12 +911,22 @@ impl FileSensor {
     /// Resolves every directory again, parents first, so that a change
     /// after a parent's mark is reported. Only a missing child directory
     /// can recover through a parent mark.
-    fn refresh(&self, group: &mut Group, late: bool) -> bool {
-        let mut complete = true;
+    fn refresh(&self, group: &mut Group, late: bool) {
         for (index, spec) in SPECS.iter().enumerate() {
             let result = group.refresh(index);
+            let failed = match &result {
+                Err(Unmarked::Missing) => index == ETC,
+                _ => result.is_err(),
+            };
+            let newly_failed = failed && !group.failed[index];
+            group.failed[index] = failed;
+            // Publish the identity change before its gauge can report a new mark.
+            self.counters.note_refresh(index, &result, boot_ns);
             let was = self.counters.watched[index]
-                .swap(u64::from(group.ids[index].is_some()), Ordering::Relaxed);
+                .swap(u64::from(group.ids[index].is_some()), Ordering::Release);
+            if newly_failed {
+                self.health.raise(AgentAlert::SensorFailed);
+            }
             let error = match result {
                 Ok(true) => {
                     log::info!("file sensor: watching {}", spec.path);
@@ -848,28 +959,27 @@ impl FileSensor {
                     e
                 }
             };
-            log::error!("file sensor: cannot watch {}: {error}", spec.path);
-            complete = false;
+            if newly_failed {
+                log::error!("file sensor: cannot watch {}: {error}", spec.path);
+            }
         }
         self.counters
             .rename_pairs
             .store(u64::from(group.rename_pairs), Ordering::Relaxed);
-        complete && group.ids[ETC].is_some()
     }
 
     fn observe(&self, ctx: SensorContext<'_>) -> Result<(), SensorError> {
         let mut group =
             Group::new(self.initial_namespaces).map_err(|e| failed("fanotify_init", e))?;
-        if !self.refresh(&mut group, false) {
-            if group.ids[ETC].is_none() {
-                return Err(failed("file sensor", "no directory can be watched"));
-            }
-            // Keep the preload watch even if both roots failed.
-            self.health.raise(AgentAlert::SensorFailed);
-        }
+        self.refresh(&mut group, false);
+        let mut checked = Instant::now();
         let timeout = Timespec::try_from(MAX_POLL_TIMEOUT).map_err(|e| failed("poll", e))?;
         let mut buffer = vec![0; BUFFER_BYTES];
         while !ctx.stop_requested() {
+            if checked.elapsed() >= RECHECK_INTERVAL {
+                self.refresh(&mut group, true);
+                checked = Instant::now();
+            }
             match poll(&mut [PollFd::new(&group.fd, PollFlags::IN)], Some(&timeout)) {
                 Ok(0) | Err(Errno::INTR) => continue,
                 Ok(_) => {}
@@ -957,8 +1067,8 @@ impl FileSensor {
                     return Ok(false);
                 }
             }
-            if outcome.refresh && !self.refresh(group, true) {
-                self.health.raise(AgentAlert::SensorFailed);
+            if outcome.refresh {
+                self.refresh(group, true);
             }
         }
         Ok(true)

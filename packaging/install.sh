@@ -65,6 +65,17 @@ fi
 exec 9<"$root/"
 flock -n 9 || die 'another operation is in progress'
 
+# An interrupted switch can leave a stale marker and a mismatched receipt.
+state=$root/var/lib/syte
+parents "$state"
+store_backup=$state.portable-old
+absent "$store_backup" || die "unfinished store backup: recover /${store_backup#"$root"/} manually"
+transition=$state/.portable-transition
+if ! absent "$state"; then
+	marker=$(find "$state" -maxdepth 1 -name .portable-transition -print -quit) || die 'cannot inspect store transition'
+	[ -z "$marker" ] || die 'unfinished store transition; manual recovery required'
+fi
+
 agent=usr/bin/syte-agent
 unit=syte-agent.service
 unitfile=usr/lib/systemd/system/$unit
@@ -98,7 +109,11 @@ $pack/behavior/persistence/LNX-PERSIST-0001.yaml $pack/behavior/persistence/LNX-
 preload_rule=$pack/behavior/persistence/LNX-PERSIST-0003.yaml
 # Pack v8 receipts own the preload rule but neither temporary-exec sequence.
 temp_exec_rules="$pack/behavior/command-and-control/LNX-C2-0002.yaml $pack/behavior/persistence/LNX-PERSIST-0005.yaml"
-core="$base_core $update_units $scan_content $more_rules $preload_rule $temp_exec_rules"
+# Pack v10 receipts end the core list with the temporary-exec sequences.
+v10_core="$base_core $update_units $scan_content $more_rules $preload_rule $temp_exec_rules"
+v11_rules="$pack/behavior/command-and-control/LNX-C2-0003.yaml $pack/behavior/persistence/LNX-PERSIST-0006.yaml
+$pack/behavior/persistence/LNX-PERSIST-0007.yaml"
+core="$v10_core $v11_rules"
 prior_core=$core
 access=usr/lib/syte/desktop-access.sh
 enrollment=usr/lib/syte/desktop-user
@@ -138,6 +153,8 @@ if ! absent "$root/$receipt"; then
 		prior_core="$base_core $update_units $scan_content $more_rules"
 	elif ! grep -Fq "  ${temp_exec_rules%% *}" "$root/$receipt"; then
 		prior_core="$base_core $update_units $scan_content $more_rules $preload_rule"
+	elif ! grep -Fq "  ${v11_rules%% *}" "$root/$receipt"; then
+		prior_core=$v10_core
 	fi
 	case $old in
 		cli) owned=$prior_core ;;
@@ -376,6 +393,12 @@ rollback() {
 	access_failed=
 	if [ -n "$undo_member" ]; then ensure_member "$undo_member" || access_failed=yes; fi
 	if [ -n "$undo_acl" ]; then desktop_acl check || desktop_acl grant || access_failed=yes; fi
+	# The old executable may not honor the interlock. Even a reboot must
+	# not find it at the service path alongside a replacement database.
+	if [ -n "$store_saved" ] && ! restore_store; then
+		echo 'syte: rollback incomplete; recover the store and portable backups manually' >&2
+		return 1
+	fi
 	if [ -n "$userns_loaded" ]; then apparmor -R "/$userns_profile" || failed=yes; fi
 	for f in $pending; do
 		locations "$f"
@@ -390,7 +413,11 @@ rollback() {
 		rm -f "$staged" || failed=yes
 	done
 	if [ -n "$userns_restore" ]; then apparmor -r "/$userns_profile" || failed=yes; fi
-	restore_store || { failed=yes; echo "syte: restore the store from /${store_backup#"$root"/} manually" >&2; }
+	if [ -n "$store_saved" ] && [ -z "$failed" ]; then
+		# A restart must not let the replacement migrate the restored originals.
+		[ "$(hash "$root/$agent")" = "$prior_agent_hash" ] && sync "$root/$agent" "$root/${agent%/*}" &&
+			end_transition && release_store_backup || failed=yes
+	fi
 	if [ "$reload" = desktop ]; then
 		system daemon-reload || failed=yes
 	elif [ -n "$reload" ]; then
@@ -442,7 +469,7 @@ finish() {
 	for f in $pending; do locations "$f"; rm -f "$backup"; done
 	if [ -n "$store_saved" ]; then
 		for db in $store_files; do rm -f "$store_backup/$db"; done
-		rmdir "$store_backup"
+		release_store_backup || die 'could not finish store backup cleanup'
 	fi
 	if [ -n "$retrying" ]; then rm "$retry"; fi
 }
@@ -466,18 +493,19 @@ leftovers() {
 local_rules() {
 	if absent "$root/$rulesd"; then install -d -m 0755 "$root/$rulesd" || die "could not create /$rulesd"; fi
 }
-# ctl 0.1.0 wrote the update status under the caller's umask, so a root
-# umask stricter than 022 left it unreadable for the desktop. Not fatal:
-# the install is complete.
+# Repair a restrictive legacy umask only for an empty status. Even
+# opening its directory could publish old diagnostics or unrelated files.
 update_status() {
+	[ -n "$old" ] || return 0
 	status_dir=$root/var/lib/syte-update
-	if [ ! -L "$status_dir" ] && [ -d "$status_dir" ]; then
-		chmod 0755 "$status_dir" || echo 'syte: could not set /var/lib/syte-update to 0755' >&2
-		status_file=$status_dir/status.json
-		if [ ! -L "$status_file" ] && [ -f "$status_file" ] && [ "$(stat -c %h "$status_file")" = 1 ]; then
-			chmod 0644 "$status_file" || echo 'syte: could not set /var/lib/syte-update/status.json to 0644' >&2
-		fi
-	fi
+	status_file=$status_dir/status.json
+	[ ! -L "$status_dir" ] && [ -d "$status_dir" ] || return 0
+	case $(stat -c '%u:%a' "$status_dir") in "$uid":7[0145][0145]) ;; *) return 0 ;; esac
+	[ ! -L "$status_file" ] && [ -f "$status_file" ] || return 0
+	case $(stat -c '%u:%h:%s:%a' "$status_file") in "$uid":1:0:6[04][04]) ;; *) return 0 ;; esac
+	extra=$(find "$status_dir" -mindepth 1 ! -path "$status_file" -print -quit) || return 0
+	[ -z "$extra" ] || return 0
+	chmod 0644 "$status_file" && chmod 0755 "$status_dir" || echo 'syte: could not repair empty update status permissions' >&2
 }
 
 # Ubuntu 23.10+ (kernel.apparmor_restrict_unprivileged_userns=1) lets an
@@ -682,11 +710,19 @@ done
 # versions can be different development builds. A first install never
 # adopts a retained database it did not record, and nothing here undoes a
 # SQLite migration: an upgrade keeps the old store's files (backup_store).
-state=$root/var/lib/syte
 parents "$state"
 parents "$root/$rulesd"
+state_locked=
+transition_owned=
 if ! absent "$state"; then
 	[ "$(stat -c '%g:%a' "$state")" = "$service_gid:700" ] || die 'systemd would change state directory permissions'
+	if [ -n "$old" ]; then
+		# FD 9 serializes installers. Manual actions share this private
+		# directory lock instead; keep it through finish or rollback.
+		exec 7<"$state/"
+		flock -x -n 7 || die 'cannot lock the state directory for upgrade'
+		state_locked=yes
+	fi
 fi
 # After a failed first start, a successful stop leaves the database at rest.
 # Bind a retry to that exact SQLite file set and agent, never to a pathname
@@ -717,13 +753,13 @@ absent "$retry.portable-new" || die 'unfinished store recovery'
 # inodes, never opened by the new agent) and verified copies take their
 # place; a failed activation moves the originals back before the old
 # agent starts again, a successful one deletes them.
-store_backup=$state.portable-old
-absent "$store_backup" || die "unfinished store backup: recover /${store_backup#"$root"/} manually"
 migrate=
 store_present=
+store_originals=
 if [ -n "$old" ]; then
 	absent "$retry" || die 'conflicting installation and recovery receipts'
-	if [ "$agent_hash" != "$(hash "$root/$agent")" ]; then migrate=yes; fi
+	prior_agent_hash=$(hash "$root/$agent")
+	if [ "$agent_hash" != "$prior_agent_hash" ]; then migrate=yes; fi
 elif ! absent "$retry"; then
 	regular "$retry"
 	[ "$(stat -c %a "$retry")" = 600 ] && [ "$(stat -c %s "$retry")" -le 512 ] || die 'unsafe store recovery receipt'
@@ -736,48 +772,121 @@ else
 		absent "$state/$db" || die 'unmanaged store; migration unsupported'
 	done
 fi
+# Unlike the response interlock, this marker excludes all SQLite opens.
+# Pin our empty directory so rollback never adopts a leftover or replacement.
+owned_transition() {
+	[ -n "$transition_owned" ] && [ ! -L "$transition" ] && [ "$transition" -ef /proc/self/fd/6 ] &&
+		[ "$(stat -c '%u:%a' "$transition")" = "$uid:700" ]
+}
+begin_transition() {
+	[ ! -L "$state" ] && [ "$state" -ef /proc/self/fd/7 ] || return 1
+	if [ -z "$transition_owned" ]; then
+		mkdir -m 0700 "$transition" || return 1
+		exec 6<"$transition/"
+		transition_owned=yes
+	fi
+	owned_transition && sync "$transition" "$state"
+}
+end_transition() {
+	owned_transition && rmdir "$transition" || return 1
+	transition_owned=
+	exec 6<&-
+	sync "$state"
+}
+# Linking changes the link count and ctime, not the original's identity,
+# type, permissions, ownership, size or mtime. Check the count separately.
+store_identity() { TZ=UTC0 stat -c '%h:%d:%i:%w:%f:%u:%g:%s:%y' "$1"; }
+original_file() {
+	[ ! -L "$1" ] && [ -f "$1" ] || return 1
+	observed=$(store_identity "$1") || return 1
+	[ "${observed%%:*}" = "$2" ] || return 1
+	case $store_originals in *"|$db:${observed#*:}|"*) return 0 ;; *) return 1 ;; esac
+}
 backup_store() {
-	[ -n "$migrate" ] && ! absent "$state" || return 0
+	[ -n "$migrate" ] || return 0
+	if [ -z "$state_locked" ] && absent "$state"; then return 0; fi
+	[ -n "$state_locked" ] && [ ! -L "$state" ] && [ "$state" -ef /proc/self/fd/7 ] || die 'state directory changed during upgrade'
 	for db in $store_files; do
+		absent "$state/$db.portable-new" || die 'unfinished store copy'
 		absent "$state/$db" && continue
 		regular "$state/$db"
+		original=$(store_identity "$state/$db")
+		store_originals="$store_originals|$db:${original#*:}|"
 		store_present="$store_present $db"
 	done
 	[ -n "$store_present" ] || return 0
 	mkdir -m 0700 "$store_backup"
-	store_saved=yes
-	# Link every file first: until then no original has moved.
-	for db in $store_present; do ln -T "$state/$db" "$store_backup/$db"; done
+	store_saved=linking
+	# The directory blocks manual actions even after the installer lock dies.
+	sync "$store_backup" "${store_backup%/*}"
+	begin_transition || die 'cannot reserve the store transition'
+}
+copy_store() {
+	[ -n "$store_saved" ] || return 0
+	# Only the replacement knows to refuse a partially switched store.
+	sync "$root/$agent" "$root/${agent%/*}"
+	owned_transition || die 'store transition marker changed'
+	for db in $store_present; do
+		ln -T "$state/$db" "$store_backup/$db"
+		sync "$store_backup/$db"
+	done
+	sync "$store_backup"
+	store_saved=copying
 	for db in $store_present; do
 		cp -p "$store_backup/$db" "$state/$db.portable-new"
 		cmp -s "$store_backup/$db" "$state/$db.portable-new" || die "store copy differs: $db"
+		sync "$state/$db.portable-new"
 		mv -fT "$state/$db.portable-new" "$state/$db"
 	done
-	sync "$store_backup" "$state"
+	sync "$state"
+	end_transition || die 'cannot finish the store transition'
 }
-# Called during rollback: do not rely on errexit. A file without a backup
-# that existed before was never moved; any other is the new agent's.
+# An interrupted link pass can leave an original without a second name.
+# Once copying begins, every original must be present in the backup.
+restore_source() {
+	if [ "$store_saved" = linking ] && absent "$store_backup/$db"; then
+		restore_op=keep
+		original_file "$state/$db" 1
+	elif [ "$store_backup/$db" -ef "$state/$db" ]; then
+		restore_op=unlink
+		[ ! -L "$state/$db" ] && original_file "$store_backup/$db" 2
+	else
+		restore_op=move
+		[ "$store_saved" = copying ] && original_file "$store_backup/$db" 1
+	fi
+}
+# Check the whole set before changing it, then each source again at use.
+# Called during rollback: do not rely on errexit.
 restore_store() {
-	[ -n "$store_saved" ] || return 0
+	begin_transition || return 1
+	for db in $store_present; do restore_source || return 1; done
 	for db in $store_files; do
 		rm -f "$state/$db.portable-new" || return 1
-		if [ -f "$store_backup/$db" ]; then
-			if [ "$store_backup/$db" -ef "$state/$db" ]; then rm "$store_backup/$db" || return 1
-			else mv -fT "$store_backup/$db" "$state/$db" || return 1; fi
-		else
-			case " $store_present " in *" $db "*) ;; *) rm -f "$state/$db" || return 1 ;; esac
-		fi
+		case " $store_present " in
+			*" $db "*)
+				restore_source || return 1
+				case $restore_op in
+					keep) ;;
+					unlink) rm "$store_backup/$db" || return 1 ;;
+					move) mv -fT "$store_backup/$db" "$state/$db" || return 1 ;;
+				esac
+				original_file "$state/$db" 1 || return 1 ;;
+			*) absent "$store_backup/$db" && rm -f "$state/$db" || return 1 ;;
+		esac
 	done
-	rmdir "$store_backup"
+	sync "$state" "$store_backup"
+}
+release_store_backup() {
+	sync "$root/${agent%/*}" "$store_backup" && rmdir "$store_backup" && sync "${store_backup%/*}"
 }
 
-# Allow only defaults, ASCII comments, bare packaged headers, [updates]
-# and the single literal [response] mode written by ctl. ctl config check
-# does not expose effective paths; never try to parse TOML here. Require
-# unindented known headers even in [updates]. After a possible multi-line
-# string opener there, a later [response] could be string content, so do
-# not trust it to authorize a mode line.
-default_config=933086d739bf7f2cec2d89ef7b993a9fe9c75540047f4c951834cd3f22f94ab3
+# Allow only defaults, ASCII comments, bare packaged headers, [updates],
+# literal [agent] monitor booleans and the single [response] mode written
+# by ctl. ctl config check does not expose effective paths; never try to
+# parse TOML here. Require unindented known headers even in [updates].
+# After a possible multi-line string opener there, a later [response] or
+# [agent] could be string content; do not trust it to authorize settings.
+default_config=b9e0b329c45e066bec6db87cb8fdaf0e4892c4d2525a5f4439331b959d1f11ee
 [ "$(hash "$config")" = "$default_config" ] || die 'unknown default configuration'
 if ! absent "$root/$config"; then
 	[ "$(stat -c %s "$root/$config")" -le 65536 ] || die 'configuration too large'
@@ -788,7 +897,18 @@ if ! absent "$root/$config"; then
 			/^\[(agent|store|pipeline|control|response|rules|updates)\][[:blank:]]*(#[[:print:][:blank:]]*)?$/ {
 				updates = ($0 ~ /^\[updates\]/)
 				response = ($0 ~ /^\[response\]/)
+				agent = ($0 ~ /^\[agent\]/)
 				if (response && seen_response++) { bad = 1; exit }
+				if (agent && seen_agent++) { bad = 1; exit }
+				next
+			}
+			agent && !ambiguous &&
+			    /^[[:blank:]]*(udp_monitor|dns_queries|scan_downloads|watch_user_persistence)[[:blank:]]*=[[:blank:]]*(true|false)[[:blank:]]*(#[[:print:][:blank:]]*)?$/ {
+				key = $0
+				sub(/^[[:blank:]]*/, "", key)
+				sub(/[[:blank:]=].*$/, "", key)
+				if (key in enabled) { bad = 1; exit }
+				enabled[key] = ($0 ~ /^[^=]*=[[:blank:]]*true/)
 				next
 			}
 			response && !ambiguous && !seen_mode &&
@@ -796,12 +916,12 @@ if ! absent "$root/$config"; then
 				seen_mode = 1; next
 			}
 			updates && !/^[[:blank:]]*\[/ && /^[[:print:][:blank:]]*$/ {
-				if (/^[^=#]*mode["\047]?[[:blank:]]*=/) { bad = 1; exit }
+				if (/^[^=#]*(mode|udp_monitor|dns_queries|scan_downloads|watch_user_persistence)["\047]?[[:blank:]]*=/) { bad = 1; exit }
 				if (/"""|\047\047\047/) ambiguous = 1
 				next
 			}
 			{ bad = 1; exit }
-			END { exit bad }' "$root/$config" || rc=$?
+			END { exit (bad || (enabled["dns_queries"] && !enabled["udp_monitor"])) }' "$root/$config" || rc=$?
 		case $rc in
 			0) ;;
 			1) die 'custom configuration: cannot safely resolve control.socket_path and agent.state_dir before install' ;;
@@ -810,8 +930,8 @@ if ! absent "$root/$config"; then
 	fi
 fi
 
-# Pin the default v10 inventory before reading its paths.
-[ "$(hash "$pack/pack.manifest")" = 3fe8a5e22bcfdbcd4e0bd6c995d0a35e0386249678d3e8d473832008a63aee6d ] || die 'expected the default v10 pack'
+# Pin the default v11 inventory before reading its paths.
+[ "$(hash "$pack/pack.manifest")" = a4f0af1a12272b5e2ad23f5434d1d52182b60fa7dc29782cb56b8dba520a22f4 ] || die 'expected the default v11 pack'
 while read -r want bytes path; do
 	case $want in ''|'#'*) continue ;; esac
 	[ "$(stat -c %s "$pack/$path")" = "$bytes" ] && [ "$(hash "$pack/$path")" = "$want" ] || die "bad pack member: $path"
@@ -836,7 +956,7 @@ as_reader() (
 	cd / || exit 1
 	exec env -i PATH="$PATH" LC_ALL=C timeout -k 1s 10s setpriv --no-new-privs \
 		--bounding-set=-all --clear-groups --reuid "$reader_uid" --regid "$primary" \
-		"$@" 9<&- </dev/null
+		"$@" 6<&- 7<&- 9<&- </dev/null
 )
 webkit_floor() {
 	awk -F. 'NR==1 { sub(/^[0-9]+:/,"",$1); ok=($1==2 && $2 ~ /^[0-9]+$/ && $2+0>=40) }
@@ -921,6 +1041,7 @@ done
 quiesce
 backup_store
 for f in $files $add_boot; do replace "$f"; done
+copy_store
 owned_link || die 'invalid enablement link'
 case " $files " in *" $userns_profile "*)
 	if printf '%s\n' $owned | grep -Fxq "$userns_profile"; then userns_restore=yes; else userns_loaded=yes; fi

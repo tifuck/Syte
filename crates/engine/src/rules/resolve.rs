@@ -106,15 +106,20 @@ impl<'a> EventFields<'a> {
 
     /// Look the remote address up in `ioc` for `net.remote.ioc`. An
     /// unlisted address is false; without an address the field stays absent.
-    pub(super) fn with_ioc(self, ioc: &IocSet) -> Self {
+    /// Also report whether the lookup used a valid peer. This does not
+    /// change the field value for a malformed endpoint.
+    pub(super) fn with_ioc(mut self, ioc: &IocSet) -> (Self, bool) {
         let remote = match &self.event.payload {
             P::NetConnect(c) | P::NetAccept(c) => c.remote,
             _ => None,
         };
-        Self {
-            remote_ioc: remote.map(|addr| ioc.lookup_ip(addr.ip()).is_some()),
-            ..self
-        }
+        let Some(addr) = remote else {
+            return (self, false);
+        };
+        self.remote_ioc = Some(ioc.lookup_ip(addr.ip()).is_some());
+        let ip = addr.ip().to_canonical();
+        let valid = addr.port() != 0 && !ip.is_unspecified() && !ip.is_multicast();
+        (self, valid)
     }
 
     /// One candidate per ancestor (nearest first), otherwise one candidate.

@@ -5,17 +5,28 @@ Run only in a disposable VM, never on a workstation.
 
 How to create, use and destroy the VM, the distribution matrix and the safety rules: [../README.md#test-vm-guide](../README.md#test-vm-guide).
 
-Run them with the VM runner: `sh scripts/vm-test.sh <entry> <artifacts> -- <command>` ([../../scripts/README.md](../../scripts/README.md#vm-test-runner)).
+Unless the harness says otherwise, use the VM runner:
+`sh scripts/vm-test.sh <entry> <artifacts> -- <command>`
+([../../scripts/README.md](../../scripts/README.md#vm-test-runner)).
+[CI](../README.md#automated-runner) runs [live-alert.sh](#live-alertsh)
+on Fedora, not the other guest tests below. Dated results apply only to
+those builds, images and cases, not to later source or release bundles.
 
-Status: `live-alert.sh` (P1.6.1, rocky9 and fedora, results below); `systemd-unit.sh` (P5.3.1; reload checks P1.4.6); `exec-spike.sh` (P1.1.1; run on rocky9 and fedora, P1.1.2); `exec-sensor-mismatch.sh` (P1.3.1; rocky9 only); `exec-sensor.sh`, `exec-sensor-idle.sh` and `exec-sensor-context.sh` (P1.3.1, rerun for P1.3.2), `exec-sensor-lifecycle.sh` and `exec-sensor-partial.sh` (P1.3.2; all five on rocky9 and fedora, results below); `namespace-readiness.sh` (P1.4.10; run on fedora, results below); `capability-probe.sh` (P1.4.3; run on fedora, results below); `portable-cli.sh` (P5.3.5; passes on ubuntu2404, arch, centos9 and ubuntu2204, results below). VM guide done (P0.2.4); automated VM runner done (P0.2.7).
+Match the harness, binaries, sensor and rules to one revision except for
+explicit mismatch checks. These fixtures expect the source version of the
+default [pack](../../rules/pack.manifest), v11
+(13 experimental behavior rules, including three sequences). The `v0.1.5`
+tag has pack v10 (ten experimental behavior rules, two sequences). The agent
+version alone does not identify the pack.
 
 ## Live sensors
 
-A release agent registers the file sensor, plus the process sensor when the
-eBPF object is embedded and the guest can run it: one or two sensors in the ready line. The process
+By default a release agent registers the file sensor, plus the process
+sensor when the eBPF object is embedded and the guest can run it. Home
+monitoring adds an opt-in sensor; UDP uses a separate worker. The process
 sensor has four hooks: exec, fork, exit and connect. "All three hooks" below
-means exec, fork and exit; only `tcp-connect.sh` and `ioc-first-seen.sh`
-require connect.
+means exec, fork and exit. TCP transition checks also require the connect
+hook and the stock flow maps.
 
 The file sensor makes `fanotify` a required capability: the guest kernel
 needs `fanotify_init(2)` and the agent runs as root, else `ctl status`
@@ -25,6 +36,84 @@ marks. The separate `preexec-lab` acceptance test below requires them.
 Unless a section says otherwise, `B` is the absolute release directory of the
 [agent and ctl](../../crates/agent/README.md#process-sensor) and `SHA` the
 SHA-256 of the embedded object. Run the commands from the repository root.
+
+## wave10.py
+
+**Real CLI installation in a fresh disposable Debian 13 x86_64 KVM guest
+only.** Use `vm-test.sh` without `--keep`. The stock guest needs BTF,
+systemd, Python 3, `unshare` and GNU `timeout`, with no existing Syte or
+`tester` Downloads directory. Only the controller uses the separate network
+namespace. PID 1 starts the installed service.
+
+Set `BUNDLE` to the directory (not the archive) from the matching
+[portable CLI build](../../packaging/README.md#build-offline). Use the
+independently authenticated SHA-256 digests of its `release.manifest`
+(`MANIFEST_SHA`) and embedded production object (`SHA`). The third digest
+covers the helper from the same trusted host checkout.
+
+```sh
+lib=tests/integration/exec-sensor-lib.sh
+sh scripts/vm-test.sh --accel kvm --check --timeout 300 debian13 \
+    "$BUNDLE/install.sh" "$BUNDLE/release.manifest" "$BUNDLE/usr" "$BUNDLE/etc" \
+    "$lib" tests/integration/wave10.py -- timeout -k 35 240 unshare --net \
+    python3 -I -B wave10.py --in-disposable-vm "$MANIFEST_SHA" "$SHA" "$(sha256sum <"$lib" | cut -d' ' -f1)"
+```
+
+The harness verifies private copies before installing. Check the running
+object, all four process hooks, system watches, audit mode, pack v11,
+311 IOC hashes and 67 YARA definitions (56 public). An open store alone
+leaves delivery unknown and health degraded until a verified write on this
+agent boot. Compare `scan_file` rows with the final `scan` summary and
+path-free last scan in `status`. Queued findings are not proof of storage.
+
+- **Pristine config:** expect exit 0 for complete clean checks, 16 for skips
+  without a match, 1 for a missing path and 13 for the inert YARA control.
+  Never execute the fixture. Require one stored alert, full-ID readback and
+  no duplicate after restart. The retained alert is not a new write.
+- **Separate state:** a refused pack must raise `agent:pack-refused`;
+  scanning without detectors must skip with `no_detector` (16). A rejected
+  reload leaves the generation unchanged. A valid reload makes the old scan
+  stale and requests Downloads monitoring; only restart activates it.
+  A match alongside a skipped symlink still returns 13 with a partial scan.
+  Write two test downloads without an alert reader. Require each to replay
+  once from its saved cursor, one across restart, with the original boot and
+  `file.write_close` citation. Expect four stored alerts including the refusal.
+
+Require both phases and a successful runner exit. Discard the overlay,
+installation and store even on failure. This is not a desktop, notification
+or forced-pruning test.
+
+## network-visibility.py and visibility-files.py
+
+Use a fresh disposable Debian 13 KVM guest for **each** command. Build this
+source in release mode with `require-exec-sensor`, not test hooks or a lab
+feature. These are manual checks.
+
+```sh
+sh scripts/vm-test.sh --accel kvm --timeout 240 debian13 "$B/syte-agent" \
+    tests/integration/network-visibility.py -- setsid --fork --wait timeout -k 20 200 \
+    python3 -I network-visibility.py --in-disposable-vm "$SHA"
+
+sh scripts/vm-test.sh --accel kvm --timeout 180 debian13 "$B/syte-agent" "$B/syte-ctl" \
+    rules tests/integration/visibility-files.py -- timeout -k 20 150 unshare --net \
+    python3 -I -B visibility-files.py --in-disposable-vm "$SHA"
+```
+
+- `network-visibility.py` exercises loopback TCP establishment, close, socket
+  byte counts and refusal. It compares UDP off, header-only and DNS-enabled
+  runs, checking bounded histories, loss counters and absence of the test
+  payload markers in responses and logs. It needs the guest's initial network
+  namespace. It reads the agent socket directly, not the CLI or desktop.
+- `visibility-files.py` runs in a separate network namespace. It requires
+  pack v11 (19 members, 13 behavior rules) and the literal manifest header
+  `#min_agent: 0.1.5`. Recheck this fixture whenever the minimum changes.
+  It enables download scanning and user persistence watches, adds benign
+  local digests and checks closes, moves, system and user startup evidence,
+  excluded names, wrong ownership and watch expiry. User persistence
+  observations must carry no guessed process or content digest.
+  The linked `sleep` control checks that an argument alone produces no
+  fileless marker. Checking `LNX-C2-0003` metadata is not a positive
+  [fileless sequence test](../scenarios/README.md#lnx-c2-0003-t1071).
 
 ## trustworthy-inputs.py
 
@@ -99,7 +188,7 @@ Hard prerequisites:
   `preexec.py`, `syte-ctl`, `syte-agent-ordinary` (default build) and
   `syte-agent` (nondefault `preexec-lab`), verified matching release builds
   without test hooks. Require the production embedded process sensor with
-  live exec, fork, exit and connect hooks, all three file watches, a healthy
+  live exec, fork, exit and connect hooks, preload, cron.d and systemd watches, a healthy
   store, `nogroup`, Python 3, `systemd-run`, `systemctl`, `systemd-detect-virt`,
   `unshare`, `setpriv`, `pidfd_open`, `SO_PEERPIDFD` and working `FAN_REPORT_PIDFD` with
   `FAN_OPEN_EXEC_PERM`. Require executable, root-owned sticky `/var/tmp`
@@ -283,9 +372,9 @@ sh scripts/vm-test.sh --cache "$VM_TEST_CACHE" --accel kvm --check --pin "$IMAGE
 The guest checks the driver before execution, then the six private copies,
 archive before extraction, release manifest, payload and reference pack.
 Each start must show the installed bytes, enabled system unit, current
-invocation's embedded object and default v10 pack digests, exec, fork and
-exit hooks without observed loss, ten rules and a healthy store. Both installed
-binaries' loader reports are checked for GUI libraries and missing
+invocation's embedded object and default v11 pack digests, exec, fork and
+exit hooks without observed loss, 13 behavior rules and a healthy store.
+Both installed binaries' loader reports are checked for GUI libraries and missing
 dependencies. Only the [existing EOF-only fixture](../scenarios/README.md) runs
 as uid/gid 65534. No client stays connected during it. Two status snapshots
 bracket the scenario; the only additional connection must be the second
@@ -367,8 +456,10 @@ P1.6.1: one disposable x86_64 guest, one private audit configuration and
 state directory, four agent runs. No system installation, test hooks,
 response actions or generated traffic load. Requires VM recognition by
 `systemd-detect-virt --vm`, BTF, `setpriv`, GNU `timeout`, 100 Hz process
-ticks, `/usr/bin/bash` and writable `/dev/shm`. Missing prerequisites
-fail the run.
+ticks and `/usr/bin/bash`. The unprivileged guest user needs writable
+`/dev/shm` for the FIFO and permission to execute files there for
+`LNX-EXEC-0008` in the fourth run. A `noexec` mount fails this prerequisite;
+do not remount it.
 
 Use the [locked release agent and ctl](../../crates/agent/README.md#process-sensor)
 from the same revision, with the production object (`require-exec-sensor`).
@@ -390,7 +481,7 @@ B="$B" SHA="$SHA" VM_TEST_CACHE="$VM_TEST_CACHE" sh scripts/vm-live-alert.sh
 
 `vm-test.sh` transfers each file by basename as the guest login user.
 After checking hashes, the harness reconstructs the root-owned default
-pack v10 (behavior, FIM, IOC and YARA) and an empty `rules.d`. At **each**
+pack v11 (behavior, FIM, IOC and YARA) and an empty `rules.d`. At **each**
 start it checks the object and verified manifest digests, loaded rule
 count, hooks, store and loss counters. The agent and all ctl calls run as
 root. Only the scenario runs as uid/gid 65534 with supplementary groups
@@ -425,18 +516,18 @@ records actor and parent pid/start-time pairs.
    `c<decimal>` cursors in numeric order `0 < A < B < C`.
 4. Restart once more and run the `LNX-EXEC-0001` and `LNX-EXEC-0008`
    scenarios. Require exactly one stored alert each, from the scenario's
-   shell and program. The `LNX-PERSIST` scenarios are not run.
+   shell and program. No `LNX-C2`, `LNX-PERSIST` or first-seen scenario runs
+   here. Loading the pack is not evidence that every rule fired.
 
-All checks require the packaged rule metadata, non-root Bash, parent
+The A, B and C checks require the packaged rule metadata, non-root Bash, parent
 immediately before actor in lineage and one exact citation. Audit mode,
 empty rule response, empty operator history and successful fixture exit
 are checked; this is not a test of an enforcement backend. Kernel loss
 counters are sampled live, not proof of complete capture. The shutdown
 log must report a drained queue. Calls have a 3 s timeout, handshakes
 10 s. The harness gets 80 s plus 32 s kill grace inside the runner's
-120 s command limit. This covers 12 s for the fixture and 3 s per tracked
-child (at most four: agent, two tails and a fixture or canary), with
-margin for a pending call and cleanup. Save the build and image
+120 s command limit. The initial sample also tracks 160 sleepers; a timeout
+is not a successful cleanup check. Save the build and image
 identities, signature result, PASS lines, counters and runner summary;
 verify the run directory and VM are gone. No load or drop test here.
 
@@ -455,8 +546,8 @@ all ten staged files. SHA-256 values for this run:
 - `live-alert-json`: `2ae45244558bf0d22555797f36b46e8cd5ef32c6aaaeda999e49f2ccabeb1ff1`
 - `live.sha256`: `b025f84be6d1fe23ca57e427b2349538599042f7589d5e0aeb047dbe19b74387`
 
-The full [default v3 inventory](../../rules/pack.manifest) matched in
-size and digest: `LNX-EXEC-0004.yaml`, `sensitive.yaml` and `system.yaml`.
+The v3 inventory used then, distinct from the [source manifest](../../rules/pack.manifest),
+matched in size and digest: `LNX-EXEC-0004.yaml`, `sensitive.yaml` and `system.yaml`.
 Each start loaded one behavior rule, no local rules or overrides, with
 all three hooks attached and the store available. The FIM files were
 verified as pack content, not exercised as sensors.
@@ -597,7 +688,7 @@ accepts both. No rule pack is loaded:
 ## file-alerts.sh
 
 P2.1.1: from file sensor events to stored `LNX-PERSIST-0001`,
-`LNX-PERSIST-0002` and `LNX-PERSIST-0003` alerts, with the default v10 pack.
+`LNX-PERSIST-0002` and `LNX-PERSIST-0003` alerts, with the default v11 pack.
 Changes `/etc` as guest root. Requires the disposable runner guest `testvm`,
 no existing `/etc/ld.so.preload` (including dangling symlinks), `fanotify`
 and the guest's `python3`, but no eBPF object: a release build is enough.
@@ -626,13 +717,13 @@ writer's exit. A similar sibling name must produce neither an event nor an
 alert.
 Existing files, reads, mode changes in the two directories and nested files
 must raise none. After a clean stop and a restart on the same store, every
-alert and cited event must be unchanged. The original two scenarios passed
-on `rocky9` and `fedora` with pack v6.
+alert and cited event must be unchanged. Earlier pack v6 results on `rocky9`
+and `fedora` cover only the original two scenarios, not this three-rule check.
 
 ## systemd-unit.sh
 
 Installs the release `syte-agent` and `syte-ctl`, the unit
-and the default `agent.toml` by hand (no package yet), then checks as
+and the default `agent.toml` by hand (not via the installer), then checks as
 root:
 
 - `systemd-analyze verify` accepts the unit;
@@ -958,18 +1049,25 @@ socket removed. No test of a peer outside the PID namespace.
 P1.4.3: use the same release binaries and embedded object digest as
 `exec-sensor.sh` above (`B` and `SHA`). Run only in a disposable guest
 as root. Requires `systemd-detect-virt --vm` to recognize the VM, kernel
-BTF, permission to attach the sensor, GNU `timeout`, and `unshare
---mount`.
+BTF, permission to attach the sensor, GNU `find` and `timeout`, `sha256sum`
+and `unshare --mount`. Transfer the matching `rules` directory. Pass the
+SHA-256 of `rules/pack.manifest` separately from the trusted host checkout,
+not from the guest copy or the portable bundle's `release.manifest`.
 
 ```sh
+PACK_SHA=$(sha256sum <rules/pack.manifest | cut -d' ' -f1)
 sh scripts/vm-test.sh --check --timeout 120 fedora "$B/syte-agent" "$B/syte-ctl" \
-    tests/integration/capability-probe.sh tests/integration/exec-sensor-lib.sh \
-    -- sh capability-probe.sh --in-disposable-vm "$SHA"
+    rules tests/integration/capability-probe.sh tests/integration/exec-sensor-lib.sh \
+    -- sh capability-probe.sh --in-disposable-vm "$SHA" "$PACK_SHA"
 ```
 
-The first start must log the capability probe and the expected object
-digest, attach the process sensor and show `health ok`, with
-`namespace.pid.initial`, `namespace.time.initial`, `kernel.btf` and
+Both starts check the private pack copy against `PACK_SHA` and require
+pack v11, 13 behavior rules, 311 IOC hashes and 67 YARA definitions, of
+which 56 are public. The first start must log the capability probe and the
+expected object digest and attach the process sensor. A scan of a generated,
+never-executed test file must return 13 and `alerts list` must show the stored
+`yara:syte-test:eicar_test_file` match. Expect `health ok` after the write,
+with `namespace.pid.initial`, `namespace.time.initial`, `kernel.btf` and
 `bpf.ring_buffer` available and required. The second start runs in a
 private mount namespace with a tmpfs over `/sys/kernel/btf`, so only BTF
 is missing. It must not start the sensor, log `kernel.btf` as the reason,
@@ -1027,7 +1125,12 @@ verify it independently before updating the pin. Only **inside the disposable
 guest**, it installs the distribution's Rust compiler and Make, then runs
 `core-performance.py` with the guest's Python 3.9+ standard library. The
 harness checks root, VM, BTF, object digest, pack, store and three hook
-attachments. It expects pack v10. Do not run the Python file directly.
+attachments. It expects pack v11. Do not run the Python file directly.
+
+Both `scan` and `padded` require exactly one clean `scan_file` for the
+32 MiB `zeros.sh` with IOC and YARA both `checked`, then a complete `scan`
+summary: one clean file, 311 hashes, 67 YARA definitions, no matches, skips,
+timeouts, queued or dropped findings, and no stop reason.
 
 Keep the runner summary, versions, hashes, `window` markers and JSON lines
 outside the repository. Use only complete runs (`result=exit:0`); check the

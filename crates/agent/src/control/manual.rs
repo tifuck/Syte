@@ -1,12 +1,14 @@
 //! Single-flight local response. Only the worker owns policy and previews.
 //! The store thread linearizes a forward intent with the last revision and
-//! allowlist check. No store or configuration lock spans an effect.
+//! allowlist check. No SQLite or configuration lock spans an effect.
 
 use std::collections::VecDeque;
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
@@ -96,7 +98,7 @@ impl Manual {
                     previews: Previews::default(),
                 };
                 while let Some(job) = worker.previews.next_job(&requests) {
-                    let answer = worker.respond(&job);
+                    let answer = worker.respond(&job, Path::new("/"));
                     worker.gate.busy.store(false, Ordering::Release);
                     let _ = job.answer.try_send(answer);
                     hub.waker().wake();
@@ -370,6 +372,29 @@ fn matches_receipt(params: RespondParams, receipt: &ManualReceipt) -> bool {
         )
 }
 
+// Lock the private state inode, not its spelling: a bind mount may name
+// the same store. The fixed backup path survives an interrupted upgrade.
+fn portable_guard(root: &Path, state_dir: &Path) -> Result<File, Failure> {
+    let blocked = || {
+        (
+            ErrorCode::Unavailable,
+            "manual response unavailable: portable update interlock".to_owned(),
+        )
+    };
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = open(state_dir, flags, rustix::fs::Mode::empty()).map_err(|_| blocked())?;
+    let lock = File::from(fd);
+    let meta = lock.metadata().map_err(|_| blocked())?;
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o7777 != 0o700 {
+        return Err(blocked());
+    }
+    lock.try_lock_shared().map_err(|_| blocked())?;
+    match fs::symlink_metadata(root.join("var/lib/syte.portable-old")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(lock),
+        _ => Err(blocked()),
+    }
+}
+
 struct Worker {
     alerts: AlertClient,
     config: Arc<ConfigState>,
@@ -391,6 +416,7 @@ fn ask(alerts: &AlertClient, request: ClientRequest, deadline: Instant) -> Optio
 impl Worker {
     fn prepare(
         &mut self,
+        alerts: &AlertClient,
         job: &Job,
         generation: u64,
         mode: Mode,
@@ -422,7 +448,7 @@ impl Worker {
             reason: MessageText::from("manual response evidence unavailable"),
         };
         let (alert, receipt) = if let Some(seq) = p.receipt {
-            match ask(&self.alerts, ClientRequest::ManualReceipt(seq), deadline) {
+            match ask(alerts, ClientRequest::ManualReceipt(seq), deadline) {
                 Some(ClientAnswer::ManualReceipt(Ok(Some(r)))) if matches_receipt(p, &r) => {
                     (None, Some(r))
                 }
@@ -436,7 +462,7 @@ impl Worker {
             if p.apply.is_some() && mode != Mode::Protect {
                 return Err(refused("response_mode"));
             }
-            match ask(&self.alerts, review(p), deadline) {
+            match ask(alerts, review(p), deadline) {
                 Some(ClientAnswer::ManualReview(Ok(Some((a, false)))))
                     if a.event.key() == p.alert && a.acknowledged.is_none() =>
                 {
@@ -475,7 +501,7 @@ impl Worker {
         Ok((plan, changed, limits))
     }
 
-    fn respond(&mut self, job: &Job) -> Answer {
+    fn respond(&mut self, job: &Job, root: &Path) -> Answer {
         if job.uid != 0 || job.pid == 0 {
             return Err((
                 ErrorCode::PermissionDenied,
@@ -483,8 +509,14 @@ impl Worker {
             ));
         }
         let p = job.params;
+        // Hold through evidence review, the effect and audit finalization.
+        let guard = portable_guard(root, &self.state_dir).inspect_err(|_| {
+            // A refused apply still consumes its one-use confirmation.
+            self.previews.0.retain(|v| Some(v.token) != p.apply);
+        })?;
+        let alerts = self.alerts.with_manual_guard(guard);
         let (generation, config, _) = self.config.published();
-        let prepared = self.prepare(job, generation, config.response().mode);
+        let prepared = self.prepare(&alerts, job, generation, config.response().mode);
         let mut log = ManualLog {
             alert: p.alert,
             action: p.action,
@@ -498,8 +530,7 @@ impl Worker {
             dry_run: p.apply.is_none(),
             outcome: None,
         };
-        let alerts = &self.alerts;
-        let send = |request| ask(alerts, request, job.deadline);
+        let send = |request| ask(&alerts, request, job.deadline);
         let mut summary = MessageText::from("manual response not approved");
         let (seq, outcome) = match prepared {
             Err(outcome) => record(send, log, outcome)?,

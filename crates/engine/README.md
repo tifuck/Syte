@@ -8,8 +8,8 @@ See [detection design](../../docs/architecture/DETECTION.md) and
 
 ## Process tree (`src/process_tree.rs`)
 
-One `ProcessTree` per boot, with no clock, I/O or sensor dependency. Daemon
-integration is P1.3.4. See OVERVIEW.md and RULES.md 6.2–6.4.
+One `ProcessTree` per boot, with no clock, I/O or sensor dependency.
+See OVERVIEW.md and RULES.md 6.2–6.4.
 
 - Call `observe(&Event)` in queue order before evaluation. Interleave
   `seed(MonoTime, ProcessKey, ProcessSnapshot, Exec)` during startup, then
@@ -70,6 +70,8 @@ I/O; the agent reads the directories.
 - `RuleSet::effective_mode(rule, global)` and `effective_mode(override
   mode, status, global)`: the 9.3 mode of a rule (deprecated stays off,
   then the override's mode, then the status); `RuleSet::override_for`.
+  This is `policy_mode` in `syte-ctl rules list --json`. The agent's live
+  `effective_mode` is `off` or `audit`; `protect` does not run actions.
 - The model (`Rule`, `Form`, `Condition`, `Op`, `Action`, `Override`)
   has private fields and no public constructor. Fields are the `Field`
   enum (one variant per name of RULES.md section 4, with class, kinds and
@@ -126,6 +128,12 @@ I/O; the agent reads the directories.
   lifetime of exec and exit barriers. `len()` and `is_empty()` describe
   live partials. `evicted()` counts partial evictions and `barrier_evicted()`
   counts barrier evictions separately across clears.
+- On `EventMatches` and `SequenceMatches`, `evaluated()` distinguishes
+  an enabled rule or step that ran from an empty dispatch. `ip_checked()`
+  requires a lookup against a nonempty IP set with a nonzero port and a
+  specified, non-multicast address. Misses and grouping lookups count.
+  Sequence replay, barrier maintenance alone and passes that evict
+  partials set neither flag. Replaying held first-seen hits does not count.
 - Each pass has 67,108,864 ordinary work units and a separate 276,824,064
   units for regex and glob scans. Each such scan charges the group
   reservation times the input length in bytes plus one end position,
@@ -202,12 +210,14 @@ one. Pure: the loader reads the manifest and the entries; no clock.
   to P018, at most 100, quoting at most 64 escaped bytes). Each listed
   file is hashed once, only when its size matches; unlisted files never.
 - Glue: `VerifiedPack::rule_files(source)` gives `RuleFile`s for
-  `load_compiled_rules`, `files_of(kind)` the IOC and watchlist files with
-  paths relative to their kind directory.
+  `load_compiled_rules`; `files_of(kind)` selects files relative to their
+  kind directory. The agent parses IOC lists and compiles YARA sources
+  from these bytes. FIM inventory verification does not configure watches.
 - `decide(active, candidate, Request)`: replace, same, or refuse (other
   pack, older, conflict, not the previous pack). Older packs pass only as
   `Request::Rollback { previous }` with the stored record of the
-  previous pack.
+  previous pack. The agent uses `Install` against the running pack on
+  reload, not automatic rollback.
 - `AgentVersion`: the agent's `CARGO_PKG_VERSION` against `min_agent`
   (a pre-release is older than its release).
 
@@ -246,21 +256,21 @@ I/O, no lookups; no dependency on the store.
   `bind` the ticket to the stamped key, store), `Update` (apply to the
   stored alert), `Merged` (`bind` returns the update) or `Suppressed`
   (an allowlist entry exempts the match; checked before dedupe, see
-  below). `forget` after a
-  failed store; `abandon` if the alert was never emitted. Counters:
-  raised, merged, evicted, table full.
+  below). `forget` after a failed insert or a missing original, not a
+  transient failure to update it. `abandon` if the alert was never emitted.
+  A repeat updates count and last seen, not the original severity, evidence
+  or cited events.
+  Process evidence keeps the newest 16 entries including the actor.
+  Counters: raised, merged, evicted, table full.
 - `Alerter::integrity` builds `fim:content-changed` from a watched event.
   `evidence.files[0]` holds the current path, ID and SHA-256. Only this file
   qualifies for hash allowlisting. `evidence.dedupe.object` holds `file.path`,
   `file.id`, `fim.previous_sha256` and `fim.current_sha256` in that order.
   The previous file's identity is unknown.
-- What callers pass: the evaluator (P3.1.3, P3.1.4) a `RuleMatch` with
-  the effective override severity, the step or group events it still
-  holds (`Cited::Event`) or their keys (`Cited::Key`), a threshold's
-  `by` values as `key_part`s and the lineage from its process tree; the
-  scanner (P3.3.3) a `KnownBad` or a `YaraMatch` per matched rule; the agent (P1.6.1) wires `Raise`,
-  `Update` and `Merged` to the store and raises `AgentAlert::QueueLoss`
-  from `Queue::note_loss`.
+- The live evaluator passes single-event or sequence matches with the
+  effective severity and lineage. The builder can represent a threshold,
+  but compilation rejects threshold rules. Content checks use `KnownBad`
+  for the selected hash entry or `YaraMatch` per retained public hit.
 
 Files: `mod.rs` (`Alerter`, outcomes), `build.rs` (inputs and
 builders), `object.rs` (the dedupe object per kind), `dedupe.rs` (the
@@ -284,7 +294,12 @@ optionally narrowed to one rule and with an optional expiry
   matches while `now < E`.
 - `Alerter::set_allowlist(Arc<Allowlist>)`: every match is built and
   checked before dedupe, by the alert's wall time; a suppressed match
-  takes no dedupe entry. Response (P4.1.2) calls `check` itself.
+  takes no dedupe entry.
+- For manual forward actions the agent checks expiry at operation time.
+  It uses `Entry::blocks_manual` even for `critical` alerts. A match on
+  one file or incomplete evidence can block the action. Any live entry
+  blocks a forward tree action: descendants lack independent evidence.
+  An unavailable or invalid allowlist blocks all forward actions.
 
 Files: `mod.rs` (limits, `Allowlist`), `entry.rs` (scopes, values,
 matching). Tests: `tests/allowlist.rs` (each scope at its bounds, near
@@ -302,16 +317,18 @@ tree, else the same login session. Pure: no clock, no I/O, no store.
   event. Tree first (the nearest alerted ancestor in the alert's
   `evidence.processes`, by process key), then the login session leader
   (by process key, only with a tty or login address), else a new
-  incident. Health alerts (`agent:`) join none.
+  incident. Health alerts (`agent:`) join none. The desktop's Activity
+  label does not exclude stored alerts from grouping.
 - `Incidents::repeated(&AlertUpdate)`: a dedupe repeat moves its
-  incident's last seen and activity time. `AlertUpdate` carries the
-  newest match's `last_mono` for this.
+  open incident's last seen and activity time, without adding a rule
+  or changing severity. `AlertUpdate` carries the newest match's `last_mono`.
 - `Incidents::expire(mono, wall)`: closes idle (30 min) and old (24 h)
   incidents; the other calls do it first too.
 - Each call returns `IncidentChange`s (the whole `Incident` state and
   the alert to link) for `Store::record_incident`. Id: the opening
   alert's key. Severity: the highest alert, one level up (to `high` at
-  most) with 3 distinct rules of at least `low`.
+  most) with 3 distinct rules of at least `low`. A `low` first-seen
+  alert counts; an `info` integrity alert does not.
 - Bounds: 256 open incidents (an alert past them opens one closed at once,
   `overflow`), 64 alerts each (then `full`: closed, a new one opens).
   Counters: opened, joined, closed, overflow.
@@ -335,12 +352,15 @@ open file; no threads, events or directory walks.
 - `IocSetBuilder`: takes files one at a time, applies the failure policy
   (the pack all or nothing, local files one by one, ids and totals across
   lists) and builds an immutable `IocSet` with a process-unique
-  generation. The agent swaps sets whole (`Arc`); P6.7.3 rolls back on
-  `PackStatus::Failed`.
+  generation. The agent swaps sets whole (`Arc`). If a pack is active,
+  refusing its replacement leaves the running generation unchanged.
 - `IocSet::lookup_sha256`: binary search in one sorted array of digests,
   metadata in a side table (36 bytes per entry). `IocSet::lookup_ip`: one
   sorted array per prefix length, longest prefix first, IPv4-mapped
   addresses as IPv4; the most specific network wins. No allocation.
+  `net.remote.ioc` exposes membership only, not the list, network or
+  label. The behavior rule supplies the alert id and severity. Only hash
+  hits use `ioc:<list id>`. Source and licence stay in the list header.
 - `open_regular(path)`: `O_PATH | O_NOFOLLOW`, `fstat`, regular files only,
   reopened by `/proc/self/fd`; `FileIdentity::of(&File)` for descriptors
   from fanotify.
@@ -362,7 +382,7 @@ to end check with the EICAR test file (assembled at run time), plus the
 drift test against IOC-LISTS.md. `tests/ioc_scale.rs` has an ignored
 `measurements` test (run it in release with `--ignored --nocapture`).
 
-Measured on the development host (Ryzen 7 7800X3D, release build):
+Sample measurements (release build):
 
 - Parsing 10^6 SHA-256 lines (65 MB): 0.35 s; building the set: 0.04 s.
 - Hash set: 36 bytes per entry at 10^4, 10^5 and 10^6 entries; lookups
@@ -387,8 +407,9 @@ Compiles YARA rule files into one rule set and scans one open file with
 it, within size, time and memory limits (docs/architecture/YARA.md). Rule
 files and scanned files are hostile; a panic inside YARA-X never reaches
 the caller. The agent compiles verified pack sources when loading a
-generation. File events and on-demand scan requests are separate work
-(P3.3.3 and P3.3.8).
+generation. On-demand scans use a separate worker. Post-exec YARA,
+system watches and opt-in Downloads share the `live-scan` worker
+([triggers and budgets](../../docs/architecture/DETECTION.md#content-scanning-and-updates)).
 
 - `compile(&[RuleSource])`: files named `<namespace>.yar`, each in its
   own namespace, all or nothing. Counts, sizes and names are checked
@@ -397,15 +418,21 @@ generation. File events and on-demand scan requests are separate work
   patterns and loops are errors, modules `elf`, `hash`, `math`,
   `string`, `time`. Findings Y001 to Y011 with file, line and column
   (`YaraError`); only the first 100 YARA-X errors are copied, the rest
-  counted. `YaraRules` has a process-unique generation.
+  counted. `YaraRules` has a process-unique generation. `rule_count()`
+  includes private helpers; `public_rule_count()` counts only rules that
+  can report a hit. Private helpers alone are not a detector.
 - `YaraScanner::new(&YaraRules, ScanLimits)`, one per worker;
   `scan(path, &File)`: target by content type (ELF; scripts by `#!` or
   name suffix; media and anything else skipped) and size, then
   `FileHasher` under the deadline, keeping each hashed chunk as the scan
   buffer (one read; the scanned bytes are the digest's), then the YARA-X
   match with the time left. `YaraVerdict`: `Matched` (up to 16 rules
-  with escaped metadata), `Clean`, `TimedOut` (also a clean match that
-  ended past the deadline), `Skipped`, `NotChecked`, `Failed`.
+  with escaped metadata), `Clean`, `TimedOut` (including a no-hit scan
+  that ended past the deadline), `Skipped`, `NotChecked`, `Failed`.
+  The agent's [on-demand result](../ctl/README.md#scan) separates IOC and
+  YARA checks. A non-target needs a SHA-256 lookup to report `clean`;
+  hashing alone is not a verdict. A verified digest can still match an IOC
+  after a YARA timeout without making the scan complete.
 - `content_type(path, head)`: the target selection alone.
 
 Files: `limits.rs`, `diag.rs` (codes), `compile.rs`, `target.rs`,

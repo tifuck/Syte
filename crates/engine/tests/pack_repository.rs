@@ -13,9 +13,9 @@ use ioc_common::TempDir;
 use sha2::Digest;
 use syte_common::{
     Alert, Argv, BootId, Category, Confidence, Connection, Direction, Event, EventId, EventPayload,
-    Exec, FileEvent, FileId, FileRename, HostId, Mode, MonoTime, PathText, ProcessKey, ProcessRef,
-    ProcessSnapshot, Protocol, SensitiveRead, Severity, Sha256, Stdio, StdioKind, TechniqueId,
-    WallTime,
+    Exec, FileEvent, FileId, FileRename, Fileless, HostId, Mode, MonoTime, PathText, ProcessKey,
+    ProcessRef, ProcessSnapshot, Protocol, SensitiveRead, Severity, Sha256, Stdio, StdioKind,
+    TechniqueId, WallTime,
 };
 use syte_engine::alert::{Cited, Matched, build_rule_alert};
 use syte_engine::ioc::{IocSetBuilder, Origin, open_regular, parse_list};
@@ -95,7 +95,7 @@ fn repository_pack<T>(check: impl FnOnce(&VerifiedPack<'_>) -> T) -> T {
         }
     };
     assert_eq!(verified.manifest().pack(), "default");
-    assert_eq!(verified.manifest().version(), 10);
+    assert_eq!(verified.manifest().version(), 11);
     assert_eq!(verified.manifest().format(ContentKind::Behavior), Some(1));
     assert_eq!(verified.manifest().format(ContentKind::Ioc), Some(1));
     assert_eq!(verified.manifest().format(ContentKind::Yara), Some(1));
@@ -104,7 +104,7 @@ fn repository_pack<T>(check: impl FnOnce(&VerifiedPack<'_>) -> T) -> T {
         .map(|f| f.path())
         .collect();
     assert_eq!(fim, ["fim/sensitive.yaml", "fim/system.yaml"]);
-    assert_eq!(verified.files().len(), 16);
+    assert_eq!(verified.files().len(), 19);
     // The manifest's inventory is exactly what the documented procedure
     // gives, byte for byte.
     let text = String::from_utf8(manifest.clone()).unwrap();
@@ -121,6 +121,7 @@ fn repository_rules() -> RuleSet {
             [
                 "command-and-control/LNX-C2-0001.yaml",
                 "command-and-control/LNX-C2-0002.yaml",
+                "command-and-control/LNX-C2-0003.yaml",
                 "execution/LNX-EXEC-0001.yaml",
                 "execution/LNX-EXEC-0004.yaml",
                 "execution/LNX-EXEC-0008.yaml",
@@ -129,6 +130,8 @@ fn repository_rules() -> RuleSet {
                 "persistence/LNX-PERSIST-0002.yaml",
                 "persistence/LNX-PERSIST-0003.yaml",
                 "persistence/LNX-PERSIST-0005.yaml",
+                "persistence/LNX-PERSIST-0006.yaml",
+                "persistence/LNX-PERSIST-0007.yaml",
             ]
         );
         let set = load_rule_set(&files);
@@ -216,10 +219,10 @@ fn the_starter_yara_rules_compile_and_match_only_the_generated_test_file() {
 #[test]
 fn the_repository_pack_matches_its_manifest() {
     let set = repository_rules();
-    assert_eq!(set.rules().len(), 10);
+    assert_eq!(set.rules().len(), 13);
     for rule in set.rules() {
         let id = rule.id().as_str();
-        if id.starts_with("LNX-PERSIST-") || id == "LNX-C2-0002" {
+        if id.starts_with("LNX-PERSIST-") || matches!(id, "LNX-C2-0002" | "LNX-C2-0003") {
             assert_eq!(rule.class(), RuleClass::Sensitive);
         }
         assert_eq!(rule.status(), Status::Experimental);
@@ -530,7 +533,6 @@ fn a_persistence_alert_needs_a_change_to_a_direct_child() {
         "/etc/cron.d/",
         "/etc/cron.d/sub/job",
         "/etc/cron.daily/job",
-        "/etc/crontab",
         "/srv/etc/cron.d/job",
         "/etc/systemd/system",
         "/etc/systemd/system/multi-user.target.wants/a.service",
@@ -560,6 +562,107 @@ fn a_persistence_alert_needs_a_change_to_a_direct_child() {
             }),
         ] {
             assert_eq!(only_alert(&rules, &file_event(payload)), None);
+        }
+    }
+    // /etc/crontab is still outside the /etc/cron.d and systemd rules.
+    for payload in [
+        EventPayload::FileCreate(file("/etc/crontab")),
+        EventPayload::FileWriteClose(file("/etc/crontab")),
+        renamed("/etc/cron.d/job", "/etc/crontab"),
+        renamed("/etc/systemd/system/a.service", "/etc/crontab"),
+    ] {
+        let alert = only_alert(&rules, &file_event(payload)).unwrap();
+        assert_eq!(alert.rule_id.as_str(), Some("LNX-PERSIST-0006"));
+    }
+}
+
+#[test]
+fn startup_and_authorization_events_need_no_actor_and_ignore_removals() {
+    let rules = CompiledRules::new(Arc::new(repository_rules()), Mode::Protect, &[]).unwrap();
+    let system = "LNX-PERSIST-0006";
+    let user = "LNX-PERSIST-0007";
+    for (id, path) in [
+        (system, "/etc/crontab"),
+        (system, "/etc/profile"),
+        (system, "/etc/bash.bashrc"),
+        (system, "/etc/profile.d/env.sh"),
+        (user, "/home/<user>/.ssh/authorized_keys"),
+        (user, "/home/<user>/.ssh/authorized_keys2"),
+        (user, "/home/<user>/.profile"),
+        (user, "/home/<user>/.bashrc"),
+        (user, "/home/<user>/.bash_profile"),
+        (user, "/home/<user>/.zshrc"),
+        (user, "/home/<user>/.config/autostart/example.desktop"),
+        (user, "/home/<user>/.config/systemd/user/example.service"),
+        (user, "/home/<user>/.config/systemd/user/example.timer"),
+    ] {
+        for payload in [
+            EventPayload::FileCreate(identified_file(path)),
+            EventPayload::FileWriteClose(identified_file(path)),
+            renamed("/tmp/staged", path),
+        ] {
+            let mut event = file_event(payload);
+            event.proc = None;
+            let alert = only_alert(&rules, &event).unwrap();
+            assert_eq!(alert.rule_id.as_str(), Some(id));
+            assert_eq!(alert.severity, Severity::Medium);
+            assert_eq!(alert.confidence, Confidence::Low);
+            assert!(alert.evidence.processes.items().is_empty());
+            assert_eq!(alert.evidence.files.items()[0].path.as_str(), Some(path));
+        }
+        for payload in [
+            EventPayload::FileDelete(file(path)),
+            EventPayload::FileAttrChange(file(path)),
+            EventPayload::FileSensitiveRead(SensitiveRead {
+                path: path.into(),
+                id: None,
+                target: None,
+            }),
+            renamed(path, "/tmp/retired"),
+            EventPayload::FileWriteClose(FileEvent {
+                path: PathText::from_partial_bytes(path.as_bytes()),
+                ..file(path)
+            }),
+        ] {
+            assert_eq!(only_alert(&rules, &file_event(payload)), None, "{path}");
+        }
+    }
+}
+
+#[test]
+fn startup_and_authorization_rules_ignore_adjacent_paths() {
+    let rules = CompiledRules::new(Arc::new(repository_rules()), Mode::Audit, &[]).unwrap();
+    for path in [
+        "/etc/crontab.bak",
+        "/etc/profile~",
+        "/etc/bash.bashrc.d/tool.sh",
+        "/etc/profile.d/sub/tool.sh",
+        "/etc/profile.d/tool.sh.tmp",
+        "/etc/profile.d/tool.csh",
+        "/srv/etc/profile",
+        "/root/.profile",
+        "/home//.profile",
+        "/home/./.bashrc",
+        "/home/../.zshrc",
+        "/home/<user>/sub/.bashrc",
+        "/home/<user>/.bashrc~",
+        "/home/<user>/.ssh/authorized_keys.bak",
+        "/home/<user>/.ssh/authorized_keys3",
+        "/home/<user>/.ssh/id_ed25519",
+        "/home/<user>/.ssh/known_hosts",
+        "/home/<user>/Downloads/example.desktop",
+        "/home/<user>/.config/autostart/sub/example.desktop",
+        "/home/<user>/.config/autostart/example.desktop.old",
+        "/home/<user>/.config/systemd/user/example.socket",
+        "/home/<user>/.config/systemd/user/example.timer.swp",
+        "/home/<user>/.config/systemd/user/default.target.wants/example.service",
+    ] {
+        for payload in [
+            EventPayload::FileCreate(identified_file(path)),
+            EventPayload::FileWriteClose(identified_file(path)),
+            renamed("/home/<user>/.profile", path),
+        ] {
+            assert_eq!(only_alert(&rules, &file_event(payload)), None, "{path}");
         }
     }
 }
@@ -762,28 +865,34 @@ fn identified_file(path: &str) -> FileEvent {
     }
 }
 
-#[test]
-fn shm_exec_then_unlisted_outbound_tcp_attempt() {
+fn check_outbound_attempt(first: Event, id: &str) {
     let rules = rules_with_addresses(Mode::Protect, "192.0.2.0/25\n");
-    let first = verified_exec("/dev/shm/build/tool".into());
     let check = |payload| sequence_alert(&rules, &first, &follow_up(payload));
     for remote in [REMOTE, "[2001:db8::2]:443"] {
         let last = follow_up(EventPayload::NetConnect(connection(Some(remote))));
         assert_eq!(only_alert(&rules, &last), None);
         let alert = sequence_alert(&rules, &first, &last).unwrap();
-        assert_eq!(alert.rule_id.as_str(), Some("LNX-C2-0002"));
+        assert_eq!(alert.rule_id.as_str(), Some(id));
+        assert_eq!(alert.evidence.files.items()[0].id, Some(FileId::new(1, 7)));
     }
     for remote in [
         None,
         Some("0.0.0.0:443"),
+        Some("10.0.0.0:443"),
+        Some("100.64.0.0:443"),
         Some("127.0.0.1:443"),
         Some("[::ffff:127.0.0.1]:443"),
         Some("169.254.1.0:443"),
+        Some("172.16.0.0:443"),
         Some("192.168.1.0:443"),
+        Some("224.0.0.1:443"),
+        Some("255.255.255.255:443"),
         Some("[::]:443"),
         Some("[::1]:443"),
         Some("[fe80::1]:443"),
         Some("[fd00::1]:443"),
+        Some("[fec0::1]:443"),
+        Some("[ff02::1]:443"),
     ] {
         assert_eq!(check(EventPayload::NetConnect(connection(remote))), None);
     }
@@ -804,6 +913,47 @@ fn shm_exec_then_unlisted_outbound_tcp_attempt() {
     let (mode, hit) = hits.iter().next().unwrap();
     assert_eq!(mode, Mode::Audit);
     assert_eq!(hit.rule.id().as_str(), "LNX-C2-0001");
+}
+
+#[test]
+fn shm_exec_then_unlisted_outbound_tcp_attempt() {
+    check_outbound_attempt(verified_exec("/dev/shm/build/tool".into()), "LNX-C2-0002");
+}
+
+fn fileless(mut event: Event, kind: Fileless) -> Event {
+    let EventPayload::ProcessExec(image) = &mut event.payload else {
+        unreachable!()
+    };
+    image.fileless = Some(kind);
+    event
+}
+
+#[test]
+fn fileless_exec_then_unlisted_outbound_tcp_attempt() {
+    let rules = CompiledRules::new(Arc::new(repository_rules()), Mode::Protect, &[]).unwrap();
+    for (path, kind) in [
+        ("/memfd:tool (deleted)", Fileless::Memfd),
+        ("/var/tmp/tool (deleted)", Fileless::Deleted),
+    ] {
+        let named = verified_exec(path.into());
+        let first = fileless(named.clone(), kind);
+        assert_eq!(only_alert(&rules, &first), None);
+        check_outbound_attempt(first.clone(), "LNX-C2-0003");
+        let mut last = follow_up(EventPayload::NetConnect(connection(Some(REMOTE))));
+        let unverified = exec(Some(path.into()), Argv::from_args([path]));
+        assert_eq!(sequence_alert(&rules, &named, &last), None);
+        let missing_id = fileless(unverified, kind);
+        assert_eq!(sequence_alert(&rules, &missing_id, &last), None);
+        let mut late = last.clone();
+        late.ts_mono_ns = MonoTime::from_nanos(60_000_000_002);
+        assert_eq!(sequence_alert(&rules, &first, &late), None);
+        last.proc = Some(ProcessRef::new(ProcessKey::new(42, 2)));
+        assert_eq!(sequence_alert(&rules, &first, &last), None);
+        last.proc = None;
+        assert_eq!(sequence_alert(&rules, &first, &last), None);
+    }
+    let shm = verified_exec("/dev/shm/tool (deleted)".into());
+    check_outbound_attempt(fileless(shm, Fileless::Deleted), "LNX-C2-0002");
 }
 
 #[test]

@@ -156,7 +156,7 @@ image_run() (
 	PATH=$tmp/bin:$PATH
 	# shellcheck disable=SC2034 # read by the sourced script
 	VM_TEST_LIB=1
-	# shellcheck source=/dev/null
+	# shellcheck source=scripts/vm-test.sh
 	. "$script"
 	fixture_pin=$1
 	shift

@@ -21,7 +21,8 @@ serde_json.workspace = true
 # away with poll(2) (`follow.rs`); already in the tree through
 # trusted-files and, before P1.4.7, a dev-dependency here (signals to the
 # agent in the integration tests, which use it from here now).
-rustix = { workspace = true, features = ["std", "event"] }
+# `fs`: publish update status relative to the checked directory descriptor.
+rustix = { workspace = true, features = ["std", "event", "fs"] }
 # posix_spawn(3) for syte-session (`session/spawn.rs`): std's Command
 # links weak glibc 2.39 symbols the loader of Ubuntu 22.04 and CentOS
 # Stream 9 warns about. Already in Cargo.lock through the agent.

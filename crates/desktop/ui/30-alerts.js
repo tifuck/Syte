@@ -110,9 +110,12 @@
     try { return Boolean(new URL(`https://[${match[1]}]`).hostname); } catch { return false; }
   }
 
+  const networkSequence = rule => rule === 'LNX-C2-0002' || rule === 'LNX-C2-0003';
+  const networkRule = rule => rule === 'LNX-C2-0001' || networkSequence(rule);
+
   function connectionAttempt(evt, cited) {
     const { rule_id, evidence: ev } = evt.payload;
-    if (rule_id !== 'LNX-C2-0001' && rule_id !== 'LNX-C2-0002') return false;
+    if (!networkRule(rule_id)) return false;
     const refs = items(ev.events);
     const connections = items(ev.connections);
     const peer = connections[0];
@@ -121,8 +124,8 @@
       !refs.every(ref => ref?.boot_id === evt.boot_id && decimal(ref.event_id) && ref.event_id !== evt.event_id) ||
       (refs.length === 2 && refs[0].event_id === refs[1].event_id) || peer?.direction !== 'outbound' ||
       peer.protocol !== 'tcp' || !endpoint(peer.remote) || (peer.local !== undefined && !endpoint(peer.local))) return false;
-    // The queue has only the alert's recorded evidence. Detail also checks its source event.
-    if (!cited) return true;
+    // Only the cited exec carries the fileless marker, not the queue entry.
+    if (!cited) return rule_id !== 'LNX-C2-0003';
     const last = cited.at(-1)?.event;
     const target = last?.payload;
     return last?.kind === 'net.connect' && sameProcess(evt, last) && target?.direction === peer.direction &&
@@ -133,6 +136,7 @@
     switch (row.body.alert.payload.rule_id) {
       case 'LNX-C2-0001': return attempt ? 'Connection attempt to a listed IP' : 'IP indicator match';
       case 'LNX-C2-0002': return attempt ? 'TCP connection attempt · /dev/shm rule' : 'Execution and network rule match';
+      case 'LNX-C2-0003': return attempt ? 'Fileless execution then a TCP attempt' : 'Fileless execution rule match';
       default: return row.title || 'Untitled alert';
     }
   }
@@ -210,7 +214,7 @@
       choice.append(' ', el('span', '', count));
       controls.append(choice);
     }
-    controls.append(el('small', '', 'Latest changes first'));
+    controls.append(el('small', '', 'Latest first · Ctrl K for full ID'));
     const today = iso(ctx.now).slice(0, 10);
     function populate() {
       const index = filters.findIndex(([name]) => name === filter);
@@ -373,7 +377,7 @@
     const lineage = chain.map((proc, i) => processNode(proc, i === chain.length - 1 ? 'Process' : 'Ancestor'));
     const related = [];
     if (ev.target) related.push(processNode(ev.target, 'Target process'));
-    const unconfirmed = !attempt && ['LNX-C2-0001', 'LNX-C2-0002'].includes(evt.payload.rule_id);
+    const unconfirmed = !attempt && networkRule(evt.payload.rule_id);
     const role = attempt ? 'Connection attempt' : unconfirmed ? 'Network evidence' : 'Connection';
     for (const conn of items(ev.connections).slice(0, 16)) {
       related.push({ role, name: text(conn?.remote ?? conn?.local),
@@ -476,13 +480,15 @@
   }
 
   function sequenceRule(row) {
-    return ['LNX-C2-0002', 'LNX-PERSIST-0005'].includes(row.body.alert.payload.rule_id);
+    const rule = row.body.alert.payload.rule_id;
+    return networkSequence(rule) || rule === 'LNX-PERSIST-0005';
   }
 
   function sequenceSummary(evt, cited, attempt) {
     const first = cited[0]?.event;
     const last = cited[1]?.event;
-    const network = evt.payload.rule_id === 'LNX-C2-0002';
+    const network = networkSequence(evt.payload.rule_id);
+    const fileless = evt.payload.rule_id === 'LNX-C2-0003';
     const snapshot = first?.proc?.snapshot;
     const target = last?.payload;
     const path = value => {
@@ -501,13 +507,16 @@
     const complete = network ? attempt :
       ['file.write_close', 'file.rename_to'].includes(last?.kind) && id(target?.id) && path(target.path);
     if (first?.kind !== 'process.exec') return { issue: 'Earlier execution unavailable. The remaining evidence cannot confirm the sequence.' };
+    const kind = first.payload?.fileless;
+    const origin = fileless ? kind === 'memfd' || kind === 'deleted' : path(snapshot?.exe);
     if (cited.length !== 2 || evt.payload.evidence.events?.truncated || !complete ||
-      !id(snapshot?.exe_id) || !path(snapshot.exe) || !hostId(evt.host_id) || !sameProcess(evt, first) || !sameProcess(evt, last)) {
+      !id(snapshot?.exe_id) || !origin || !hostId(evt.host_id) || !sameProcess(evt, first) || !sameProcess(evt, last)) {
       return { issue: 'Incomplete or inconsistent evidence. The sequence cannot be confirmed.' };
     }
     const elapsed = BigInt(last.ts_mono_ns) - BigInt(first.ts_mono_ns);
     if (elapsed < 0n || elapsed > 60000000000n) return { issue: 'Citation times do not confirm the 60-second sequence.' };
-    const steps = network ? 'execution from /dev/shm, then an outbound TCP attempt' : 'execution, then a cron or systemd file event';
+    const steps = fileless ? `fileless execution (${kind}), then an outbound TCP attempt` :
+      network ? 'execution from /dev/shm, then an outbound TCP attempt' : 'execution, then a cron or systemd file event';
     return { summary: `Syte observed ${steps} under the same process key within 60 seconds. ` +
       `Time between observations: ${Number(elapsed) / 1000000} ms.` };
   }
@@ -631,6 +640,13 @@
       case 'LNX-C2-0002':
         if (!attempt) return 'Check the cited events before linking the process to network activity.';
         return 'The destination falls outside the rule’s excluded ranges but may still be on this host. The attempt does not prove contact or malware. Check the process, parent and destination against expected builds or tests.';
+      case 'LNX-C2-0003':
+        if (!attempt) return 'Check the cited executable ID, fileless marker and network event before linking these observations.';
+        return 'Check the parent and destination against expected updates or sandbox activity. A process can switch programs. The attempt does not prove contact, identify which program made it or establish malware.';
+      case 'LNX-PERSIST-0006':
+        return 'Compare this system shell startup or crontab path with planned package and administrator updates. The event does not identify the writer or show that a command ran.';
+      case 'LNX-PERSIST-0007':
+        return 'Check whether the user expected an SSH authorization, shell, autostart or user unit update. The event does not identify the writer or show that access was granted or a program ran.';
       case 'LNX-PERSIST-0005':
         return 'Execution from a temporary directory is unusual alongside a cron or systemd file event. Compare the target and parent process with planned maintenance. The events do not establish file contents, enablement or malware.';
       case 'LNX-PERSIST-0001':
@@ -847,21 +863,26 @@
       data = await show(id);
     } catch (error) {
       if (ctx.signal.aborted) return;
-      pending.replaceWith(warning(error.title), note(error.message), button('Retry', refresh));
-      announce(`Alert unavailable. ${error.title}`);
+      const message = error.title === 'Not found' ? 'No stored alert has this ID. It may have been pruned.' :
+        error.title === 'Response too large' ? 'This alert and its evidence exceed the desktop response limit.' : error.message;
+      pending.replaceWith(warning(error.title), note(message), button('Retry', refresh));
+      if (window.Agent.alertId(id)) detail.prepend(el('code', '', id));
+      announce(`Alert unavailable. ${error.title}. ${message}`);
       return;
     }
     if (ctx.signal.aborted) return;
     pending.remove();
     const current = listed && listed.body.cursor === data.alert.body.cursor && listed.state === data.alert.state &&
       listed.activity === data.alert.activity;
-    if (!listed) detail.append(warning('Selected alert is outside the loaded list or time range.'));
+    if (!linked && data.alert.activity) article.setAttribute('aria-label', 'Selected activity');
+    if (!listed) detail.append(warning(`Selected ${data.alert.activity ? 'activity' : 'alert'} is outside the loaded list or time range.`));
     else if (!current) detail.append(warning('Alert changed since the list was read. Refresh to update the list.'));
     const review = reviewEvidence(data);
     const title = findingTitle(data.alert, review.attempt);
     const info = header(detail, bar, data.alert, ctx.signal, title);
     evidence(detail, data, review);
     announce(`${title} · ${data.alert.severity} · ${data.alert.activity ? 'activity' : data.alert.state}`);
-    acknowledgement(info, data.alert, current, ctx.signal);
+    if (listed && !ctx.newerError) acknowledgement(info, data.alert, current, ctx.signal);
+    else ackResult = null;
   });
 })();

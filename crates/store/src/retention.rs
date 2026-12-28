@@ -13,6 +13,11 @@ use crate::{Error, Result, Store};
 /// size cap.
 pub const PRUNE_BATCH_MAX: usize = 1024;
 
+/// Headroom inside the agent's live-page budget for acknowledgements and
+/// their audit records (16 default SQLite pages). Not a disk reservation:
+/// operator and recovery writes remain possible even above the budget.
+pub const ACK_HEADROOM_BYTES: u64 = 64 * 1024;
+
 /// What the store keeps (P5.3.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Retention {
@@ -21,13 +26,15 @@ pub struct Retention {
     /// How long an action audit record stays after it was written, once
     /// its alert is gone or if it names none.
     pub audit_max_age: Duration,
-    /// The size cap: bytes of database pages in use (free pages not
-    /// counted). Above it the least recently changed alerts go, the
-    /// acknowledged ones first, whatever their age and incident.
+    /// Bytes of database pages in use (free pages not counted). The agent
+    /// passes this ceiling to [`Store::store_alert_bounded`] and
+    /// [`Store::update_alert_bounded`], which leave [`ACK_HEADROOM_BYTES`]
+    /// untouched, and uses [`Store::prune_acknowledged`] to reclaim space.
     pub max_bytes: u64,
 }
 
-/// What one [`Store::prune`] call did.
+/// Removals from one pruning call. [`Store::prune_acknowledged`] also reports
+/// committed admission removals since the last successful call, once.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Pruned {
     /// Alerts removed by age.
@@ -42,9 +49,18 @@ pub struct Pruned {
     pub audit: usize,
     /// Bytes of pages in use after the call.
     pub bytes: u64,
-    /// A batch was full, the store is still above the cap or free pages
-    /// are left to give back: call again.
+    /// Run another batch now. Being over the cap alone is not enough:
+    /// there may be nothing eligible for removal.
     pub more: bool,
+}
+
+/// Connection-local walks and unreported counts, never an eviction request.
+/// Neither walk changes the client's durable replay cursor.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct PruneProgress {
+    acked_after: i64,
+    audit_after: i64,
+    admissions: Pruned,
 }
 
 /// Acknowledged alerts in acknowledgement order (an acknowledgement takes
@@ -53,12 +69,28 @@ pub struct Pruned {
 /// `alerts_by_ack_change`.
 const ACKED_OLDEST: &str = "SELECT seq, acked_at_ns, EXISTS (SELECT 1 FROM incident_alerts AS l \
      JOIN incidents AS i ON i.seq = l.incident_seq WHERE l.alert_seq = alerts.seq \
-     AND i.closed_ns IS NULL) FROM alerts WHERE (acked_at_ns IS NOT NULL) = 1 \
-     ORDER BY changed_seq LIMIT ?1";
+     AND i.closed_ns IS NULL), changed_seq FROM alerts WHERE (acked_at_ns IS NOT NULL) = 1 \
+     AND changed_seq > ?2 ORDER BY changed_seq LIMIT ?1";
 
 /// Alerts of one acknowledgement state, least recently changed first.
 const OLDEST_CHANGED: &str = "SELECT seq FROM alerts WHERE (acked_at_ns IS NOT NULL) = ?1 \
      ORDER BY changed_seq LIMIT ?2";
+
+// One small pass inside the pending alert's transaction. Bound payload
+// bytes even for shared events; octet_length reads SQLite's record headers.
+const RECLAIM_ALERTS: i64 = 8;
+const RECLAIM_LINKS: i64 = 32;
+const RECLAIM_BYTES: i64 = 1 << 20;
+const RECLAIM_TIME: Duration = Duration::from_millis(25);
+
+// The just-inserted or reopened target is already unacknowledged. Its new
+// change position also excludes it explicitly, even if it was oldest before.
+const RECLAIM_OLDEST: &str = "SELECT seq, octet_length(event) FROM alerts \
+     WHERE (acked_at_ns IS NOT NULL) = 1 AND changed_seq < ?1 ORDER BY changed_seq LIMIT ?2";
+
+const RECLAIM_FILES: &str = "SELECT octet_length(e.event) FROM alert_events AS l \
+     LEFT JOIN events AS e ON e.boot_id = l.boot_id AND e.event_id = l.event_id \
+     WHERE l.alert_seq = ?1 LIMIT ?2";
 
 const CITED: &str = "SELECT boot_id, event_id FROM alert_events WHERE alert_seq = ?1";
 
@@ -108,6 +140,11 @@ impl BlockAge {
     }
 }
 
+/// First audit sequence beyond a batch, seeking from the previous page.
+/// The offset is at most PRUNE_BATCH_MAX, even with many pinned receipts.
+const NEXT_AUDIT: &str =
+    "SELECT seq FROM action_audit WHERE seq > ?1 ORDER BY seq LIMIT 1 OFFSET ?2";
+
 /// Audit records older than the cutoff whose alert is not stored, oldest
 /// first. Walks the primary key and passes the records of stored alerts:
 /// the audit grows with operator actions only, and the records of an
@@ -117,7 +154,7 @@ impl BlockAge {
 /// release unclaimed originals after the window, never before audit expiry.
 /// Parse only bounded valid JSON; malformed claim evidence stays pinned.
 const DELETE_OLD_AUDIT: &str = "DELETE FROM action_audit WHERE seq IN (SELECT a.seq \
-     FROM action_audit AS a WHERE a.at_ns < ?1 AND NOT (\
+     FROM action_audit AS a WHERE a.seq > ?6 AND a.seq <= ?7 AND a.at_ns < ?1 AND NOT (\
      CASE WHEN octet_length(a.detail) = 9 THEN a.detail END IS NOT '\"retired\"' AND (\
      (a.outcome = 'pending' AND a.action = 'block_exec' AND a.actor_kind = 'rule') OR \
      (a.outcome = 'pending' AND a.action GLOB 'manual.*' AND a.action != 'manual.block_ip') OR \
@@ -144,14 +181,82 @@ const INCREMENTAL: i64 = 2;
 /// one bounded write per call.
 const VACUUM: &str = "PRAGMA incremental_vacuum(1024)";
 
-/// Bytes of the pages in use, as the connection sees them (inside a
-/// transaction, with its changes).
+/// Live bytes as the connection sees them, including the current transaction.
 fn live_bytes(conn: &Connection) -> Result<u64> {
-    let (pages, size): (i64, i64) =
-        conn.query_row(LIVE_BYTES, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let (pages, size): (i64, i64) = conn
+        .prepare_cached(LIVE_BYTES)?
+        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
     let pages = u64::try_from(pages).map_err(|_| Error::Malformed("page_count"))?;
     let size = u64::try_from(size).map_err(|_| Error::Malformed("page_size"))?;
     Ok(pages.saturating_mul(size))
+}
+
+/// The new evidence links are already visible, so removing an older alert
+/// cannot orphan a shared event. An unsuccessful pass aborts the entire
+/// write. The time bound is cooperative: it cannot interrupt SQLite I/O.
+fn reclaim(tx: &Transaction<'_>, changed: i64, target: u64) -> Result<Pruned> {
+    let start = Instant::now();
+    let candidates: Vec<(i64, i64)> = tx
+        .prepare_cached(RECLAIM_OLDEST)?
+        .query_map([changed, RECLAIM_ALERTS], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut done = Pruned::default();
+    let mut links = RECLAIM_LINKS;
+    let mut budget = RECLAIM_BYTES;
+    for (seq, bytes) in candidates {
+        budget -= bytes;
+        if budget < 0 || start.elapsed() >= RECLAIM_TIME {
+            return Err(Error::Capacity);
+        }
+        let mut sizes = tx.prepare_cached(RECLAIM_FILES)?;
+        for size in sizes.query_map([seq, links + 1], |row| row.get::<_, i64>(0))? {
+            budget -= size?;
+            links -= 1;
+            if links < 0 || budget < 0 {
+                return Err(Error::Capacity);
+            }
+        }
+        if start.elapsed() >= RECLAIM_TIME {
+            return Err(Error::Capacity);
+        }
+        remove_alert(tx, seq, &mut done)?;
+        done.capped += 1;
+        if live_bytes(tx)? <= target && start.elapsed() < RECLAIM_TIME {
+            return Ok(done);
+        }
+    }
+    Err(Error::Capacity)
+}
+
+impl Pruned {
+    fn include_admissions(&mut self, other: Self) {
+        self.capped = self.capped.saturating_add(other.capped);
+        self.events = self.events.saturating_add(other.events);
+        self.incidents = self.incidents.saturating_add(other.incidents);
+    }
+}
+
+impl PruneProgress {
+    pub(super) fn commit_alert(
+        &mut self,
+        tx: Transaction<'_>,
+        changed: i64,
+        max_bytes: u64,
+    ) -> Result<()> {
+        let target = max_bytes.saturating_sub(ACK_HEADROOM_BYTES);
+        if max_bytes == u64::MAX || live_bytes(&tx)? <= target {
+            return tx.commit().map_err(Error::from);
+        }
+        if target == 0 {
+            return Err(Error::Capacity);
+        }
+        let reclaimed = reclaim(&tx, changed, target)?;
+        tx.commit()?;
+        self.admissions.include_admissions(reclaimed);
+        Ok(())
+    }
 }
 
 /// Removes alert `seq` with its links, the cited events no other alert
@@ -180,6 +285,23 @@ fn remove_alert(tx: &Transaction<'_>, seq: i64, done: &mut Pruned) -> Result<()>
 }
 
 impl Store {
+    /// Agent retention (ADR-0016). As with [`Store::prune`], except that
+    /// even the size cap can remove **only acknowledged** alerts. Age and
+    /// audit walks resume past pinned or young rows. The batch limit applies
+    /// to new work; the counts also include earlier successful admission
+    /// reclamation on this connection, without scheduling more work for it.
+    pub fn prune_acknowledged(
+        &mut self,
+        retention: &Retention,
+        now: WallTime,
+        batch: usize,
+    ) -> Result<Pruned> {
+        let mut done = self.prune_with_clock(retention, now, batch, true, Instant::now)?;
+        done.include_admissions(std::mem::take(&mut self.pruning.admissions));
+        Ok(done)
+    }
+
+    /// Low-level pruning, **not for agent use**: may delete open alerts.
     /// Removes what `retention` no longer keeps at `now`, at most `batch`
     /// alerts (1 to [`PRUNE_BATCH_MAX`]) by age and as many again by
     /// the size cap, in one transaction; then gives back at most 4 MiB of
@@ -205,7 +327,7 @@ impl Store {
     /// Removals take no change position: a client catching up does not
     /// see them.
     pub fn prune(&mut self, retention: &Retention, now: WallTime, batch: usize) -> Result<Pruned> {
-        self.prune_with_clock(retention, now, batch, Instant::now)
+        self.prune_with_clock(retention, now, batch, false, Instant::now)
     }
 
     fn prune_with_clock(
@@ -213,6 +335,7 @@ impl Store {
         retention: &Retention,
         now: WallTime,
         batch: usize,
+        acknowledged_only: bool,
         clock: impl FnOnce() -> Instant,
     ) -> Result<Pruned> {
         let batch = batch.clamp(1, PRUNE_BATCH_MAX);
@@ -224,60 +347,100 @@ impl Store {
         let block_cutoff = cutoff(BLOCK_WINDOW);
         let (cutoff, audit_cutoff) = (cutoff(retention.max_age), cutoff(retention.audit_max_age));
         let mut done = Pruned::default();
+        let mut progress = if acknowledged_only {
+            self.pruning
+        } else {
+            PruneProgress::default()
+        };
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mature = self.block_age.through(&tx, clock())?;
 
-        let acked: Vec<(i64, i64, bool)> = tx
+        let acked: Vec<(i64, i64, bool, i64)> = tx
             .prepare_cached(ACKED_OLDEST)?
-            .query_map([limit], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .query_map([limit + 1, progress.acked_after], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
             .collect::<rusqlite::Result<_>>()?;
-        let mut kept = false;
-        for &(seq, acked_at, open) in &acked {
-            if acked_at >= cutoff {
-                kept = true;
+        for &(seq, acked_at, open, _) in acked.iter().take(batch) {
+            if acked_at >= cutoff && !acknowledged_only {
                 break;
             }
-            if open {
-                kept = true;
+            if open || acked_at >= cutoff {
                 continue;
             }
             remove_alert(&tx, seq, &mut done)?;
             done.expired += 1;
         }
-        let mut more = !kept && acked.len() == batch;
 
+        let mut through = i64::MAX;
+        if acknowledged_only {
+            let next: Option<i64> = tx
+                .prepare_cached(NEXT_AUDIT)?
+                .query_row([progress.audit_after, limit], |row| row.get(0))
+                .optional()?;
+            if let Some(next) = next {
+                through = next - 1;
+            }
+        }
         done.audit = tx.prepare_cached(DELETE_OLD_AUDIT)?.execute(params![
             audit_cutoff,
             limit,
             block_cutoff,
             crate::manual::NFT_UNKNOWN,
             mature,
+            progress.audit_after,
+            through,
         ])?;
-        more |= done.audit == batch;
+        // A pinned prefix must not hide later rows. Resume at the next
+        // periodic run instead of spinning if a page freed nothing.
+        progress.acked_after = if acked.len() > batch {
+            acked[batch - 1].3
+        } else {
+            0
+        };
+        progress.audit_after = if through < i64::MAX { through } else { 0 };
+        let mut more = if acknowledged_only {
+            (done.expired > 0 && progress.acked_after > 0)
+                || (done.audit > 0 && progress.audit_after > 0)
+        } else {
+            done.expired == batch || done.audit == batch
+        };
 
         let mut bytes = live_bytes(&tx)?;
-        for acknowledged in [true, false] {
-            if bytes <= retention.max_bytes || done.capped == batch {
+        let target = retention.max_bytes;
+        let states: &[bool] = if acknowledged_only {
+            &[true]
+        } else {
+            &[true, false]
+        };
+        for &acknowledged in states {
+            if bytes <= target || done.capped == batch {
                 break;
             }
-            let left = i64::try_from(batch - done.capped).map_err(|_| Error::Encode)?;
+            let left = batch - done.capped;
+            let fetch = i64::try_from(left + 1).map_err(|_| Error::Encode)?;
             let oldest: Vec<i64> = tx
                 .prepare_cached(OLDEST_CHANGED)?
-                .query_map(params![acknowledged, left], |row| row.get(0))?
+                .query_map(params![acknowledged, fetch], |row| row.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
-            for seq in oldest {
+            let pending = oldest.len() > left;
+            for seq in oldest.into_iter().take(left) {
                 remove_alert(&tx, seq, &mut done)?;
                 done.capped += 1;
                 bytes = live_bytes(&tx)?;
-                if bytes <= retention.max_bytes {
+                if bytes <= target {
                     break;
                 }
             }
+            more |= bytes > target && pending;
         }
-        more |= done.capped > 0 && bytes > retention.max_bytes;
+        more |= !acknowledged_only && done.capped > 0 && bytes > target;
         tx.commit()?;
+        if acknowledged_only {
+            self.pruning = progress;
+        }
 
         let vacuum: i64 = self
             .conn
@@ -324,12 +487,32 @@ mod tests {
         let store = Store::open(&tmp.path().join("state")).unwrap();
         let boot: &[u8] = &[7; 16];
 
-        let acked = plan(&store, ACKED_OLDEST, &[&10i64]);
-        uses(&acked, "alerts", "alerts_by_ack_change", "<expr>=?");
+        let acked = plan(&store, ACKED_OLDEST, &[&10i64, &0i64]);
+        uses(
+            &acked,
+            "alerts",
+            "alerts_by_ack_change",
+            "<expr>=? AND changed_seq>?",
+        );
         uses(&acked, "l", "INTEGER PRIMARY KEY", "rowid=?");
         uses(&acked, "i", "INTEGER PRIMARY KEY", "rowid=?");
         let oldest = plan(&store, OLDEST_CHANGED, &[&true, &10i64]);
         uses(&oldest, "alerts", "alerts_by_ack_change", "<expr>=?");
+        let reclaim = plan(&store, RECLAIM_OLDEST, &[&10i64, &RECLAIM_ALERTS]);
+        uses(
+            &reclaim,
+            "alerts",
+            "alerts_by_ack_change",
+            "<expr>=? AND changed_seq<?",
+        );
+        let sizes = plan(&store, RECLAIM_FILES, &[&1i64, &RECLAIM_LINKS]);
+        uses(&sizes, "l", "PRIMARY KEY", "alert_seq=?");
+        uses(
+            &sizes,
+            "e",
+            "sqlite_autoindex_events_1",
+            "boot_id=? AND event_id=?",
+        );
 
         let cited = plan(&store, CITED, &[&1i64]);
         uses(&cited, "alert_events", "PRIMARY KEY", "alert_seq=?");
@@ -352,14 +535,25 @@ mod tests {
         uses(&latest, "action_audit", "INTEGER PRIMARY KEY", "rowid>?");
 
         // The audit walk passes the records of stored alerts in key order:
-        // one lookup per record, no sort.
+        // one lookup per record, no sort. Seek directly to the bounded page.
+        let next = plan(&store, NEXT_AUDIT, &[&1i64, &10i64]);
+        uses(&next, "action_audit", "INTEGER PRIMARY KEY", "rowid>?");
         let audit = plan(
             &store,
             DELETE_OLD_AUDIT,
-            &[&0i64, &10i64, &0i64, &crate::manual::NFT_UNKNOWN, &0i64],
+            &[
+                &0i64,
+                &10i64,
+                &0i64,
+                &crate::manual::NFT_UNKNOWN,
+                &0i64,
+                &1i64,
+                &11i64,
+            ],
         );
         uses(&audit, "alerts", "sqlite_autoindex_alerts_1", key);
-        assert!(audit.iter().any(|d| d == "SCAN a"), "{audit:?}");
+        uses(&audit, "a", "INTEGER PRIMARY KEY", "rowid>? AND rowid<?");
+        assert!(!audit.iter().any(|d| d == "SCAN a"), "{audit:?}");
     }
 
     #[test]
@@ -423,8 +617,9 @@ mod tests {
                 max_bytes: u64::MAX,
             };
             let now = WallTime::from_unix_nanos(wall * 1_000_000_000_u64);
+            let at = start + Duration::from_secs(elapsed);
             store
-                .prune_with_clock(&limits, now, 8, || start + Duration::from_secs(elapsed))
+                .prune_with_clock(&limits, now, 8, false, || at)
                 .unwrap()
                 .audit
         };

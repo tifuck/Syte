@@ -62,13 +62,14 @@ pub use incidents::{
 };
 pub use manual::ManualLog;
 pub use preexec::ExecIntent;
-pub use retention::{PRUNE_BATCH_MAX, Pruned, Retention};
+pub use retention::{ACK_HEADROOM_BYTES, PRUNE_BATCH_MAX, Pruned, Retention};
 
 /// The local store: one connection to the database in the state directory.
 #[derive(Debug)]
 pub struct Store {
     conn: Connection,
     block_age: retention::BlockAge,
+    pruning: retention::PruneProgress,
 }
 
 impl Store {
@@ -99,6 +100,7 @@ impl Store {
         Self {
             conn,
             block_age: retention::BlockAge::default(),
+            pruning: retention::PruneProgress::default(),
         }
     }
 }

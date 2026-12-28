@@ -38,6 +38,7 @@
 //!   (`assembly_lost`), read from the program's per-CPU counter about once
 //!   a second and at stop. Kernel losses never reach `seen`.
 
+mod flows;
 mod records;
 
 pub use records::{ConnectSnapshot, HookSnapshot, LifecycleSnapshot};
@@ -55,10 +56,10 @@ use aya::programs::{RawTracePoint, TracePoint};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::time::{ClockId, Timespec, clock_gettime};
 use syte_common::{
-    EventKind, Ident, MessageText, ParseError, ProcessKey, Sensor, SensorContext, SensorError,
-    WallTime,
+    CheckHistory, CheckScope, CheckTimes, EventKind, Ident, MessageText, ParseError, ProcessKey,
+    SendError, Sensor, SensorContext, SensorError, WallTime,
 };
-use syte_sensor_linux_ebpf::connect::{self as connect_abi, CONNECT_ABI};
+use syte_sensor_linux_ebpf::connect::{self as connect_abi, CONNECT_ABI, FlowRecord};
 use syte_sensor_linux_ebpf::exec::{EXEC_ABI, EXEC_RECORD_MAX_SIZE, earlier_version};
 use syte_sensor_linux_ebpf::lifecycle::{LIFECYCLE_ABI, counts, first_word};
 
@@ -109,6 +110,8 @@ pub struct ExecCounters {
     exe_id_unverified: AtomicU64,
     lifecycle: records::LifecycleCounters,
     connect: records::ConnectCounters,
+    flows: flows::Counters,
+    history: CheckHistory,
 }
 
 /// A copy of [`ExecCounters`].
@@ -156,6 +159,21 @@ pub struct ExecCountersSnapshot {
 }
 
 impl ExecCounters {
+    /// Last successful queue admissions and TCP transition observations.
+    pub fn successes(&self, times: &mut CheckTimes) {
+        times.include(&self.history);
+    }
+
+    fn record(&self, scopes: &[Option<CheckScope>]) {
+        if scopes.iter().any(Option::is_some)
+            && let Some(now) = Clock::boot_ns()
+        {
+            for &scope in scopes.iter().flatten() {
+                self.history.record(scope, now);
+            }
+        }
+    }
+
     /// The current values.
     pub fn snapshot(&self) -> ExecCountersSnapshot {
         let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
@@ -247,6 +265,8 @@ trait Source {
     fn drops(&self) -> Option<[u64; 2]>;
     fn store_lifecycle_counts(&self, counters: &records::LifecycleCounters);
     fn store_connect_counts(&self, counters: &ExecCounters);
+    fn has_flows(&self) -> bool;
+    fn next_flow(&mut self) -> Option<Result<FlowRecord, connect_abi::DecodeError>>;
 }
 
 /// Aya owns the links until explicitly detached or the object is dropped.
@@ -260,6 +280,7 @@ struct Kernel {
     drops: PerCpuArray<MapData, u64>,
     counts: Result<PerCpuArray<MapData, u64>, SensorError>,
     connect_counts: Result<PerCpuArray<MapData, u64>, SensorError>,
+    flows: Option<flows::Maps>,
 }
 
 impl Kernel {
@@ -296,6 +317,7 @@ impl Kernel {
         };
         let counts = count_map(COUNTS, counts::LEN);
         let connect_counts = count_map(CONNECT_COUNTS, connect_abi::counts::LEN);
+        let flows = flows::Maps::take(&mut ebpf);
         Ok(Self {
             ebpf,
             exec: None,
@@ -306,6 +328,7 @@ impl Kernel {
             drops,
             counts,
             connect_counts,
+            flows,
         })
     }
 }
@@ -422,6 +445,17 @@ impl Source for Kernel {
         if let Ok(map) = &self.connect_counts {
             counters.store_connect_counts(|index| sum(map, index));
         }
+        if let Some(maps) = &self.flows {
+            maps.sample(&counters.flows);
+        }
+    }
+
+    fn has_flows(&self) -> bool {
+        self.flows.is_some()
+    }
+
+    fn next_flow(&mut self) -> Option<Result<FlowRecord, connect_abi::DecodeError>> {
+        self.flows.as_mut()?.next()
     }
 }
 
@@ -574,6 +608,7 @@ struct Batch {
 struct Reader {
     buf: Vec<u8>,
     recent: RecentExits,
+    flows: flows::Recent,
 }
 
 /// Clear coverage before detach, including when the sensor unwinds.
@@ -581,6 +616,7 @@ struct Ready<'a>(&'a ExecCounters);
 
 impl Drop for Ready<'_> {
     fn drop(&mut self) {
+        self.0.flows.set_available(false);
         let (life, connect) = (&self.0.lifecycle, &self.0.connect);
         for hook in [&life.fork, &life.exit, &connect.hook] {
             hook.attached.store(0, Ordering::Relaxed);
@@ -609,6 +645,9 @@ impl ExecSensor {
                 ExecCounters::add(&hook.attach_failed, 1);
             }
         }
+        self.counters
+            .flows
+            .set_available(report.connect.is_ok() && source.has_flows());
         self.counters.attached.store(1, Ordering::Release);
         let ready = Ready(&self.counters);
         if let Some(notify) = &self.on_attach {
@@ -653,7 +692,13 @@ impl ExecSensor {
                 self.store_drops(source);
                 next_drops = now + DROPS_EVERY;
             }
-            if !full && pending.is_empty() {
+            // Never wait on the optional ring. Give the process ring first
+            // turn again after each flow quota, even under a flow flood.
+            let (more_flows, flow) = reader
+                .flows
+                .drain(source, &self.counters.flows, flows::BATCH);
+            self.counters.record(&[flow]);
+            if !full && pending.is_empty() && !more_flows {
                 let timeout = STOP_POLL.min(next_drops.saturating_duration_since(now));
                 if let Err(reason) = source.wait(timeout) {
                     outcome = Err(failed(&reason));
@@ -716,6 +761,10 @@ impl ExecSensor {
         if !detached || !complete {
             ExecCounters::add(&self.counters.backlog_unknown, 1);
         }
+        let (_, flow) = reader
+            .flows
+            .drain(source, &self.counters.flows, SHUTDOWN_MAX);
+        self.counters.record(&[flow]);
         self.store_drops(source);
         outcome
     }
@@ -732,7 +781,7 @@ impl ExecSensor {
         max: usize,
     ) -> Batch {
         let mut batch = Batch::default();
-        let Reader { buf, recent } = reader;
+        let Reader { buf, recent, .. } = reader;
         while batch.read < max && source.next(buf) {
             batch.read += 1;
             ctx.seen(1);
@@ -782,27 +831,51 @@ impl ExecSensor {
         later: &[Record],
         uncertain: bool,
     ) -> bool {
+        if pending.is_empty() {
+            return true;
+        }
         let keys: Vec<_> = later.iter().filter_map(Record::exec_key).collect();
         let execs = pending.iter_mut().filter_map(Record::exec);
         self.counters.superseded(supersede(execs, &keys));
         if uncertain {
             self.counters.busy(strip(pending));
         }
+        let (open, admitted) = Self::send(ctx, pending);
+        self.counters.record(&admitted);
+        open
+    }
+
+    fn send(ctx: &SensorContext<'_>, pending: &mut Vec<Record>) -> (bool, [Option<CheckScope>; 4]) {
+        let [mut exec, mut fork, mut exit, mut connect] = [false; 4];
         let clock = Clock::now();
         let mut open = true;
         for record in pending.drain(..) {
-            let event = match record {
+            let (event, admitted) = match record {
                 Record::Exec(p) => {
                     let wall = clock.wall(p.facts.boot_ns);
-                    apply(p.facts, p.enrichment).into_event(wall)
+                    (apply(p.facts, p.enrichment).into_event(wall), &mut exec)
                 }
-                Record::Lifecycle(LifecycleFacts::Fork(f)) => f.into_event(clock.wall(f.boot_ns)),
-                Record::Lifecycle(LifecycleFacts::Exit(e)) => e.into_event(clock.wall(e.boot_ns)),
-                Record::Connect(c) => c.into_event(clock.wall(c.boot_ns)),
+                Record::Lifecycle(LifecycleFacts::Fork(f)) => {
+                    (f.into_event(clock.wall(f.boot_ns)), &mut fork)
+                }
+                Record::Lifecycle(LifecycleFacts::Exit(e)) => {
+                    (e.into_event(clock.wall(e.boot_ns)), &mut exit)
+                }
+                Record::Connect(c) => (c.into_event(clock.wall(c.boot_ns)), &mut connect),
             };
-            open &= ctx.emit(event);
+            match ctx.try_emit(event) {
+                Ok(()) => *admitted = true,
+                Err(SendError::Full) => {}
+                Err(SendError::Closed) => open = false,
+            }
         }
-        open
+        let scopes = [
+            exec.then_some(CheckScope::ProcessExec),
+            fork.then_some(CheckScope::ProcessFork),
+            exit.then_some(CheckScope::ProcessExit),
+            connect.then_some(CheckScope::TcpConnect),
+        ];
+        (open, scopes)
     }
 
     /// Enriches a drained batch from `/proc` when `allowed` (the drain
@@ -875,6 +948,7 @@ fn strip(pending: &mut [Record]) -> u64 {
 fn apply(mut facts: ExecFacts, enrichment: Option<Enrichment>) -> ExecFacts {
     if let Some(found) = enrichment {
         facts.snapshot.exe = Some(found.exe);
+        facts.exec.fileless = found.fileless;
     }
     facts
 }
@@ -896,13 +970,17 @@ struct Clock {
 }
 
 impl Clock {
-    fn now() -> Self {
+    fn boot_ns() -> Option<u64> {
         let boot = clock_gettime(EVENT_CLOCK);
-        let boot_ns = u64::try_from(boot.tv_sec)
+        u64::try_from(boot.tv_sec)
             .ok()
             .and_then(|s| s.checked_mul(1_000_000_000))
             .zip(u64::try_from(boot.tv_nsec).ok())
-            .and_then(|(s, n)| s.checked_add(n));
+            .and_then(|(s, n)| s.checked_add(n))
+    }
+
+    fn now() -> Self {
+        let boot_ns = Self::boot_ns();
         let wall_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
@@ -928,8 +1006,8 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use syte_common::{
-        Argv, EventPayload, EventSink, Exec, FileId, PathText, ProcessSnapshot, SendError,
-        SensorCounters, SensorEvent, StopSignal,
+        Argv, EventPayload, EventSink, Exec, FileId, PathText, ProcessSnapshot, SensorCounters,
+        SensorEvent, StopSignal,
     };
     use syte_sensor_linux_ebpf::connect::{AF_INET, ConnectRecord};
     use syte_sensor_linux_ebpf::exec::{EXEC_ABI, ExecHeader, flags};
@@ -985,6 +1063,7 @@ mod tests {
     struct Script<'a> {
         /// `None` ends one drain: the ring is empty at that moment.
         records: VecDeque<Option<Vec<u8>>>,
+        flows: Option<VecDeque<Vec<u8>>>,
         endless: bool,
         attach_failed: Vec<Hook>,
         attempted: Vec<Hook>,
@@ -1003,6 +1082,7 @@ mod tests {
         fn new(records: impl IntoIterator<Item = Vec<u8>>) -> Self {
             Self {
                 records: records.into_iter().map(Some).collect(),
+                flows: None,
                 endless: false,
                 attach_failed: Vec::new(),
                 attempted: Vec::new(),
@@ -1075,6 +1155,15 @@ mod tests {
 
         fn store_connect_counts(&self, counters: &ExecCounters) {
             counters.store_connect_counts(|index| Some(20 + u64::from(index)));
+        }
+
+        fn has_flows(&self) -> bool {
+            self.flows.is_some()
+        }
+
+        fn next_flow(&mut self) -> Option<Result<FlowRecord, connect_abi::DecodeError>> {
+            let bytes = self.flows.as_mut()?.pop_front()?;
+            Some(FlowRecord::decode(&bytes))
         }
     }
 
@@ -1152,6 +1241,40 @@ mod tests {
     }
 
     #[test]
+    fn admissions_distinguish_a_dropped_attempt_from_an_admitted_one() {
+        use CheckScope::{ProcessExec, ProcessExit, ProcessFork, TcpConnect};
+
+        let (sink, stop, s) = (FullOnce::default(), StopSignal::new(), sensor());
+        let counters = SensorCounters::new();
+        let ctx = SensorContext::new(&sink, &counters, &stop);
+        let mut script = Script::new([
+            connect(70).to_bytes().to_vec(),
+            fork().to_bytes().to_vec(),
+            record(70),
+            exit().to_bytes().to_vec(),
+            connect(71).to_bytes().to_vec(),
+        ]);
+        let mut reader = Reader::default();
+        let mut mixed = s.drain(&ctx, &mut script, &mut reader, 4);
+        let (open, scopes) = ExecSensor::send(&ctx, &mut mixed.records);
+        assert!(open);
+        assert!(matches!(
+            scopes,
+            [
+                Some(ProcessExec),
+                Some(ProcessFork),
+                Some(ProcessExit),
+                None
+            ]
+        ));
+        let mut attempt = s.drain(&ctx, &mut script, &mut reader, BATCH);
+        let (open, scopes) = ExecSensor::send(&ctx, &mut attempt.records);
+        assert!(open);
+        assert!(matches!(scopes, [None, None, None, Some(TcpConnect)]));
+        assert_eq!(s.counters.connect().accepted, 2);
+    }
+
+    #[test]
     fn a_connect_keeps_its_place_in_the_ring_and_its_own_losses() {
         let (sink, stop, s) = (Sink::default(), StopSignal::new(), sensor());
         let mut cut = connect(70).to_bytes().to_vec();
@@ -1185,6 +1308,129 @@ mod tests {
         s.counters.store_connect_counts(|_| None);
         assert_eq!(s.counters.connect(), c);
         assert_eq!(s.counters.lifecycle().count_read_failed, 3);
+    }
+
+    #[test]
+    fn flow_coverage_requires_both_maps_and_a_live_connect_hook() {
+        for (maps, hooked) in [(false, true), (true, false), (true, true)] {
+            let s = sensor();
+            let mut script = Script::new([]);
+            script.flows = maps.then(VecDeque::new);
+            if !hooked {
+                script.attach_failed.push(Hook::Connect);
+            }
+            let ready = s.attach(&mut script).unwrap();
+            assert_eq!(s.counters.flow_counts()[0], u64::from(maps && hooked));
+            assert_eq!(s.counters.connect().attached, u64::from(hooked));
+            drop(ready);
+            assert_eq!(s.counters.flow_counts(), [0; 7]);
+        }
+    }
+
+    #[test]
+    fn flow_drains_count_rejections_and_only_explicit_failures() {
+        use connect_abi::{FLOW_CLOSED, FLOW_FAILED};
+
+        let mut recent = flows::Recent::default();
+        let stats = ExecCounters::default();
+        let mut script = Script::new([]);
+        let mut close = FlowRecord {
+            attempt: connect(70),
+            flags: FLOW_CLOSED,
+            at_ns: 60_000_000,
+            ..FlowRecord::default()
+        };
+        let unspecified = close;
+        close.attempt.remote_addr[..4].copy_from_slice(&[192, 0, 2, 7]);
+        let mut early = close;
+        early.at_ns = close.attempt.ktime_boot_ns - 1;
+        let mut bad_key = close;
+        bad_key.attempt.tgid = 0;
+        let mut failure = close;
+        failure.attempt.ktime_boot_ns += 1;
+        failure.flags |= FLOW_FAILED;
+        failure.at_ns += 1;
+        let mut success = close;
+        success.attempt.ktime_boot_ns += 2;
+        success.established_ns = 59_000_000;
+        success.at_ns += 2;
+        script.flows = Some(
+            [early, bad_key, success, close, unspecified, failure]
+                .map(|r| r.to_bytes().to_vec())
+                .into(),
+        );
+        let (full, scope) = recent.drain(&mut script, &stats.flows, 2);
+        assert!(full);
+        assert!(scope.is_none());
+        assert_eq!(stats.flow_counts(), [0, 0, 0, 0, 0, 0, 2]);
+        let (full, scope) = recent.drain(&mut script, &stats.flows, flows::BATCH);
+        assert!(!full);
+        assert!(matches!(scope, Some(CheckScope::TcpFlows)));
+        assert_eq!(stats.flow_counts(), [0, 0, 3, 1, 0, 0, 3]);
+        let got = stats.recent_flows();
+        assert_eq!(got.len(), 3);
+        assert!(got.iter().all(syte_common::TcpFlow::valid));
+        assert!(got[0].established.is_some() && !got[0].failed);
+        assert!(got[1].established.is_none() && got[1].failed);
+        assert!(got[2].established.is_none() && !got[2].failed);
+        assert!(got.iter().all(|f| f.sent.is_none() && f.received.is_none()));
+    }
+
+    #[test]
+    fn an_explicit_failure_is_new_flow_evidence_but_replay_and_idle_are_not() {
+        let mut failure = FlowRecord {
+            attempt: connect(70),
+            flags: connect_abi::FLOW_CLOSED | connect_abi::FLOW_FAILED,
+            at_ns: 60_000_000,
+            ..FlowRecord::default()
+        };
+        failure.attempt.remote_addr[..4].copy_from_slice(&[192, 0, 2, 7]);
+        let mut script = Script::new([]);
+        script.flows = Some(vec![failure.to_bytes().to_vec(); 2].into());
+        let mut recent = flows::Recent::default();
+        let stats = ExecCounters::default();
+        let (full, scope) = recent.drain(&mut script, &stats.flows, 1);
+        assert!(full);
+        assert!(matches!(scope, Some(CheckScope::TcpFlows)));
+        let (full, replay) = recent.drain(&mut script, &stats.flows, 1);
+        assert!(full && replay.is_none());
+        let (full, idle) = recent.drain(&mut script, &stats.flows, 1);
+        assert!(!full && idle.is_none());
+        assert_eq!(stats.flow_counts(), [0, 0, 2, 2, 0, 0, 0]);
+        assert!(stats.recent_flows()[0].established.is_none());
+    }
+
+    #[test]
+    fn flow_pressure_never_enters_the_event_stream_or_its_loss_counts() {
+        for stopping in [false, true] {
+            let (sink, stop, s) = (Sink::default(), StopSignal::new(), sensor());
+            let mut script = Script::new([
+                record(70),
+                connect(70).to_bytes().to_vec(),
+                exit().to_bytes().to_vec(),
+            ]);
+            let n = 3 * flows::BATCH + 1;
+            script.flows = Some(vec![vec![]; n].into());
+            script.stop_on_wait = Some(&stop);
+            if stopping {
+                stop.request();
+            }
+            let counters = run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+            assert_eq!(
+                sink.kinds(),
+                [
+                    EventKind::ProcessExec,
+                    EventKind::NetConnect,
+                    EventKind::ProcessExit,
+                ]
+            );
+            let status = counters.status(s.name().clone());
+            assert_eq!((status.seen, status.sent), (3, 3));
+            assert_eq!(s.counters.snapshot().malformed, 0);
+            assert_eq!(s.counters.connect().accepted, 1);
+            let rejected = u64::try_from(n).unwrap();
+            assert_eq!(s.counters.flow_counts(), [0, 0, 0, 0, 0, 0, rejected]);
+        }
     }
 
     #[test]
@@ -1444,6 +1690,10 @@ mod tests {
         assert_eq!((status.seen, status.sent, status.dropped), (3, 0, 3));
         assert!(script.waits.is_empty());
         assert!(script.detached);
+        let mut records = vec![Record::Exec(pending(70))];
+        let (open, scopes) = ExecSensor::send(&ctx, &mut records);
+        assert!(!open);
+        assert!(scopes.iter().all(Option::is_none));
     }
 
     #[test]
@@ -1633,6 +1883,7 @@ mod tests {
             facts: convert(&record(pid)).unwrap(),
             enrichment: Some(Enrichment {
                 exe: PathText::from("/bin/x"),
+                fileless: None,
             }),
         }
     }
@@ -1677,6 +1928,7 @@ mod tests {
             },
             stdio_state: StdioState::NotInspected,
             filename: None,
+            exe_nlink: None,
             exe_id_unverified: false,
         };
         let bare = apply(bare, None);

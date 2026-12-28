@@ -18,10 +18,87 @@ Append `?case=obs-full`, open Network or Files and wait for the results.
 Run `window.checkObservations()` once on each fresh view via browser automation.
 It throws on failure and changes filters. Repeat on both routes for `obs-key`,
 `obs-expire`, `obs-stale`, `obs-boot`, `obs-socket-gap`, `obs-file-gap`,
-`obs-partial`, `obs-aggregate`, `obs-empty`, `obs-gap-empty`, `obs-long`,
+`obs-partial`, `obs-incomplete`, `obs-aggregate`, `obs-empty`, `obs-gap-empty`, `obs-long`,
 `obs-context` and `obs-context-missing`;
-run `obs-reused`, `obs-tcp-states` and the destination cases below on Network.
-Reload for manual captures.
+run `obs-reused`, `obs-tcp-states`, the recent activity, monitor coverage and
+destination cases below on Network. Reload for manual captures.
+
+## Recent activity
+
+Run `window.checkObservations()` on Network for each case. At 450×300 and
+1280×800, tab to **Recent activity**, open it with Enter and switch between
+**TCP outcomes** and **UDP / DNS** with the keyboard. Tab to the records,
+scroll to the end and press Escape. Check focus returns to the opener and
+the holder selection is unchanged.
+
+- `obs-activity`: check exact TCP connector lifetimes, times and close counters
+  above 2^53, including a different start for holder PID 501. Only one failure
+  is explicit. Compare the outgoing DNS question with the incoming zero-byte
+  datagram. Filter changes must not read another sample. The check also sends
+  truncated and oversized lists, malformed counts, hostile DNS text and raw
+  payload fields to `Agent.observations`, then refreshes with only 64 new UDP
+  observations. No old activity should remain.
+- `obs-activity-missing`: no lists or counters. Missing activity and sensor
+  availability are unknown, not zero or disabled.
+- `obs-activity-off`: empty TCP list, inactive UDP and disabled DNS questions.
+  Distinguish a reported empty list from an absent one.
+- `obs-activity-truncated`: no socket holders; the independent lists still
+  appear. Expect stale and partial sample notices. Truncated status counters
+  cannot establish tracking availability or loss counts.
+
+## UDP drop sources
+
+On a fresh Network view for each case, wait for the socket rows and run
+`await window.checkObservations()`. The helper opens **Recent activity**
+and selects **UDP / DNS**. These three cases check the status report and
+return before the TCP panel, clipping and clock checks:
+
+- `obs-udp-generation`: matching generations show **UDP: degraded**, three
+  drops (one kernel, two address recheck discards, zero other discards)
+  and four failed statistics reads.
+- `obs-udp-generation-conflict`: expect **Stale status**. UDP state, drop
+  total, sources and failed reads are unknown.
+- `obs-udp-generation-duplicate`: a repeated `config.reloads` keeps
+  **UDP: degraded** and **dropped: 3** without a stale warning. Sources
+  and failed reads are unknown.
+
+The following cases check that TCP shows no UDP diagnostics and that the
+UDP panel fits without horizontal clipping:
+
+- `obs-udp-split`: three drops (one kernel, two address recheck discards,
+  zero other discards). Four failed statistics reads are not packets.
+- `obs-udp-saturated`: the sum saturates at `u64::MAX`. `obs-udp-legacy`:
+  show the total alone, without inventing sources or failed reads.
+- `obs-udp-duplicate` and `obs-udp-mismatch`: unknown sources, known total
+  and failed reads. `obs-udp-stats`: only failed reads are unknown.
+  `obs-udp-cut`: all three are unknown.
+
+For this second group except `obs-udp-legacy`, the helper advances the
+clock one minute. Expect stale status, unknown sources and unknown failed
+reads.
+
+## Monitor coverage
+
+On a fresh Network view for each case, wait for the 42 socket rows and run
+`await window.checkObservations()`. The check opens **Recent activity**.
+Seven failed TCP connections are outcomes, not gaps: missed, lost and invalid
+are all zero. Opening and switching views must not reread or replace holders.
+
+- `obs-dns-live` and `obs-dns-disabled`: UDP active in both, DNS questions
+  enabled and disabled respectively. `obs-dns-restart`: UDP active, DNS
+  requested on but running off; expect **restart required**.
+- `obs-dns-paused`: both paused, DNS requested and running on. One pause
+  despite zero drops is not the same as disabling DNS.
+- `obs-dns-legacy`: UDP inactive, DNS unknown, no inferred preferences.
+  `obs-dns-duplicate`: UDP active but conflicting DNS checks mean unknown.
+  `obs-dns-cut`: truncated checks leave UDP, DNS and TCP tracking unknown.
+- `obs-flows-degraded` and `obs-flows-unavailable`: show degraded and
+  unavailable TCP tracking respectively despite a positive gauge.
+  `obs-flows-missing`, `obs-flows-duplicate` and `obs-flows-cut`: tracking
+  stays unknown without a unique check in a complete list.
+
+In each DNS case the helper advances the clock one minute. Expect **Stale
+status**, unknown UDP and DNS states and no current requested settings.
 
 ## Sampled TCP states
 
@@ -107,6 +184,9 @@ repeat with the actual Processes receiver and a reboot between reads.
   the navigation payload and that a detached button cannot navigate.
 - `obs-expire`: advance the fixture clock one minute before activating View
   process. Expect a stale warning, detail focus and Refresh, not navigation.
+- `obs-incomplete`: only the overall incomplete flag is set. Expect **Partial
+  sample** on both routes, not a claim of missing holders or executables.
+  Trimming recent network activity alone can set this flag.
 - `obs-socket-gap` and `obs-file-gap`: only the affected list is partial and
   empty. The other retains 42 records and shows unrelated limits
   separately. Process or optional-field counters are shared: they

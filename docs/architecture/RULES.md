@@ -1,10 +1,8 @@
 # Behavior rule format v1
 
-Status: specification v1 (P3.1.1). The engine parses rules (P3.1.2),
-resolves typed fields (P3.1.8) and evaluates single events with lineage
-(P3.1.3). The agent publishes compiled generations (P3.1.9) and evaluates
-live inputs for alerts only (P1.6.4). Section 7 distinguishes supported
-sequences from the full stateful design (P3.1.4).
+This specification describes the format, not a catalog of live inputs.
+See [current coverage](../status/README.md), section 7 for the compilable
+subset of the stateful design, and section 9 for policy versus execution.
 
 Decisions: ADR-0004 (our own YAML format, no embedded scripting), ADR-0006
 (audit by default, no automatic kill in the built-in pack). Context:
@@ -95,12 +93,12 @@ rule (2.3).
 
 | Source | Location | Holds | An invalid file |
 |---|---|---|---|
-| Packaged pack | `/usr/share/<name>/rules/behavior/` | pack rules | fails the pack (11.3) |
-| Updated pack (v1, P6.7.3) | the active pack under `/var/lib/<name>/` | pack rules | fails the pack; rollback |
-| Local | `/etc/<name>/rules.d/*.rules.yaml` | local rules, overrides | skips that file (11.3) |
+| Packaged pack | `/usr/share/syte/rules/behavior/` by default | pack rules | fails the pack (11.3) |
+| Updated pack (design, P6.7.3) | the active pack under `/var/lib/<name>/` | pack rules | fails the pack; rollback |
+| Local | `/etc/syte/rules.d/*.rules.yaml` by default | local rules, overrides | skips that file (11.3) |
 
-- Precedence follows OVERVIEW.md: packaged packs, then updated packs, then
-  local overrides. An updated pack replaces the packaged pack as a whole
+- The agent uses `rules.packaged_dir` and `rules.local_dir`. In the separate
+  update design, an updated pack replaces the packaged pack as a whole
   (the newer pack version is active, PACKS.md 6.3); rules are not merged
   across packs. Local overrides change pack rules (9.4); local rules add
   rules.
@@ -202,21 +200,19 @@ error. Exactly one of `event`, `sequence` and `threshold` must be present.
   records them). Write `none known` when there are none.
 - `attack`: copied to the alert. Only the shape is checked, as by
   `TechniqueId`.
-- `category`: copied to the alert. It also decides whether automatic
-  response is eligible (RESPONSE.md, condition 3: `pua` and `anomaly` do
-  not auto-enforce by default). `malware` is for known-bad content, for
-  example a connection to an IOC address.
+- `category`: copied to the alert. `malware` is for known-bad content,
+  for example a connection attempt to an IOC address. The proposed
+  automatic response policy excludes `pua` and `anomaly` by default (9.2).
 - `class`: `sensitive` means alerts of this rule are never auto-suppressed
   by learning (first-seen and the first-run learning period, P3.6.1,
   P5.3.4; THREAT-MODEL.md). Rules of severity `high` or `critical` are
   treated as `sensitive` whatever this key says.
-- `status`: `stable` runs at the global mode. `experimental` runs, but its
-  effective mode is at most `audit` unless a local override names a mode
-  (9.3), so new rules can ship without ever acting. `disabled` ships off
-  (effective mode `off`) until an override enables it. `deprecated` is
-  off and kept only to reserve the id.
-- `response`: actions for `protect` mode (section 9). An empty list means
-  detect only.
+- `status`: `stable` inherits the global policy mode. `experimental` caps
+  it at `audit` unless a local override names a mode (9.3). `disabled`
+  stays off until an override enables it. `deprecated` stays off and
+  reserves the id.
+- `response`: actions for the proposed automatic response policy (9.2).
+  An empty list means detect only.
 
 A rule cannot set its own mode: there is no `mode` key in a rule (9.3).
 There is no separate exceptions key either: conditions the author knows
@@ -504,8 +500,14 @@ IPv6 address (`::ffff:a.b.c.d`) compares as the IPv4 address (5.7).
 the remote address (IOC-LISTS.md 8) and false when none does, also while no
 IP list is loaded. It reads the IOC set of the same generation as the rule,
 so a reload changes both together and a refused reload changes neither. The
-lookup is in memory and runs at most once per event. A library caller that
-binds no set (`CompiledRules::with_ioc`) sees the field as absent.
+single-event and sequence passes each look up the address in memory at
+most once per input. A library caller that does not bind a set with
+`CompiledRules::with_ioc` sees the field as absent.
+
+The boolean carries no list id, network or label into alert evidence.
+The Linux connect sensor supplies outbound TCP attempts, not `net.accept`
+events or a success verdict. Sampled sockets, TCP state history, UDP
+observations and DNS questions are not inputs to this field.
 
 ### 4.10 Auth payloads
 
@@ -875,7 +877,8 @@ updates: an earlier queued exec or exit takes precedence over the seed.
 
 - The ancestor chain starts at the parent and follows creators upward. It
   stops before a missing link or cycle, after pid 1 (included), or after
-  16 processes, the evidence chain limit (`ALERT_PROCESSES_MAX`).
+  16 ancestors. Alert evidence has a separate 16-entry limit including
+  the actor (`ALERT_PROCESSES_MAX`, 8.2).
 - `process.ancestors.<field>` is true when it is true for any process in
   the chain. Each `process.ancestors.*` entry is tested on its own: two
   entries in one map can be satisfied by two different ancestors. "One
@@ -1101,9 +1104,9 @@ per-rule health reports and the sizing model below are targets.
 
 ### 8.1 From rule to alert
 
-A match produces one `alert.raise` event. Its process is the acting
-process of the matching event: for a sequence, of the last step's event;
-for a threshold, of the event that reached `count`.
+A new, unsuppressed match produces one `alert.raise` event. Its process
+is the actor of the matching event: for a sequence, the last step; for
+a threshold, the event that reached `count`.
 
 | `Alert` field | Value |
 |---|---|
@@ -1136,8 +1139,9 @@ entries (the alert's process and its nearest ancestors). To fill
 time (7.6). Files and connections come only from events the evaluator
 still holds when the match completes: for a threshold that is the last
 event, since a group entry keeps no other facts (7.6); a step or entry
-known only by id is cited in `events` without them. The store keeps the
-full cited events and tree (OVERVIEW.md).
+known only by id is cited in `events` without them. `syte-ctl alerts show`
+returns the stored evidence and any retained cited events, not a new walk
+of the live process tree.
 
 `Evidence.first_seen` and `Evidence.last_seen` start at the alert
 event's `ts_wall`; `Evidence.dedupe` holds the key of 8.3.
@@ -1146,7 +1150,9 @@ event's `ts_wall`; `Evidence.dedupe` holds the key of 8.3.
 
 DETECTION.md: "same rule + same process key + same object within a window
 is one alert with a count". The window and what a repeat changes are in
-DETECTION.md (alert model); this table fixes the object per kind.
+DETECTION.md (alert model); this table fixes the object per kind. A repeat
+updates the count and last seen, not the first match's cited events,
+process chain, file digests or severity.
 
 | Kinds | Object |
 |---|---|
@@ -1194,25 +1200,27 @@ a rule or be named by an override:
 
 | Rule id | Raised by | Category | Dedupe object |
 |---|---|---|---|
-| `fim:<entry>` | FIM (FIM-WATCHLISTS.md 5.1) | `integrity` | set by P3.4.1 |
+| `fim:content-changed` | live digest comparison | `integrity` | path, file id, previous and current digests, with the triggering process if known |
+| `fim:<entry>` | watchlist design (FIM-WATCHLISTS.md 5.1) | `integrity` | set by P3.4.1 |
 | `ioc:<list id>` | a SHA-256 IOC match (IOC-LISTS.md 1) | `malware` | `file.id`, else `file.path`, with the process of the triggering event |
+| `yara:<namespace>:<rule>` | a public YARA hit (YARA.md 8) | `malware` | as for an IOC hash match |
 | `agent:<name>` | the agent about itself (health) | `anomaly` | none |
 
 Known-bad alerts take the list's `severity` and `confidence` hints, the
 title `Known bad file content` followed by `: <label>` when the entry
 has a label (list content, never text from the monitored system) and no
-ATT&CK ids. Health alerts have fixed titles: `agent:queue-loss`,
-`agent:pack-refused` and `agent:local-rules-skipped` (DETECTION.md,
-alert model).
+ATT&CK ids. Health alerts have fixed titles and ids such as
+`agent:queue-loss`, `agent:pack-refused` and `agent:local-rules-skipped`
+(DETECTION.md, alert model).
 
 ## 9. Response, modes and overrides
 
 ### 9.1 Actions
 
 `response` is a list of action maps, at most 4, each action at most once.
-The names are stable and map to RESPONSE.md, actions.
+These are rule-format names, not a list of manual `respond` commands.
 
-| Action | RESPONSE.md | `target` (default first) | Parameters |
+| Action | Proposed effect | `target` (default first) | Parameters |
 |---|---|---|---|
 | `kill` | Kill process | `process` | `tree`: bool, default `false` (the process and its descendants) |
 | `suspend` | Suspend process | `process` | `tree`: bool, default `false` |
@@ -1231,31 +1239,30 @@ The names are stable and map to RESPONSE.md, actions.
 
 ### 9.2 When actions run
 
-Actions run only when all six conditions of RESPONSE.md hold. The format
-supplies the first three; the engine checks the rest at run time.
+The live behavior evaluator reports matches only. It does not execute a
+rule's `response`, even under a `protect` policy.
+[Manual response](RESPONSE.md#forward-eligibility) has separate checks.
 
-1. The effective mode (9.3) is `protect`.
-2. The alert's confidence is at least the rule's `min_confidence`
-   (default `high`; lowered only by an override, 9.4).
-3. The category is eligible (`pua` and `anomaly` are not, by default;
-   engine config).
-4. to 6. No allowlist entry matches ([ALLOWLISTS.md](ALLOWLISTS.md); a
-   match suppresses the alert before dedupe, so it never reaches
-   response), the target passes the critical-process guard, and the
-   action rate limit holds (P4.1.2).
+The [proposed automatic policy](RESPONSE.md#outside-the-manual-path)
+would require `protect` (9.3), an eligible category and confidence at
+least `min_confidence` (default `high`, lowered only by an override, 9.4).
+It would exclude `pua` and `anomaly` by default, honor
+[allowlists](ALLOWLISTS.md), check the critical-process guard and action
+rate limit, and audit every action (ADR-0006).
 
 ADR-0006, no automatic kill in the built-in pack: `kill` in a rule from a
 pack source (packaged or updated) is a load error (R034). Only an operator
 can add it, in a local override's `response` or in a local rule. The other
-actions may appear in pack rules: they run only in `protect` mode, which
-no rule can turn on by itself.
+actions may appear in pack rules but cannot turn on `protect`.
 
 ### 9.3 Modes
 
 Modes are operator data, never rule content: a pack must not be able to
 raise its own mode (ADR-0006: `audit` by default for every rule). A rule
-document has no `mode` key (R035). The effective mode of a rule is the
-first of these that applies:
+document has no `mode` key (R035). `syte-ctl rules list --json` distinguishes
+`policy_mode` from the live `effective_mode`: `off` stays off, while
+`audit` and `protect` policies both run as `audit`. The engine computes
+the policy mode using the first of these that applies:
 
 1. `off` for `status: deprecated`, whatever an override says;
 2. the `mode` of a local override naming the rule;
@@ -1276,10 +1283,10 @@ or `response`) leaves the status rows 3 to 5 in force.
 
 - An override's mode wins over the status and over the global mode,
   including a global `off`. So an operator may enable a rule shipped
-  `disabled` (`mode: audit` or `protect`: an opt-in), and may run an
-  `experimental` rule in `protect`. Both are deliberate acts in a local
-  file that a pack cannot perform: ADR-0006 forbids a pack, not the
-  operator, to raise a mode.
+  `disabled` (`mode: audit` or `protect`: an opt-in), and may select a
+  `protect` policy for an `experimental` rule. Both are deliberate acts
+  in a local file: ADR-0006 forbids a pack, not the operator, to raise a
+  mode.
 - A `deprecated` rule stays off even under an override (W004): its
   condition is no longer maintained and its id is kept only so overrides
   that name it stay valid (2.4). An override of a rule that a newer pack
@@ -1315,9 +1322,9 @@ it. An override document has these keys; any other key is an error.
 | `override` | text | yes | the id of the rule to change |
 | `mode` | enum | no | `off`, `audit`, `protect` |
 | `severity` | enum | no | replaces the rule's severity |
-| `min_confidence` | enum | no | `low`, `medium`, `high`: RESPONSE.md condition 2 |
+| `min_confidence` | enum | no | `low`, `medium`, `high`: proposed automatic response threshold (9.2), not the alert's confidence |
 | `response` | list | no | replaces the rule's `response`; may contain `kill` |
-| `comment` | text | no | why, up to 512 bytes (shown by `ctl`) |
+| `comment` | text | no | why, up to 512 bytes (in the file, not in `rules list`) |
 
 ```yaml
 format: 1
@@ -1343,42 +1350,32 @@ comment: change ticket 42
 
 ### 9.5 Enable and disable with `ctl`
 
-`ctl rules disable <id>` and `ctl rules enable <id>` (P5.1.5) ask the
-agent, which writes override files in `rules.d`. Operators may also write
-overrides by hand; the agent never edits those.
+As root, use `syte-ctl rules set <id> --mode off` to disable a loaded
+behavior rule, or `--mode audit` to opt in. `set` accepts `--mode`
+(`off`, `audit` or `protect`), `--severity` or both. It replaces the
+whole managed override: omitted fields do not carry over.
+`syte-ctl rules reset <id>` removes that override, restoring the policy
+of section 9.3, which may itself be off.
 
-The agent manages one file per rule id, `ctl-<id>.rules.yaml`, for
-example `ctl-LNX-PERSIST-0004.rules.yaml`, holding exactly one document:
+Example of the override syntax, not the generated file:
 
 ```yaml
-# Managed by ctl rules enable and disable; do not edit.
 format: 1
 override: LNX-PERSIST-0004
 mode: off
 comment: "disabled with ctl"
 ```
 
-- The agent writes, rewrites and removes only files of exactly this name
-  form. `mode` is `off` or `audit`; `comment` is the operator's
-  `--comment` text (one line, at most 512 bytes, written as a
-  double-quoted YAML scalar), else `disabled with ctl` or `enabled with
-  ctl`.
-- `disable <id>`: refused for an id the loaded set does not have and for a
-  `deprecated` rule (already off). Refused, naming the file, when another
-  local file already overrides the id: a second override would be R036,
-  and which of the two files loads would depend on their names. Otherwise
-  the managed file is written with `mode: off`.
-- `enable <id>`: refused for an unknown id and a `deprecated` rule, and,
-  naming the file, when a hand-written override sets `mode: off`. For a
-  rule of status `disabled` the managed file is written with
-  `mode: audit` (an opt-in; `protect` needs a hand-written override). For
-  any other rule the managed file is removed if it exists, and the rule
-  returns to the mode of its status.
-- Every change is checked first: the agent validates the local files as
-  they would be after the change with the rule loader (as
-  `ctl config check`), then writes a temporary file in `rules.d` and
-  renames it over the managed name (or removes the managed file), then
-  reloads. A change that would not load leaves the files as they were.
+- The agent manages `ctl-<id>.rules.yaml` in `rules.local_dir`. It writes
+  a managed header and a comment recording the caller's uid. It refuses
+  unsafe locations, files without the header and conflicts with another
+  loaded override. `set` refuses unknown and deprecated rules; `reset`
+  can remove a stale managed file. An absent file needs no removal.
+- Before changing a file the agent tries the proposed contents with the
+  rule loader. It writes by temporary file and rename, or removes the
+  managed file, then reloads. Check the reply: a refused reload leaves the
+  disk change in place but does not change the running generation.
+  `syte-ctl config check` checks `agent.toml`, not rules or pack contents.
 
 ## 10. Limits
 
@@ -1521,15 +1518,14 @@ Warnings (the document still loads):
   verified against its manifest; a pack refused there parses nothing
   (PACKS.md 7.4, 8).
 - Pack sources load all or nothing. One invalid rule fails the whole pack.
-  Why: a pack is tested and signed as a unit, so an invalid rule means
-  corruption or a version mismatch, and loading the rest would hide a
-  detection gap. An updated pack that fails is rolled back to the previous
-  one (P6.7.3). A packaged pack that fails at startup loads no pack rules
-  and raises a critical health alert.
+  Loading the rest could hide a detection gap. Rollback to a previous
+  pack belongs to the separate update design (P6.7.3). A packaged pack
+  that fails at startup loads no pack rules and signals a critical health
+  alert.
 - Local files load per file: an invalid file is skipped with all its
   documents and raises a health alert; other files and the pack still
-  load. Why: a typo in a local override must not disable the pack. A
-  skipped override can only make the agent detect more or act less.
+  load. A skipped override can remove either an opt-in or a disable;
+  check the running policy with `syte-ctl rules list`.
   Files are checked in byte order of their paths (2.3): a file that
   repeats an id or an override of an earlier loaded file is skipped
   (R014, R036). Overrides are then checked against the rules that load
@@ -2018,28 +2014,29 @@ File rules assume the file sensor watches the paths they name (B.2, item
 
 ### B.1 Decisions this specification made
 
-The design choices not dictated by earlier documents are reported with the
-task (P3.1.1 task file and report) for review; the main ones are: one rule
-per pack file, `ref` instead of the draft's string reference, `none`
-instead of `not`, absent fields false with two-valued negation, parent
-means creator, explicit `by` without a default, oldest-first eviction,
+The main choices are one rule per pack file, `ref` instead of the
+draft's string reference, `none` instead of `not`, absent fields false
+with two-valued negation, parent means creator, explicit `by` without a
+default, oldest-first eviction,
 all-or-nothing packs and per-file local loading, and no `mode` in rules.
 
 ### B.2 Proposed tracker changes
 
-1. Standard streams: done in P1.2.5. `StdioKind` tells `net_socket` from
+These are design dependencies. For open items see
+[remaining work](../status/REMAINING.md).
+
+1. Standard streams: `StdioKind` tells `net_socket` from
    `unix_socket`; `socket` remains for a socket of unknown family (4.5).
 2. File capabilities: `FileMeta` has no file-capability field; add a flag
    so `file.has_caps` can exist (P3.5.3 notes it; needs a payload task in
    P1.2 or P2.1.1).
 3. Failed connections: port-scan rules need connection attempts that fail
    (refused, timed out), with an outcome; P2.2.1 should report them.
-4. IP IOC lists: done. `net.remote.ioc` reads the IOC set of the active
+4. IP IOC lists: `net.remote.ioc` reads the IOC set of the active
    generation (4.9).
-5. Watched paths: file events arrive only for watched trees. The rule
-   loader must add the directory prefix of every `file.path` pattern of the
-   loaded rules to the file sensor's watch set, or rules on unwatched paths
-   never fire (new task in P3.1, with P2.1.1 and P2.1.3).
+5. Watched paths: a `file.path` condition filters observed events; it does
+   not add a watch. Automatic coverage would require the loader to pass
+   path prefixes to the file sensor.
 6. Masquerading: a derived boolean that compares the process name with
    the first 15 bytes of the exe's file name (P2.3.5 or P3.5.11), and a
    reserved field name for it (format revision or field table update).

@@ -5,10 +5,12 @@ administrator-authorized alert acknowledgement (P10.1.7). Design:
 [DESKTOP-ACK.md](../../docs/architecture/DESKTOP-ACK.md); decision:
 [ADR-0022](../../docs/decisions/0022-desktop-ack-helper.md), **proposed**.
 
-Status: implemented and tested against fakes only. **Not packaged,
-installed, enabled or activated.** Not a default workspace member: it links
-GIO, like the desktop; build it with `-p syte-alert-ack`. The CLI
-install and `bundle.sh` do not include it. Assets:
+**Not a stock desktop action.** Neither portable bundle installs the
+root helper, and the desktop does not activate it. The desktop uses the
+crate's protocol types; this does not grant the read role permission to
+acknowledge alerts. See [desktop coverage](../../docs/status/README.md#install-and-use-the-desktop).
+The helper links GIO and is not a default workspace member; build it with
+`-p syte-alert-ack`. Assets:
 [`packaging/alert-ack/`](../../packaging/alert-ack/README.md).
 
 ## Interface
@@ -52,8 +54,9 @@ history review. Nothing retries.
    unique name from the bus. One action at a time globally; another
    `Prepare` gets `unavailable` (busy), nothing queues.
 2. `GetConnectionUnixUser(sender)`: the requester must not be root and must
-   be in the `syte` group by `/etc/passwd` and `/etc/group`, the
-   rule of the agent's socket (`control::access`).
+   be in the `syte` group by `/etc/passwd` and `/etc/group`. This check
+   uses a fixed group, not the agent's configurable `control.admin_group`
+   or the connecting process's effective gid.
 3. `GetNameOwner(org.freedesktop.PolicyKit1)` pins the authority's unique
    name; later calls go to it. Its owner changing ends the action.
 4. `CheckAuthorization` for subject `system-bus-name` = the requester's
@@ -68,10 +71,11 @@ history review. Nothing retries.
 6. `Commit` from that sender with that token: membership is checked again,
    the grant is consumed and the state left **before** agent I/O. Then one
    `alerts.ack` with `alert`, `if_cursor` and `if_agent_boot_id` on
-   `/run/syte/ctl.sock`: every ancestor directory and the socket
-   root-owned and not group or world writable, non-blocking connect (full
-   backlog: `unavailable`), `SO_PEERCRED` uid 0, at most two 1 MiB lines,
-   10 s in total.
+   `/run/syte/ctl.sock`. Every ancestor directory must be root-owned and
+   not group or world writable. The helper checks the socket's type and
+   root ownership, not its mode (`0660` with the admin group). It connects
+   non-blocking (full backlog: `unavailable`), requires `SO_PEERCRED` uid 0
+   and reads at most two 1 MiB lines within 10 s total.
 
 Deadlines are absolute and monotonic: 60 s from `Prepare` through both
 checks, 2 s from `ready` to `Commit`, 10 s for the agent. A requester that
@@ -111,9 +115,8 @@ cargo test -p syte-alert-ack
 cargo clippy -p syte-alert-ack --all-targets -- -D warnings
 ```
 
-Not verified here: the GIO glue against a real system bus, polkit and
-authentication agent, and the agent over its real socket. That is P10.3.6
-in an installed disposable guest.
+These checks use fixtures, not an installed system bus, polkit,
+authentication agent or live agent socket.
 
 ## For the desktop client (P10.1.7 step 3)
 

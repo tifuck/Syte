@@ -1,0 +1,50 @@
+format: 1
+id: LNX-C2-0003
+title: Fileless execution followed by an outbound TCP attempt
+description: >
+  Syte observed a verified memfd or deleted executable and an outbound TCP
+  attempt under the same process key within 60 seconds. The destination may
+  still be on this host. This does not establish a successful connection,
+  which executable made the attempt or whether the activity was malicious.
+false_positives:
+  - Self-updating software running a temporary image and checking for updates.
+  - Sandboxed applications using memory-backed executables and network services.
+attack: [T1071]
+severity: high
+confidence: medium
+class: sensitive
+status: experimental
+sequence:
+  window: 60s
+  by: [process.key]
+  steps:
+    - event: process.exec
+      match:
+        process.exe_id: {exists: true}
+        process.fileless: [memfd, deleted]
+        none:
+          # LNX-C2-0002 already covers complete paths below /dev/shm.
+          - process.exe: {glob: /dev/shm/**, truncated: false}
+    - event: net.connect
+      match:
+        net.protocol: tcp
+        net.direction: outbound
+        net.remote.ip: {exists: true}
+        none:
+          - net.remote.ioc: true
+          - net.remote.ip:
+              cidr:
+                - 0.0.0.0/8
+                - 10.0.0.0/8
+                - 100.64.0.0/10
+                - 127.0.0.0/8
+                - 169.254.0.0/16
+                - 172.16.0.0/12
+                - 192.168.0.0/16
+                - 224.0.0.0/3
+                - '::/127'
+                - 'fc00::/7'
+                - 'fe80::/10'
+                - 'fec0::/10'
+                - 'ff00::/8'
+response: []

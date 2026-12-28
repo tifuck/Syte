@@ -152,6 +152,31 @@ impl UpdateKey {
     }
 }
 
+/// Only these exact reasons may appear in locally public update status.
+/// In particular, never echo a legacy message, even if it starts with a
+/// known reason. Callers validate the record before normalizing its error.
+pub fn public_error(message: &str) -> &'static str {
+    const REASONS: &[&str] = &[
+        "update download failed",
+        "update installation failed; check installed version and service state",
+        "signature verification failed",
+        "invalid release manifest",
+        "unsupported architecture",
+        "release channel mismatch",
+        "downgrade refused",
+        "installed version too old; upgrade by hand",
+        "size or SHA-256 differs from the signed manifest; not unpacked",
+        "cannot unpack the bundle",
+        "bundle does not match the signed manifest",
+        "cannot read installation metadata",
+    ];
+    REASONS
+        .iter()
+        .copied()
+        .find(|&reason| reason == message)
+        .unwrap_or("update failed; details unavailable")
+}
+
 /// Why a release was not accepted. The messages never quote downloaded
 /// bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -519,6 +544,26 @@ impl Manifest {
         }
         Ok(Assessment::Available)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn public_error_never_echoes_legacy_text_or_matches_prefixes() {
+    for reason in [
+        "update download failed",
+        "update installation failed; check installed version and service state",
+        "downgrade refused",
+    ] {
+        assert_eq!(public_error(reason), reason);
+        assert_eq!(
+            public_error(&format!("{reason}: private detail")),
+            "update failed; details unavailable"
+        );
+    }
+    assert_eq!(
+        public_error("arbitrary text"),
+        "update failed; details unavailable"
+    );
 }
 
 #[cfg(test)]

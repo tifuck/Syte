@@ -102,6 +102,147 @@ fn observe_before_tap_and_forward_the_same_lifetime_aware_tree() {
     }
 }
 
+fn successes(stats: &dyn CounterSource) -> CheckTimes {
+    let mut times = CheckTimes::default();
+    stats.successes(&mut times);
+    times
+}
+
+#[test]
+fn consumer_check_needs_a_completed_batch_of_stamped_events() {
+    use crate::queue::Queue;
+    use crate::stage::{CONSUMER_BATCH, ConsumerStage};
+    use crate::test_support::WAIT;
+
+    let scope = CheckScope::Consumer;
+    let burst = CONSUMER_BATCH + 1;
+    for (count, fail) in [(0, false), (1, true), (1, false), (burst, false)] {
+        let lineage = Lineage::new(None);
+        let stats = lineage.stats();
+        let seen = Arc::clone(&stats);
+        let consumer = Observed::new(move |event: Event| {
+            let prior = successes(&*seen).age_s(scope, u64::MAX);
+            let full_batch = event.event_id.get() == CONSUMER_BATCH as u64;
+            assert_eq!(prior.is_some(), full_batch);
+            assert!(!fail, "injected consumer panic");
+        })
+        .with_lineage(lineage);
+        let queue = Arc::new(Queue::new(count, 1));
+        for _ in 0..count {
+            queue.try_send(0, event(Priority::High, 1)).unwrap();
+        }
+        queue.wake();
+        queue.close();
+        let before = crate::alerts::boot_ns();
+        let consumer = Box::new(consumer);
+        let stage = ConsumerStage::start(&queue, stamper(), consumer, Box::new(|| {})).unwrap();
+        let state = stage.stats();
+        assert!(stage.join(Instant::now() + WAIT));
+        assert_eq!(state.failed(), fail);
+        let times = successes(&*stats);
+        if count == 0 || fail {
+            assert_eq!(times, CheckTimes::default());
+        } else {
+            assert_eq!(times.age_s(scope, before.saturating_sub(1)), None);
+            assert!(times.age_s(scope, crate::alerts::boot_ns()).is_some());
+            assert_eq!(times.age_s(CheckScope::ProcessTree, u64::MAX), None);
+        }
+    }
+}
+
+fn with_view(startup: Option<Arc<Startup>>) -> Lineage {
+    let hub = Arc::new(Hub::new(1 << 20, 1 << 22).unwrap());
+    Lineage::new(startup).with_view(hub, BootId::from_bytes([1; 16]))
+}
+
+fn refresh(lineage: &mut Lineage) -> CheckTimes {
+    lineage.view.as_mut().unwrap().next = Instant::now();
+    assert_eq!(lineage.refresh(), None);
+    successes(&*lineage.stats())
+}
+
+#[test]
+fn only_a_changed_complete_publication_dates_the_tree() {
+    let startup = Arc::<Startup>::default();
+    let mut lineage = with_view(Some(Arc::clone(&startup)));
+    let mut ids = stamper();
+    lineage.observe(&ids.stamp(event(Priority::Low, 3)).unwrap());
+    assert_eq!(refresh(&mut lineage), CheckTimes::default()); // Seeding.
+    publish(&startup, vec![]);
+    lineage.seed_batch();
+    assert_eq!(successes(&*lineage.stats()), CheckTimes::default());
+    let first = refresh(&mut lineage);
+    let now = crate::alerts::boot_ns();
+    assert!(first.age_s(CheckScope::ProcessTree, now).is_some());
+    assert_eq!(first.age_s(CheckScope::Consumer, now), None);
+
+    // A key-only non-lifecycle event and a pre-birth exit both dirty the view.
+    let mut stale = event(Priority::Normal, 2);
+    stale.proc = Some(ProcessRef::new(CHILD));
+    for e in [event(Priority::High, 4), stale] {
+        lineage.observe(&ids.stamp(e).unwrap());
+        assert_eq!(refresh(&mut lineage), first);
+    }
+}
+
+#[test]
+fn empty_incomplete_and_truncated_pages_are_not_tree_successes() {
+    let mut long = seed(CREATOR);
+    long.snapshot.exe = Some(syte_common::PathText::from_bytes(&[b'a'; 193]));
+    let many = (1..=513).map(|pid| seed(ProcessKey::new(pid, 0))).collect();
+    for records in [vec![], vec![long], many] {
+        let startup = Arc::<Startup>::default();
+        let mut lineage = with_view(Some(Arc::clone(&startup)));
+        let batches = records.len().div_ceil(SEED_BATCH).max(1);
+        publish(&startup, records);
+        for _ in 0..batches {
+            lineage.seed_batch();
+        }
+        assert!(lineage.pending.is_none());
+        assert_eq!(refresh(&mut lineage), CheckTimes::default());
+    }
+    let mut lineage = with_view(None);
+    lineage.observe(&stamper().stamp(event(Priority::Low, 3)).unwrap());
+    assert_eq!(refresh(&mut lineage), CheckTimes::default());
+}
+
+#[test]
+fn a_retained_seed_cannot_hide_a_skipped_identity_or_zombie() {
+    use syte_sensor_linux::procfs::{Counters, SeedSnapshot};
+
+    for (denied, failed, zombie) in [(1, 0, false), (0, 1, false), (0, 0, true)] {
+        let startup = Arc::<Startup>::default();
+        let mut lineage = with_view(Some(Arc::clone(&startup)));
+        let mut processes = vec![seed(CREATOR)];
+        if zombie {
+            let mut skipped = seed(CHILD);
+            skipped.zombie = true;
+            processes.push(skipped);
+        }
+        let read = 1 + u64::from(zombie);
+        startup.attached();
+        startup.publish(SeedSnapshot {
+            processes,
+            counters: Counters {
+                seen: read + denied, // A failed directory entry has no known pid.
+                read,
+                denied,
+                failed,
+                ..Counters::default()
+            },
+            limit: None,
+        });
+        lineage.seed_batch();
+        let stats = lineage.stats();
+        assert_eq!(counter(&*stats, "tree.seeded"), 1);
+        assert_eq!(counter(&*stats, "tree.seeds_rejected"), u64::from(zombie));
+        assert_eq!(counter(&*stats, "tree.seed_incomplete"), 0);
+        assert_eq!(refresh(&mut lineage), CheckTimes::default());
+        lineage.observe(&stamper().stamp(event(Priority::Low, 9)).unwrap());
+        assert_eq!(refresh(&mut lineage), CheckTimes::default());
+    }
+}
+
 #[test]
 fn processes_final_update_schedules_one_idle_refresh() {
     let hub = Arc::new(Hub::new(1 << 20, 1 << 22).unwrap());

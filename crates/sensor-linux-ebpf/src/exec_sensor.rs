@@ -33,7 +33,9 @@
 //! `inet_sock_set_state`: one `ConnectRecord` (`src/connect.rs`) when the
 //! current process moves a TCP socket to `SYN_SENT`. Connects may fill only
 //! half the ring, so a connect flood never costs process records. What is
-//! not sent is counted in `CONNECT_COUNTS`.
+//! not sent is counted in `CONNECT_COUNTS`. Only admitted attempts may
+//! produce establishment and close observations on the separate `FLOW_EVENTS`
+//! ring. Its losses never consume process or connect capacity.
 //!
 //! Built for `bpfel-unknown-none` by `scripts/ebpf-build.sh`. On the host
 //! this binary is an empty stub so `cargo build --workspace` still works.
@@ -49,6 +51,7 @@ fn main() {}
 mod program {
     use aya_ebpf::{
         EbpfContext,
+        bindings::BPF_F_WRONLY,
         helpers::{
             bpf_get_current_comm, bpf_get_current_pid_tgid,
             generated::{
@@ -57,12 +60,16 @@ mod program {
             },
         },
         macros::{map, raw_tracepoint, tracepoint},
-        maps::{PerCpuArray, RingBuf},
+        maps::{LruHashMap, PerCpuArray, RingBuf},
         programs::{RawTracePointContext, TracePointContext},
     };
     use core::ffi::c_void;
     use core::mem::size_of;
-    use syte_sensor_linux_ebpf::connect::{self, AF_INET, AF_INET6, CONNECT_ABI, ConnectRecord};
+    use syte_sensor_linux_ebpf::connect::{
+        self, AF_INET, AF_INET6, CONNECT_ABI, ConnectRecord, FLOW_BYTES, FLOW_CLOSED, FLOW_FAILED,
+        FlowRecord, flow_counts,
+        tracking::{CLOSE, SYN_SENT, Step, Tracked},
+    };
     use syte_sensor_linux_ebpf::exec::{
         EXEC_ABI, EXEC_ARGS_MAX, EXEC_FILENAME_MAX, EXEC_RECORD_MAX_SIZE, ExecHeader, flags,
         record_size,
@@ -197,6 +204,8 @@ mod program {
         fn am_task_flags(task: *const c_void, out: *mut u32) -> i32;
         fn am_sock_peer(sock: *const c_void, out: *mut Peer) -> i32;
         fn am_sock_peer6(sock: *const c_void, out: *mut [u8; 16]) -> i32;
+        fn am_flow_socket(sock: *const c_void, out: *mut u64) -> i32;
+        fn am_tcp_bytes(sock: *const c_void, sent: *mut u64, received: *mut u64) -> i32;
     }
 
     /// One record under assembly: the header, then the file name and the
@@ -215,8 +224,6 @@ mod program {
     /// `EXIT_ZOMBIE` in `task_struct.exit_state` (include/linux/sched.h).
     const EXIT_ZOMBIE: i32 = 0x20;
 
-    /// `TCP_SYN_SENT` (include/net/tcp_states.h).
-    const TCP_SYN_SENT: i32 = 2;
     /// `IPPROTO_TCP` (include/uapi/linux/in.h).
     const IPPROTO_TCP: u16 = 6;
     /// `PF_KTHREAD` in `task_struct.flags` (include/linux/sched.h).
@@ -262,6 +269,18 @@ mod program {
     #[map]
     static CONNECT_COUNTS: PerCpuArray<u64> =
         PerCpuArray::with_max_entries(connect::counts::LEN, 0);
+
+    #[map]
+    static FLOW_EVENTS: RingBuf = RingBuf::with_byte_size(1 << 20, 0);
+
+    #[map]
+    static FLOW_COUNTS: PerCpuArray<u64> = PerCpuArray::with_max_entries(flow_counts::LEN, 0);
+
+    // Unpinned shared LRU. BPF_F_WRONLY denies reads on the loader's fd,
+    // not in the program. Socket addresses never enter either ring.
+    #[map]
+    static FLOW_STATE: LruHashMap<u64, Tracked> =
+        LruHashMap::with_max_entries(16_384, BPF_F_WRONLY);
 
     #[map]
     static EXEC_SCRATCH: PerCpuArray<Scratch> = PerCpuArray::with_max_entries(1, 0);
@@ -708,11 +727,19 @@ mod program {
     pub fn inet_sock_set_state(ctx: RawTracePointContext) -> u32 {
         // TP_PROTO(const struct sock *sk, const int oldstate, const int
         // newstate) (include/trace/events/sock.h).
-        if ctx.arg::<i32>(2) != TCP_SYN_SENT {
+        let key = ctx.arg::<u64>(0);
+        let old = ctx.arg::<i32>(1);
+        let new = ctx.arg::<i32>(2);
+        if new != SYN_SENT {
+            flow_transition(key, old, new);
             return 0;
         }
-        let sock = ctx.arg::<u64>(0) as usize as *const c_void;
-        if let Err(index) = tcp_connect(sock) {
+        // Even a filtered, unreadable or dropped attempt supersedes any
+        // stale entry at this address.
+        if FLOW_STATE.remove(&key).is_ok() {
+            flow_count(flow_counts::MISSED);
+        }
+        if let Err(index) = tcp_connect(key, old) {
             if let Some(n) = CONNECT_COUNTS.get_ptr_mut(index) {
                 // SAFETY: every `connect::counts` index exists and the
                 // per-CPU slot is only touched by this program on this CPU.
@@ -722,11 +749,12 @@ mod program {
         0
     }
 
-    /// Sends the record of `sock` entering `SYN_SENT`; when it is not
+    /// Sends the record of a socket entering `SYN_SENT`; when it is not
     /// sent, the index to count it under. Other protocols are ignored.
     #[inline(always)]
-    fn tcp_connect(sock: *const c_void) -> Result<(), u32> {
+    fn tcp_connect(key: u64, old: i32) -> Result<(), u32> {
         use connect::counts;
+        let sock = key as usize as *const c_void;
         // SAFETY (every shim call in this function): `sock` and `task` are
         // kernel addresses the shim only reads through
         // `bpf_probe_read_kernel`; each output is valid writable storage
@@ -754,16 +782,7 @@ mod program {
         if unsafe { am_exec_start(task, &mut start) } != 0 {
             return Err(counts::UNREADABLE);
         }
-        let mut remote_addr = [0u8; 16];
-        match peer.family {
-            AF_INET => remote_addr[..4].copy_from_slice(&peer.addr4),
-            AF_INET6 => {
-                if unsafe { am_sock_peer6(sock, &mut remote_addr) } != 0 {
-                    return Err(counts::UNREADABLE);
-                }
-            }
-            _ => return Err(counts::UNREADABLE),
-        }
+        let remote_addr = peer_addr(sock, &peer).ok_or(counts::UNREADABLE)?;
         let pid_tgid = bpf_get_current_pid_tgid();
         let r = ConnectRecord {
             abi: CONNECT_ABI,
@@ -779,7 +798,124 @@ mod program {
         if EXEC_RECORDS.query(BPF_RB_AVAIL_DATA) > CONNECT_RING_SHARE {
             return Err(counts::OUTPUT);
         }
-        EXEC_RECORDS.output(&r, 0).map_err(|_| counts::OUTPUT)
+        EXEC_RECORDS.output(&r, 0).map_err(|_| counts::OUTPUT)?;
+        let mut socket = 0;
+        if old != CLOSE || unsafe { am_flow_socket(sock, &mut socket) } != 0 || socket == 0 {
+            flow_count(flow_counts::INVALID);
+        } else if FLOW_STATE
+            .insert(&key, &Tracked::new(r, socket), 0)
+            .is_err()
+        {
+            flow_count(flow_counts::MISSED);
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn peer_addr(sock: *const c_void, peer: &Peer) -> Option<[u8; 16]> {
+        let mut addr = [0; 16];
+        match peer.family {
+            AF_INET => addr[..4].copy_from_slice(&peer.addr4),
+            AF_INET6 => {
+                // SAFETY: the shim only probe-reads the address into `addr`.
+                if unsafe { am_sock_peer6(sock, &mut addr) } != 0 {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        Some(addr)
+    }
+
+    #[inline(always)]
+    fn flow_count(index: u32) {
+        if let Some(n) = FLOW_COUNTS.get_ptr_mut(index) {
+            // SAFETY: this program's per-CPU slot at a flow_counts index.
+            unsafe { *n += 1 };
+        }
+    }
+
+    #[inline(always)]
+    fn flow_transition(key: u64, old: i32, new: i32) {
+        let sock = key as usize as *const c_void;
+        let mut peer = Peer::default();
+        // SAFETY (every shim call here): the tracepoint's sock is only
+        // probe-read into writable storage, discarded on read error.
+        let Some(ptr) = FLOW_STATE.get_ptr(&key) else {
+            // Only SYN_SENT identifies an untracked outgoing attempt.
+            if old == SYN_SENT
+                && unsafe { am_sock_peer(sock, &mut peer) } == 0
+                && peer.protocol == IPPROTO_TCP
+            {
+                flow_count(flow_counts::MISSED);
+            }
+            return;
+        };
+        // SAFETY: copy the initialized map value during this lookup's RCU
+        // lifetime, before any mutation. TCP serializes a socket's transitions.
+        let mut tracked = unsafe { ptr.read() };
+        let mut socket = 0;
+        // SAFETY: helper without arguments.
+        let now = unsafe { bpf_ktime_get_boot_ns() };
+        let step = if unsafe { am_sock_peer(sock, &mut peer) } == 0
+            && peer.protocol == IPPROTO_TCP
+            && peer_addr(sock, &peer)
+                .is_some_and(|addr| tracked.same_peer(peer.family, u16::from_be(peer.port), addr))
+            && unsafe { am_flow_socket(sock, &mut socket) } == 0
+        {
+            tracked.advance(old, new, socket, now)
+        } else {
+            Step::Invalid
+        };
+        let mut flags = 0;
+        match step {
+            Step::Invalid => {
+                let _ = FLOW_STATE.remove(&key);
+                flow_count(flow_counts::INVALID);
+                return;
+            }
+            Step::Keep | Step::Established => {
+                // BPF_EXIST: do not recreate an evicted attempt.
+                if FLOW_STATE.insert(&key, &tracked, 2).is_err() {
+                    let _ = FLOW_STATE.remove(&key);
+                    flow_count(flow_counts::MISSED);
+                    return;
+                }
+                if step == Step::Keep {
+                    return;
+                }
+            }
+            Step::Closed | Step::Failed => {
+                if FLOW_STATE.remove(&key).is_err() {
+                    flow_count(flow_counts::MISSED);
+                    return;
+                }
+                flags = FLOW_CLOSED;
+                if step == Step::Failed {
+                    flags |= FLOW_FAILED;
+                }
+            }
+        }
+        let mut event = FlowRecord {
+            attempt: tracked.attempt,
+            at_ns: now,
+            established_ns: tracked.established_ns,
+            flags,
+            ..FlowRecord::default()
+        };
+        if flags & FLOW_CLOSED != 0 {
+            let (mut sent, mut received) = (0, 0);
+            if unsafe { am_tcp_bytes(sock, &mut sent, &mut received) } == 0 {
+                event.sent = sent;
+                event.received = received;
+                event.flags |= FLOW_BYTES;
+            } else {
+                flow_count(flow_counts::INVALID);
+            }
+        }
+        if FLOW_EVENTS.output(&event.to_bytes(), 0).is_err() {
+            flow_count(flow_counts::LOST);
+        }
     }
 
     #[panic_handler]

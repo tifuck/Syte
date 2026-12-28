@@ -79,6 +79,7 @@ pub(super) const PENDING_BYTES_MAX: usize = 4 << 20;
 /// What happened to exec events and their paths.
 #[derive(Debug, Default)]
 pub(super) struct Stats {
+    pub(super) successes: syte_common::CheckHistory,
     /// Paths held.
     paths: AtomicU64,
     /// 1 while new paths are learned.
@@ -100,6 +101,11 @@ pub(super) struct Stats {
 }
 
 impl Stats {
+    pub(super) fn checked(&self, at: u64) {
+        self.successes
+            .record(syte_common::CheckScope::FirstSeen, at);
+    }
+
     /// The counters by their `status` names.
     pub(super) fn counters(&self) -> [(&'static str, u64); 9] {
         let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
@@ -178,7 +184,8 @@ impl Batch {
 
     /// Records the paths and answers. Runs on the `alerts` thread and never
     /// blocks on the consumer: the answer has its own slot.
-    pub(super) fn record(self, store: &mut Store) -> syte_store::Result<()> {
+    /// Returns whether the store confirmed at least one path.
+    pub(super) fn record(self, store: &mut Store) -> syte_store::Result<bool> {
         let seen: Vec<ExeObservation<'_>> = self
             .paths
             .iter()
@@ -192,7 +199,11 @@ impl Batch {
             .collect();
         let result = store.record_exe_paths(&seen);
         let (outcomes, result) = match result {
-            Ok(outcomes) => (Some(outcomes), Ok(())),
+            Ok(outcomes) => {
+                let checked = outcomes.len() == self.paths.len()
+                    && outcomes.iter().any(|outcome| *outcome != ExeOutcome::Full);
+                (Some(outcomes), Ok(checked))
+            }
             Err(e) => (None, Err(e)),
         };
         let _ = self.answer.try_send(outcomes);

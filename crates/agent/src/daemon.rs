@@ -133,7 +133,9 @@ use crate::stage::lineage::Lineage;
 use crate::stage::{Consumer, Observed};
 use crate::test_hooks;
 
+pub(crate) mod datagrams;
 mod file;
+pub(crate) mod homes;
 #[cfg(feature = "preexec-lab")]
 mod preexec;
 
@@ -248,9 +250,10 @@ fn start_alerts(state_dir: &Path, store: &StoreConfig) -> Option<(AlertService, 
         Ok(started) => Some(started),
         Err(e) => {
             log::error!(
-                "alert store unavailable: {e}; rule evaluation continues without allowlists \
-                 or stored alerts until restart"
+                "alert delivery degraded: alert store unavailable; rule evaluation continues \
+                 without allowlists or stored alerts until restart"
             );
+            log::debug!("alert store startup failed: {e}");
             None
         }
     }
@@ -301,6 +304,21 @@ fn manual_host(euid: u32, namespaces: &probe::Namespaces, user: &probe::NsFile) 
         )
 }
 
+fn same_namespace(ours: &probe::NsFile, init: &probe::NsFile) -> bool {
+    matches!(ours, probe::NsFile::Nsfs { .. }) && ours == init
+}
+
+fn root_host(
+    uid: u32,
+    euid: u32,
+    namespaces: &probe::Namespaces,
+    user: &probe::NsFile,
+    mount: &probe::NsFile,
+    init_mount: &probe::NsFile,
+) -> bool {
+    uid == 0 && manual_host(euid, namespaces, user) && same_namespace(mount, init_mount)
+}
+
 #[cfg(not(feature = "preexec-lab"))]
 fn warn_preexec(config: &Config) {
     if !config.response().pre_exec_list.is_empty() {
@@ -317,10 +335,7 @@ fn preexec_host(
     mount: &probe::NsFile,
     init_mount: &probe::NsFile,
 ) -> bool {
-    uid == 0
-        && manual_host(euid, &host.namespaces, user)
-        && matches!(mount, probe::NsFile::Nsfs { .. })
-        && mount == init_mount
+    root_host(uid, euid, &host.namespaces, user, mount, init_mount)
         && host.features.fanotify.is_available()
         && host.features.fanotify_permission.is_available()
 }
@@ -640,7 +655,6 @@ fn run_pipeline(
         }
     };
     let (alerts, path) = start_alerts(state_dir, config.store()).unzip();
-    let alert_stats = alerts.as_ref().map(AlertService::stats);
     let capacity = config.pipeline().queue_capacity.get();
     let queue_bytes = config.pipeline().queue_bytes.get();
     let failure_tx = wake_tx.clone();
@@ -660,6 +674,7 @@ fn run_pipeline(
     let sensors::Registered {
         mut sensors,
         counters: mut sensor_counters,
+        exec,
         health: sensor_health,
         requires,
     } = sensors::registered(&host);
@@ -671,10 +686,40 @@ fn run_pipeline(
             requires.push(FANOTIFY_CAPABILITY);
             health
         });
+    // These opt-ins belong to the startup configuration, never a reload.
+    let agent = config.agent();
+    let watch_homes = agent.scan_downloads || agent.watch_user_persistence;
+    let real = !cfg!(any(test, feature = "test-hooks"));
+    let monitor_host = real
+        && (watch_homes || agent.udp_monitor)
+        && root_host(
+            rustix::process::getuid().as_raw(),
+            euid,
+            namespaces,
+            &probe::read_ns_file(Path::new("/proc/self/ns/user")),
+            &probe::read_ns_file(Path::new("/proc/self/ns/mnt")),
+            &probe::read_ns_file(Path::new("/proc/1/ns/mnt")),
+        );
+    let home_health = (real && watch_homes).then(|| {
+        let (sensor, counters, health) =
+            homes::sensor(agent.scan_downloads, agent.watch_user_persistence);
+        sensor_counters.push(counters);
+        if monitor_host {
+            sensors.push(sensor);
+        } else {
+            log::error!("home monitoring unavailable: requires root in host namespaces");
+            health.raise(AgentAlert::SensorFailed);
+        }
+        health
+    });
     let lineage = Lineage::new(sensor_health.seed.clone()).with_view(Arc::clone(&hub), boot_id);
     let tree_counters = lineage.stats();
     let scans = Arc::new(Inbox::default());
     let (consumer, local) = live_consumer(path, &hub, lineage, reloader.state, Arc::clone(&scans));
+    let alert_stats = alerts
+        .as_ref()
+        .map(AlertService::stats)
+        .or_else(|| local.as_ref().map(|activity| activity.stats.clone()));
     let sensor_count = sensors.len();
     let pipeline = Pipeline::start_with_budget(
         usize::try_from(capacity).unwrap_or(usize::MAX),
@@ -699,10 +744,26 @@ fn run_pipeline(
             return EXIT_STARTUP;
         }
     };
+    let udp = (real && agent.udp_monitor).then(Arc::<datagrams::Datagrams>::default);
+    let udp_worker = udp.as_ref().and_then(|stats| {
+        pipeline.add_counters(stats.clone());
+        if !monitor_host
+            || !same_namespace(
+                &probe::read_ns_file(Path::new("/proc/self/ns/net")),
+                &probe::read_ns_file(Path::new("/proc/1/ns/net")),
+            )
+        {
+            log::error!("UDP monitoring unavailable: requires root in host namespaces");
+            return None;
+        }
+        datagrams::start(Arc::clone(stats), agent.dns_queries)
+            .map_err(|e| log::error!("UDP monitoring unavailable: {e}"))
+            .ok()
+    });
     // `observations` reads `/proc` by process key: only where keys match it.
     let (observer, observer_thread) = namespaces
         .is_initial()
-        .then(|| Observer::start(Arc::clone(&hub), proc_root.clone()))
+        .then(|| Observer::start_with_sources(Arc::clone(&hub), proc_root.clone(), exec, udp))
         .and_then(|started| {
             started
                 .map_err(|e| log::error!("observations unavailable: cannot start the sampler: {e}"))
@@ -759,7 +820,7 @@ fn run_pipeline(
     pipeline.add_counters(tree_counters);
     let stats = pipeline.stats();
     sensor_health.connect(pipeline.stats());
-    if let Some(health) = file_health {
+    for health in file_health.into_iter().chain(home_health) {
         health.connect(pipeline.stats());
     }
     if let Some(alerts) = &alerts {
@@ -810,7 +871,7 @@ fn run_pipeline(
         boot_id,
         started,
         config: Arc::clone(reloader.state),
-        alerts: alert_stats,
+        alerts: alert_stats.clone(),
         capabilities: host.capabilities(&requires),
         observer,
         policy: Some(Arc::clone(&desk)),
@@ -874,16 +935,17 @@ fn run_pipeline(
 
     let mut next_report = Instant::now() + HEALTH_INTERVAL;
     loop {
-        let message = if let Some(activity) = &local {
-            let now = Instant::now();
-            if now >= next_report {
+        // Consumer-side refusals must be visible even with a stalled writer.
+        let now = Instant::now();
+        if now >= next_report {
+            if let Some(activity) = &local {
                 activity.report();
-                next_report = now + HEALTH_INTERVAL;
+            } else if let Some(stats) = &alert_stats {
+                stats.report_delivery();
             }
-            wake.recv_timeout(next_report.saturating_duration_since(now))
-        } else {
-            wake.recv().map_err(mpsc::RecvTimeoutError::from)
-        };
+            next_report = now + HEALTH_INTERVAL;
+        }
+        let message = wake.recv_timeout(next_report.saturating_duration_since(now));
         let change = match message {
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Ok(Wake::Reload) => {
@@ -968,16 +1030,29 @@ fn run_pipeline(
     } else {
         deadline
     };
-    // The pipeline first, so subscribers get every event before `end`.
+    // Stop scan admission first. Bound the wait for the current file so
+    // a blocked scanner cannot spend the consumer's entire drain budget.
+    // LiveRules closes the inbox before its last drain even on timeout.
+    let scan_deadline = others.min(Instant::now() + std::time::Duration::from_secs(1));
+    let scanner_finished = scanner_thread.is_none_or(|thread| thread.shutdown(scan_deadline));
+    // Drain before closing control so subscribers get every event before `end`.
     let report = pipeline.shutdown(others);
+    if (!report.consumer_finished || report.consumer_failed)
+        && let Some(stats) = &alert_stats
+    {
+        stats.abandon_scans();
+    }
     let control_finished = control.is_none_or(|control| control.shutdown(others));
     let manual_finished = manual_thread.is_none_or(|thread| thread.shutdown(others));
     let observer_finished = observer_thread.is_none_or(|thread| thread.shutdown(others));
-    let scanner_finished = scanner_thread.is_none_or(|thread| thread.shutdown(others));
+    let udp_finished = udp_worker.is_none_or(|worker| worker.shutdown(others));
     // Last: the consumer's queued alert writes are stored before it ends.
     let alerts_finished = alerts.is_none_or(|alerts| alerts.shutdown(deadline));
     if let Some(activity) = local {
         activity.report();
+    }
+    if let Some(stats) = alert_stats {
+        stats.report_delivery();
     }
     let queue = &report.snapshot.queue;
     log::info!(
@@ -997,6 +1072,7 @@ fn run_pipeline(
         && manual_finished
         && observer_finished
         && scanner_finished
+        && udp_finished
         && alerts_finished
     {
         EXIT_OK
@@ -1033,6 +1109,27 @@ mod tests {
             ino: probe::DYNAMIC_FIRST_INO,
         };
         assert!(!manual_host(0, &namespaces, &user));
+    }
+
+    #[test]
+    fn monitoring_requires_host_credentials_and_verified_namespace_matches() {
+        use probe::{Namespaces, NsFile, NsState};
+
+        let ns = Namespaces {
+            pid: NsState::Initial,
+            time: NsState::Initial,
+        };
+        let user = NsFile::Nsfs { ino: 0xEFFF_FFFD };
+        let mount = NsFile::Nsfs { ino: 123 };
+        let other = NsFile::Nsfs { ino: 124 };
+        assert!(root_host(0, 0, &ns, &user, &mount, &mount));
+        assert!(!root_host(1, 0, &ns, &user, &mount, &mount));
+        assert!(!root_host(0, 1, &ns, &user, &mount, &mount));
+        assert!(!root_host(0, 0, &ns, &other, &mount, &mount));
+        assert!(!root_host(0, 0, &ns, &user, &mount, &other));
+        assert!(!same_namespace(&NsFile::Missing, &NsFile::Missing));
+        let fake = NsFile::OtherFs { magic: 42 };
+        assert!(!same_namespace(&fake, &fake));
     }
 
     #[cfg(feature = "preexec-lab")]

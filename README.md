@@ -8,7 +8,7 @@
 
 # Syte
 
-**Real-time, local-only endpoint protection for Linux, built on eBPF.**
+**Local endpoint monitoring for Linux, built on eBPF.**
 
 [![CI](https://github.com/tifuck/Syte/actions/workflows/ci.yml/badge.svg)](https://github.com/tifuck/Syte/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
@@ -19,9 +19,9 @@
 
 </div>
 
-Syte watches what runs on a Linux host, links every process to its
-lineage and raises an alert the moment a rule matches. Everything stays on
-the machine: no cloud, no account, no central server.
+Syte records observed process activity, links it to available ancestry
+and reports local rule matches. Detection needs no cloud, account or
+central server.
 
 ## Screenshots
 
@@ -50,19 +50,21 @@ reading a live agent in audit mode. Not mockups.
 
 ## Highlights
 
-- **Local only.** No cloud telemetry and no central server. Alerts,
-  evidence and settings live in a SQLite store on the host.
+- **Local only.** No cloud telemetry. SQLite stores alerts and evidence;
+  `agent.toml` holds settings. Authorized readers see host-wide activity,
+  not just their own.
 - **Kernel telemetry.** eBPF CO-RE programs on `sched_process_exec`,
-  `sched_process_fork` and `sched_process_exit` feed a live process tree
-  with full lineage; one on `inet_sock_set_state` reports outbound TCP
-  connection attempts. fanotify reports changes to `/etc/ld.so.preload`
-  and the direct children of `/etc/cron.d` and `/etc/systemd/system`.
+  `sched_process_fork` and `sched_process_exit` feed a bounded process
+  tree. `inet_sock_set_state` reports outbound TCP attempts. fanotify
+  watches selected system paths, including `/etc/ld.so.preload` and the
+  direct children of `/etc/cron.d` and `/etc/systemd/system`.
 - **Native desktop app.** An unprivileged GTK 3 / WebKitGTK 4.1 app with
-  10 screens, a Watcher status indicator in the top bar and login
-  notifications, including a catch-up for open high and critical alerts
-  raised while you were logged out.
+  10 read-only screens, a Watcher status indicator in the top bar and
+  best-effort notifications for open high and critical alerts, including
+  login catch-up.
 - **Local CLI.** `syte-ctl` covers status, processes, alerts,
-  incidents, rules, allowlists, mode and updates over a local Unix socket.
+  incidents and allowlists over a local Unix socket. It also manages
+  local policy and signed updates.
 - **Audit by default.** Rules never act automatically. Stock builds include
   experimental [manual response](crates/ctl/README.md#manual-response)
   for local root only. Preview an eligible alert first. Forward actions
@@ -76,17 +78,17 @@ reading a live agent in audit mode. Not mockups.
 
 ## Status
 
-Syte is a **Linux preview** with 10 experimental
-[behavior rules](rules/README.md). Two pair verified execution with an
-outbound TCP attempt or a watched cron or systemd file event observed
-within 60 seconds under the same process key. These observations do not
-identify the file writer or prove malware.
+Syte is a **Linux preview**. Quick install uses a signed release, which
+can differ from the sensors and [behavior rules](rules/README.md) in
+this source tree. Check the running agent with `syte-ctl status` and
+`syte-ctl rules list`.
 
-Syte checks SHA-256 lists and runs YARA-X
-on demand, after exec and on verified writes and replacements within the
-watches above. These checks are bounded and never gate execution.
-A process can exit before verification, leaving only a filename hint.
-Neither the scanner nor a running service implies broad malware coverage.
+Monitoring is best effort. A fast exit, missing hook or dropped event can
+leave gaps even when the service is running. Neither **Watching** nor
+`health ok` confirms complete coverage. SHA-256 and YARA-X checks run
+on eligible files on demand, after exec and at selected watched paths.
+These checks do not gate execution. A match is not proof of malware;
+a clean scan is not proof of safety.
 
 Stock builds never install exec permission marks. The separate
 [preexec-lab experiment](docs/architecture/RESPONSE.md#experimental-pre-exec-denial)
@@ -97,16 +99,30 @@ See [current coverage](docs/status/README.md),
 
 ## Quick install (Linux)
 
+**Trust the bootstrap separately.** The signed manifest authenticates the
+bundle archives, not `get-syte.sh`, its embedded public key or `SHA256SUMS`.
+Piping the download to `sudo sh` would run it as root before verification.
+Download the script first:
+
+```sh
+curl -fsSL https://github.com/tifuck/Syte/releases/latest/download/get-syte.sh -o get-syte.sh
+```
+
+Before running it, compare the script with `packaging/get-syte.sh` from
+an independently trusted copy of the matching release source. Check its
+full embedded public key against a trusted source independent of the
+download. Proceed only if both match.
+
 Headless server, CLI only:
 
 ```sh
-curl -fsSL https://github.com/tifuck/Syte/releases/latest/download/get-syte.sh | sudo sh -s -- --cli
+sudo sh ./get-syte.sh --cli
 ```
 
 Desktop, with the app, indicator and notifications for your login:
 
 ```sh
-curl -fsSL https://github.com/tifuck/Syte/releases/latest/download/get-syte.sh | sudo sh -s -- --desktop --user "$USER"
+sudo sh ./get-syte.sh --desktop --user "$USER"
 ```
 
 `get-syte.sh` verifies the minisign (Ed25519) signature of
@@ -125,9 +141,9 @@ instead, see
 ## CLI and updates
 
 ```sh
-syte-ctl status                  # agent health and sensor coverage
-syte-ctl processes               # live process tree
-syte-ctl observations            # one sample of the live process list
+syte-ctl status                  # agent health and reported counters
+syte-ctl processes               # bounded view of observed live processes
+syte-ctl observations            # shared sample, possibly cached
 syte-ctl alerts list --unacked
 syte-ctl alerts show <alert-id>
 syte-ctl alerts ack <alert-id>
@@ -137,7 +153,7 @@ syte-ctl rules set ...           # local override of a rule
 syte-ctl allowlist add ...
 syte-ctl allowlist list
 syte-ctl actions list            # redacted history, not live state
-syte-ctl mode audit              # off | audit | protect
+syte-ctl mode audit              # off | audit | protect; off still collects data
 syte-ctl update check           # verify the latest signed release (root)
 syte-ctl update status          # last recorded check, any user
 syte-ctl update apply           # install a verified newer release (root)
@@ -162,9 +178,11 @@ key; keys set here replace it), `enabled = true` to let the daily timer check, a
 | Arch Linux | Server CLI | rolling kernel |
 | CentOS Stream 9 | Server CLI | kernel 5.14, glibc 2.34 |
 
-Monitoring requires Linux 5.14+ with BTF (`/sys/kernel/btf/vmlinux`),
-systemd as PID 1 and glibc 2.34+. The desktop app also needs WebKitGTK 4.1
-2.40+. The CLI bundle passed install checks in fresh VMs on all four;
+Published CLI and desktop bundles target **Linux x86_64 only**. The source
+bundle builder also accepts `aarch64`. The portable installer requires
+Linux 5.14+ with BTF (`/sys/kernel/btf/vmlinux`), systemd as PID 1 and
+glibc 2.34+. The desktop app also needs WebKitGTK 4.1 2.40+.
+The CLI bundle passed install checks in fresh VMs on all four;
 the desktop install was checked by hand on Ubuntu 24.04 GNOME only.
 
 Even a manual response preview requires `SO_PEERPIDFD` (Linux 6.5+ or a
@@ -180,17 +198,23 @@ See [AGENTS.md](AGENTS.md) for the toolchain, build and test commands, and
 
 Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
-Releases are signed offline with minisign (Ed25519), key id
+Release manifests are signed offline with minisign (Ed25519), key id
 `5BA7CA55BA4FDB96`:
 
 ```text
 RWSW20+6VcqnW7CGuMiszYpKlpTtf1zNFXHzc7OozJr2eNJzb4krSDeY
 ```
 
-To verify a release by hand, download its assets and run
-`minisign -V -P <key> -m release-manifest.txt`, or, without minisign,
-`sh get-syte.sh --cli --base-url "$PWD" --dry-run` (openssl, no root),
-then compare `sha256sum syte-*.tar.gz` with the manifest.
+To verify a bundle without running the bootstrap, download the archive,
+`release-manifest.txt` and `release-manifest.txt.minisig`. Set `KEY` to the
+full public key confirmed independently of those downloads. Run
+`minisign -V -P "$KEY" -m release-manifest.txt`, then check the release tag,
+archive name, byte size and `sha256sum` against the verified manifest.
+
+Without minisign, use only an independently trusted copy of `get-syte.sh`:
+`sh ./get-syte.sh --cli --pubkey "$KEY" --base-url "$PWD" --dry-run`
+checks the local CLI bundle with OpenSSL 3 or later without root. It does
+not verify the bootstrap itself.
 
 ## License
 

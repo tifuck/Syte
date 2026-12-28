@@ -22,17 +22,20 @@ at most 32 actions or 8 entries, strictly descending positive signed 64-bit
 decimal keys, and `before` exclusive. `next_before` is the last returned key or
 `null`; a page ending in `1` cannot continue. Keys, cursors and wall-clock
 nanoseconds are decimal strings; event IDs use the full unsigned 64-bit range.
-Compare `boot_id` with status, never with a historical alert boot. Extra fields
-or truncated lists are rejected, as is a non-empty body missing privacy rules.
+Compare `boot_id` with status, never with a historical alert boot. The
+browser rejects extra fields and truncated lists. It validates the reply
+shape, not the caller's access or the agent's redaction.
 
 - Actions: `seq`, `at`, `action`, `actor` (kind only: `agent`, `operator`,
   `rule`), `outcome`, `dry_run`, `alert: {boot_id, event_id} | null` and
   `allowlist: {id, scope} | null`. No actor identity, raw target, note or reason.
 - Entries: `id`, `scope`, `added`, `expires` (`null` means no expiry), wire
   Text `value`, `rule` (`null` when no rule filter; never set on a `rule`
-  scope), `reason` and `added_by: {id?, name?}`. Read-only access gives the
-  operator uid, no name and `[redacted]` reason. Lineage values use NUL
-  separators. Stored entries are not the engine's effective allowlist.
+  scope), `reason` and `added_by: {id?, name?}`. For read-only callers the
+  agent preserves the operator UID if present, omits the name and replaces
+  the reason with `[redacted]`. The fixture supplies synthetic names and
+  reasons to exercise rendering. Lineage values use NUL separators. Stored
+  entries are not the engine's effective allowlist.
 
 ## Checks to run (with the browser automation)
 
@@ -42,12 +45,15 @@ console has no CSP or network errors.
 
 - Default: three action rows on the first page in sequence order despite clock
   skew: refused dry-run `quarantine` with **Open alert**, `alert.reopen`,
-  then `allowlist.add` with its entry reference. Quarantine shows only the refused quarantine
-  row on the newest page; Older adds two more matching rows. Older starts at `9007199254740992` (actions) or `15` (allowlist) and
-  shows two more; Newest returns. Quarantine never lists `alert.reopen` or
-  `allowlist.add`. Allowlist shows the stored set: expired lineage row, unknown
-  added-by user, rule entry with no filter, seven-segment hash, expiry times.
+  then `allowlist.add` with its entry reference. **Older** replaces the batch:
+  three actions starting at `9007199254740992` or two allowlist entries starting
+  at `13`. **Newest** returns. Quarantine filters the same batches: only the
+  refused quarantine on the first, then two quarantine records, not a vault
+  inventory. Allowlist shows the stored set: lineage with unknown added-by
+  user, rule entry with no filter, hash and expiry times.
   Search by reason, scope, sequence or actor; combine with outcome/scope filter.
+  **Open alert** references another boot in this fixture. Expect **Not found**,
+  not the loaded alert with the same event number.
 - `records-preexec`: filter Response log by pending. The `block_exec` row has
   actor `rule`, no dry run, alert link or allowlist. Details explain that
   execution may have been allowed. Quarantine excludes the row. Append

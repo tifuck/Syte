@@ -1,3 +1,6 @@
+#[path = "fixture.rs"]
+mod fixture;
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -131,9 +134,18 @@ fn status_is_aligned_and_escaped() {
             required: false,
             detail: None,
         }]),
+        coverage: None,
         rule_health: None,
     };
-    let expected = "\
+    let problems = status.health_problems();
+    for problem in [
+        "alert store unavailable (alerts.store_available not reported)",
+        "process.exec not covered (sensor.process.attached not reported)",
+    ] {
+        assert!(problems.iter().any(|p| p == problem), "{problems:?}");
+    }
+    let expected = format!(
+        "\
 agent version   0.1.0\\x1b[31m
 schema version  1
 host id         01234567-89ab-cdef-0123-456789abcdef
@@ -143,10 +155,16 @@ outbound TCP    attempt hook: unknown (includes refused attempts; no outcomes)
 IP indicators   unknown (not rule status)
 local IP dates  unknown
 session losses  TCP ring=? unreadable=? malformed=?; shared queue evicted=? refused=?
+TCP flows       not reported
+UDP packets     not reported
+DNS questions   not reported
+system watches  not reported
+home watches    not reported
+live scans      not reported
+download scans  not reported
 uptime          01:02:03
 health          degraded
-  alert store unavailable (alerts.store_available not reported)
-  process.exec not covered (sensor.process.attached not reported)
+  {}
 
 sensors
   name             seen      filtered          sent       dropped
@@ -158,7 +176,16 @@ counters
 
 capabilities
   btf  available
-";
+
+behavior rules: report only; active=unknown overrides=unknown (see `rules list` for effective modes)
+  off is a rule default, not a collection switch; pre-exec arming is separate
+  live and download scans: checked counts digests, not detector verdicts
+coverage unknown (not reported)
+delivery unknown
+last manual scan unknown
+",
+        problems.join("\n  ")
+    );
     assert_eq!(output_status(&status), expected);
 
     status.rule_health = Some(Box::new(RuleHealth {
@@ -236,6 +263,7 @@ fn tcp_status_separates_attempts_list_dates_and_shared_queue_losses() {
             count("queue.refused", 5),
         ]),
         capabilities: List::new(),
+        coverage: None,
         rule_health: Some(Box::new(RuleHealth {
             content: Some(List::from_items([
                 ip.clone(),
@@ -298,6 +326,7 @@ fn pre_exec_requires_two_unambiguous_live_flags() {
                 value,
             })),
             capabilities: List::new(),
+            coverage: None,
             rule_health: None,
         })
     };
@@ -327,6 +356,191 @@ fn pre_exec_requires_two_unambiguous_live_flags() {
     over_limit[0] = (configured, 1);
     over_limit[1] = (armed, 1);
     assert_eq!(state(&over_limit), "unknown (incomplete counters)");
+}
+
+#[test]
+fn coverage_distinguishes_zero_from_missing_or_ambiguous_counters() {
+    let mut status = Status {
+        agent_version: NameText::from("1"),
+        schema_version: 1,
+        host_id: HOST.parse().unwrap(),
+        boot_id: BOOT.parse().unwrap(),
+        uptime_ns: 0,
+        sensors: List::new(),
+        pipeline: List::from_items(
+            [
+                ("sensor.process.tcp.available", 1),
+                ("sensor.process.tcp.closed", 8),
+                ("sensor.process.tcp.failed", 3),
+                ("sensor.process.tcp.lost", 4),
+                ("network.udp.active", 1),
+                ("network.udp.dropped", 2),
+                ("network.udp.pauses", 7),
+                ("network.dns.enabled", 0),
+                ("network.dns.queries", 0),
+                ("sensor.file.profile_d.watched", 1),
+                ("sensor.home.downloads.watched", 5),
+                ("sensor.home.roots.unsupported", 2),
+                ("sensor.home.passwd.failed", 4),
+                ("sensor.home.roots.late", 0),
+                ("sensor.home.lost.overflow", 1),
+                ("sensor.home.failed", 3),
+                ("alerts.live_missed", 9),
+                ("alerts.download_checked", 6),
+                ("alerts.download_missed", 1),
+                ("alerts.download_missed", 2),
+            ]
+            .map(|(name, value)| Counter {
+                name: ident(name),
+                value,
+            }),
+        ),
+        capabilities: List::new(),
+        coverage: None,
+        rule_health: None,
+    };
+    let shown = output_status(&status);
+    for line in [
+        "TCP flows       available=1 established=? closed=8 failed=3 missed=? lost=4 invalid=?",
+        "UDP packets     active=1 sent=? received=? dropped=2 invalid=? pauses=7",
+        "DNS questions   enabled=0 queries=0",
+        "system watches  shell_startup.watched=? profile_d.watched=1",
+        "home watches    downloads.watched=5 persistence.watched=?",
+        "roots.unsupported=2 passwd.failed=4 roots.late=0",
+        "roots.expired=? lost.overflow=1 records.rejected=? failed=3",
+        "live scans      checked=? missed=9",
+        "download scans  checked=6 missed=? saturated=?",
+    ] {
+        assert!(shown.contains(line), "{line}: {shown}");
+    }
+    status.pipeline = List::from_items(std::iter::repeat_n(
+        Counter {
+            name: ident("network.udp.active"),
+            value: 1,
+        },
+        4096,
+    ));
+    assert!(output_status(&status).contains("UDP packets     unknown (incomplete counters)"));
+}
+
+#[test]
+fn udp_drops_require_a_consistent_split_and_exclude_failed_stats_reads() {
+    let mut status = fixture::healthy();
+    let mut show = |counts: &[(&str, u64)]| {
+        status.pipeline = List::from_items(counts.iter().map(|&(name, value)| Counter {
+            name: ident(name),
+            value,
+        }));
+        output_status(&status)
+    };
+    let mut rows = vec![("config.reloads", 0), ("network.udp.dropped", 3)];
+    assert!(!show(&rows).contains("UDP drops"));
+    rows.extend([
+        ("network.udp.kernel_dropped", 1),
+        ("network.udp.recheck_discarded", 2),
+        ("network.udp.other_discarded", 0),
+        ("network.udp.stats_failed", 4),
+    ]);
+    let text = show(&rows);
+    assert!(text.contains("dropped=3 invalid=?"));
+    assert!(text.contains("UDP drops       kernel=1 address_recheck_discards=2 other_discards=0"));
+    assert!(text.contains("UDP stats       failed reads=4 (not packets)"));
+    rows[1].1 = u64::MAX;
+    assert!(show(&rows).contains("UDP drops       unknown"));
+    rows[2].1 = u64::MAX - 1;
+    assert!(show(&rows).contains("UDP drops       kernel=18446744073709551614"));
+    rows[0].1 = 1;
+    assert!(show(&rows).contains("UDP drops       unknown\nUDP stats       failed reads=unknown"));
+    rows[0].1 = 0;
+    rows.push(rows[3]);
+    assert!(show(&rows).contains("UDP drops       unknown\nUDP stats       failed reads=4"));
+    rows.resize(
+        syte_common::limits::STATUS_COUNTERS_MAX + 1,
+        ("queue.length", 0),
+    );
+    assert!(show(&rows).contains("UDP drops       unknown\nUDP stats       failed reads=unknown"));
+}
+
+#[test]
+fn ages_identify_the_successful_operation() {
+    let mut status = fixture::healthy();
+    let report = status.coverage.as_mut().unwrap();
+    let mut checks = report.checks.items().to_vec();
+    let scopes = [
+        ("configuration", "configuration published"),
+        ("rule_pack", "verified rule pack published"),
+        (
+            "ip_list_dates",
+            "loaded local IP list dates current at load",
+        ),
+        ("detectors", "one applicable detector ran this generation"),
+        ("ioc_sha256", "SHA-256 lookup this generation"),
+        ("ioc_ip", "IP lookup this generation"),
+        ("yara", "public YARA check this generation"),
+        ("behavior_rules", "behavior rule pass this generation"),
+        ("first_seen", "path lookup or write confirmed"),
+        ("consumer", "event processing completed"),
+        ("process_tree", "tree update confirmed"),
+        ("store", "verified write"),
+        ("delivery", "verified write"),
+        ("scan_worker", "complete manual scan in this generation"),
+        ("last_scan", "complete manual scan in this generation"),
+        ("process_exec", "event admitted to queue"),
+        (
+            "tcp_connect",
+            "connect attempt queued; not network delivery",
+        ),
+        ("tcp_flows", "validated TCP transition"),
+        ("shell_startup", "/etc watch root rechecked"),
+        (
+            "live_file_checks",
+            "content check completed in this generation",
+        ),
+        ("event_stream", "stream line written; not client receipt"),
+    ];
+    for (name, _) in scopes {
+        let row = checks.iter_mut().find(|c| c.name.as_str() == name).unwrap();
+        row.last_success_age_s = Some(0);
+    }
+    report.checks = List::from_items(checks);
+    let text = output_status(&status);
+    for (name, scope) in scopes {
+        let (_, row) = text.split_once(&format!(" {name} state=")).unwrap();
+        assert_eq!(
+            row.lines().nth(1).unwrap(),
+            format!("    last_success_age_s=0 ({scope})")
+        );
+    }
+}
+
+#[test]
+fn status_reports_active_rules_only_for_an_unambiguous_inventory() {
+    let mut status = fixture::healthy();
+    status.coverage = None;
+    let loaded = "rules.loaded";
+    let active = "rules.active";
+    let mut check = |counts: &[(&str, u64)], expected: &str| {
+        status.pipeline = List::from_items(counts.iter().map(|&(name, value)| Counter {
+            name: ident(name),
+            value,
+        }));
+        let summary = format!("behavior rules: report only; active={expected} overrides=");
+        assert!(output_status(&status).contains(&summary), "{counts:?}");
+    };
+    check(&[(loaded, 0)], "0");
+    check(&[(loaded, 0), (active, 0)], "0");
+    check(&[(loaded, 2), (active, 0)], "0");
+    check(&[(loaded, 2), (active, 1)], "1");
+    check(&[(active, 0)], "unknown");
+    check(&[(loaded, 2)], "unknown");
+    check(&[(loaded, 0), (active, 1)], "unknown");
+    check(&[(loaded, 1), (active, 2)], "unknown");
+    check(&[(loaded, 0), (loaded, 0)], "unknown");
+    check(&[(loaded, 0), (active, 0), (active, 0)], "unknown");
+    check(&[(loaded, 2), (active, 1), (active, 1)], "unknown");
+    let mut cut = vec![("queue.length", 0); syte_common::limits::STATUS_COUNTERS_MAX + 1];
+    cut[0] = (loaded, 0);
+    check(&cut, "unknown");
 }
 
 #[test]
@@ -364,6 +578,8 @@ fn observations_show_optional_context_and_escape_unverified_package_names() {
             sockets: List::new(),
             gaps: ObservationGaps::default(),
             socket_gaps: ObservationGaps::default(),
+            tcp_flows: None,
+            udp_activity: None,
         })
     };
     assert!(render(process.clone()).contains(
@@ -388,6 +604,7 @@ fn observations_show_optional_context_and_escape_unverified_package_names() {
     let line = render(process);
     assert!(!line.contains("package="));
     assert!(!line.contains("checksum"));
+    assert!(line.contains("TCP flows: not reported\nUDP packets: not reported\n"));
 }
 
 #[test]
@@ -402,34 +619,23 @@ fn health_is_ok_only_with_full_coverage_and_every_requirement() {
         required,
         detail: detail.map(MessageText::from),
     };
-    let healthy = [
-        ("alerts.store_available", 1),
-        ("alerts.failed", 0),
-        ("consumer.failed", 0),
-        ("sensor.process.built_in", 1),
-        ("sensor.process.attached", 1),
-        ("sensor.process.fork.attached", 1),
-        ("sensor.process.exit.attached", 1),
-    ];
     let with = |changes: &[(&str, u64)], capabilities: Vec<Capability>| {
-        let pipeline = healthy.iter().filter_map(|&(name, value)| {
+        let mut status = fixture::healthy();
+        status.pipeline = List::from_items(status.pipeline.items().iter().filter_map(|c| {
+            let name = c.name.as_str();
             match changes.iter().find(|(n, _)| *n == name) {
                 Some((_, u64::MAX)) => None,
                 Some(&(_, v)) => Some(counter(name, v)),
-                None => Some(counter(name, value)),
+                None => Some(c.clone()),
             }
-        });
-        Status {
-            agent_version: NameText::from("0.1.0"),
-            schema_version: 1,
-            host_id: HOST.parse().unwrap(),
-            boot_id: BOOT.parse().unwrap(),
-            uptime_ns: 0,
-            sensors: List::new(),
-            pipeline: List::from_items(pipeline),
-            capabilities: List::from_items(capabilities),
-            rule_health: None,
-        }
+        }));
+        let keep = status
+            .capabilities
+            .items()
+            .iter()
+            .filter(|probe| !capabilities.iter().any(|p| p.name == probe.name));
+        status.capabilities = List::from_items(keep.chain(&capabilities).cloned());
+        status
     };
     let optional = || {
         vec![
@@ -444,6 +650,18 @@ fn health_is_ok_only_with_full_coverage_and_every_requirement() {
         text.contains("uptime          00:00:00\nhealth          ok\n\nsensors\n"),
         "{text}"
     );
+    assert!(text.contains("  core process_exec state=live reason=attached\n"));
+    assert!(text.contains("  optional udp_monitor state=off reason=not_requested\n"));
+    assert!(text.contains("last_write_age_s=0 over_budget=false"));
+    assert!(text.contains("last_success_age_s=0 (verified write)"));
+    assert!(text.contains("last_success_age_s=unknown (complete published process sample)"));
+    assert!(text.contains(
+        "process_exec state=live reason=attached\n    last_success_age_s=unknown (this check, not event age)"
+    ));
+    let mut partial = ok.clone();
+    partial.capabilities = List::from_items(optional());
+    let text = output_status(&partial);
+    assert!(text.contains("health          degraded\n"));
     assert!(
         text.contains("  kernel.btf  available    required\n"),
         "{text}"
@@ -489,7 +707,16 @@ fn health_is_ok_only_with_full_coverage_and_every_requirement() {
     ];
     for (changes, problem) in cases {
         let status = with(changes, optional());
-        assert_eq!(status.health_problems(), [problem], "{changes:?}");
+        let problems = status.health_problems();
+        assert_eq!(problems[0], problem, "{changes:?}");
+        assert!(problems.len() > 1, "missing coverage reason: {changes:?}");
+        let mut legacy = status.clone();
+        legacy.coverage = None;
+        assert_eq!(
+            legacy.health_problems(),
+            [problem, "coverage unknown (not reported)"],
+            "{changes:?}"
+        );
         let text = output_status(&status);
         assert!(
             text.contains(&format!("health          degraded\n  {problem}\n")),
@@ -497,29 +724,28 @@ fn health_is_ok_only_with_full_coverage_and_every_requirement() {
         );
     }
 
-    let missing = with(
-        &[],
-        vec![
-            capability(
-                "kernel.btf",
-                false,
-                true,
-                Some("no /sys/kernel/btf/vmlinux\u{1b}"),
-            ),
-            capability(
-                "bpf.ring_buffer",
-                false,
-                true,
-                Some("not determined: needs root"),
-            ),
-            capability("fanotify", false, false, None),
-        ],
-    );
+    let mut missing = ok.clone();
+    missing.capabilities = List::from_items([
+        capability(
+            "kernel.btf",
+            false,
+            true,
+            Some("no /sys/kernel/btf/vmlinux\u{1b}"),
+        ),
+        capability(
+            "bpf.ring_buffer",
+            false,
+            true,
+            Some("not determined: needs root"),
+        ),
+        capability("fanotify", false, false, None),
+    ]);
     assert_eq!(
         missing.health_problems(),
         [
             "required capability kernel.btf unavailable",
             "required capability bpf.ring_buffer unavailable",
+            "probes unknown (missing_evidence)",
         ]
     );
     let text = output_status(&missing);
@@ -530,6 +756,176 @@ fn health_is_ok_only_with_full_coverage_and_every_requirement() {
         "{text}"
     );
     assert!(text.contains("  fanotify         unavailable\n"), "{text}");
+}
+
+#[test]
+fn missing_loss_evidence_is_not_zero_and_ordinary_activity_is_not_loss() {
+    let mut status = fixture::healthy();
+    let ordinary = [
+        "tree.expired",
+        "sensor.process.fork.records.threads",
+        "sensor.process.exit.records.threads",
+        "sensor.process.tcp.failed",
+    ];
+    status.pipeline = List::from_items(status.pipeline.items().iter().cloned().chain(
+        ordinary.map(|name| Counter {
+            name: ident(name),
+            value: 1,
+        }),
+    ));
+    assert!(output_status(&status).contains("health          ok\n"));
+    for key in [
+        "sensor.process.records.no_key",
+        "sensor.process.fork.records.no_key",
+        "sensor.process.exit.records.no_key",
+        "sensor.process.records.unknown_kind",
+        "sensor.process.exit.last_thread_unknown",
+        "sensor.file.roots.late",
+        "tree.evicted",
+        "tree.seeds_rejected",
+    ] {
+        let mut missing = status.clone();
+        missing.pipeline = List::from_items(
+            status
+                .pipeline
+                .items()
+                .iter()
+                .filter(|c| c.name.as_str() != key)
+                .cloned(),
+        );
+        let text = output_status(&missing);
+        assert!(text.contains("health          degraded\n"), "{key}: {text}");
+        assert!(text.contains("unknown (missing_evidence)"), "{key}: {text}");
+
+        let mut observed = missing;
+        observed.pipeline =
+            List::from_items(observed.pipeline.items().iter().cloned().chain([Counter {
+                name: ident(key),
+                value: 1,
+            }]));
+        let mut coverage = observed.coverage.take().unwrap();
+        coverage.observe(&observed, |_| true);
+        observed.coverage = Some(coverage);
+        let text = output_status(&observed);
+        if key == "tree.seeds_rejected" {
+            // A live event can legitimately supersede a startup record.
+            assert!(text.contains("health          ok\n"), "{text}");
+            assert!(text.contains("optional tree_seed_history state=unknown"));
+        } else {
+            assert!(text.contains("health          degraded\n"), "{key}: {text}");
+        }
+    }
+    assert!(output_status(&status).contains("optional yara state=live reason=public_rules_loaded"));
+}
+
+#[test]
+fn coverage_distinguishes_policy_from_observation_and_reports_delivery_and_last_job() {
+    let mut status = fixture::healthy();
+    status.uptime_ns = u64::MAX;
+    let mut coverage = status.coverage.take().unwrap();
+    coverage.requested.scan_downloads = true;
+    coverage.running.udp_monitor = true;
+    coverage.requested.udp_monitor = true;
+    status.pipeline = List::from_items(status.pipeline.items().iter().cloned().chain([
+        Counter {
+            name: ident("network.udp.active"),
+            value: 0,
+        },
+        Counter {
+            name: ident("network.udp.pauses"),
+            value: 1,
+        },
+    ]));
+    coverage.delivery = Some(syte_common::DeliveryHealth {
+        degraded: true,
+        episodes: u64::MAX,
+        losses: 7,
+        retries: 2,
+        last_write_age_s: None,
+        over_budget: true,
+    });
+    coverage.last_scan = Some(ScanSummary {
+        boot_id: status.boot_id,
+        generation: 0,
+        ioc_hashes: 3,
+        yara_rules: 1,
+        files: 1,
+        matched: 1,
+        clean: 0,
+        skipped: 0,
+        timed_out: 0,
+        bytes: 12,
+        elapsed_ns: 9,
+        stopped: Some(ident("time_limit")),
+        complete: Some(false),
+        findings_queued: Some(0),
+        findings_dropped: Some(1),
+    });
+    // The latest job was incomplete. Its predecessor's successful check
+    // still has an age, independent of the process sample and delivery.
+    coverage.observe_with_ages(&status, |_| true, Some(42), Some(9));
+    status.coverage = Some(coverage);
+    let shown = output_status(&status);
+    for row in [
+        "health          degraded",
+        "active=13 overrides=0",
+        "generation=0 observed_uptime_ns=18446744073709551615",
+        "udp_monitor requested=true running=true",
+        "scan_downloads requested=true running=false",
+        "dns_queries requested=false running=false",
+        "watch_user_persistence requested=false running=false",
+        "optional udp_monitor state=paused reason=capture_suspended",
+        "optional scan_downloads state=restart_required reason=still_off",
+        "core delivery state=degraded reason=over_budget",
+        "last_success_age_s=4294967295 (startup probes; uptime bound)",
+        "last_success_age_s=unknown (verified write)",
+        "last_success_age_s=42 (complete manual scan in this generation)",
+        "last_success_age_s=9 (complete published process sample)",
+        "degraded=true episodes=18446744073709551615 losses=7 retries=2 last_write_age_s=unknown over_budget=true",
+        "last manual scan  boot=",
+        "1 entries: 1 matched",
+        "scan complete=false  findings: queued=0 dropped=1 (queued does not mean committed)",
+        "stopped early (time_limit)",
+    ] {
+        assert!(shown.contains(row), "missing {row}: {shown}");
+    }
+    let coverage = status.coverage.as_mut().unwrap();
+    coverage.delivery = None;
+    coverage.checks = List::from_items(std::iter::repeat_n(coverage.checks.items()[0].clone(), 65));
+    let shown = output_status(&status);
+    assert!(shown.contains("coverage checks cut at their limit"));
+    assert!(shown.contains("delivery unknown (not reported)"));
+    assert!(!shown.contains("health          ok"));
+}
+
+#[test]
+fn a_digest_without_complete_engine_evidence_is_not_a_verdict() {
+    let mut file = ScanFile {
+        path: PathText::from("/fixture\n\u{1b}"),
+        outcome: ident("clean"),
+        reason: None,
+        sha256: Some(syte_common::Sha256::from_bytes([0; 32])),
+        matches: List::new(),
+        ioc_check: Some(ident("checked")),
+        yara_check: Some(ident("not_target")),
+    };
+    let line = scan_file(&file);
+    assert!(line.starts_with("clean      /fixture\\n\\x1b\n"));
+    assert!(line.contains("digest=read ioc=checked yara=not_target"));
+    for state in [None, Some("timed_out"), Some("skipped"), Some("failed")] {
+        file.yara_check = state.map(ident);
+        let line = scan_file(&file);
+        assert!(line.starts_with("unverified"), "{line}");
+        assert!(!line.contains("clean"));
+    }
+    file.yara_check = Some(ident("checked"));
+    file.sha256 = None;
+    assert!(scan_file(&file).starts_with("unverified"));
+    file.matches = List::from_items(std::iter::repeat_n(NameText::from("ioc:sample\n"), 18));
+    let line = scan_file(&file);
+    assert!(line.starts_with("matched"));
+    assert!(line.contains("ioc:sample\\n (matches truncated)"));
+    assert_eq!(line.lines().count(), 2);
 }
 
 #[test]

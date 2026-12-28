@@ -2,23 +2,23 @@
 
 Cross-crate tests. Unit tests live in each crate.
 
-- `integration/`: tests needing root, eBPF or enforcement. Run only in
-  disposable VMs.
-- `scenarios/`: benign attack emulations mapped to MITRE ATT&CK, one per
-  rule, with the expected alert.
+- [Integration](integration/README.md): privileged sensor, daemon and CLI
+  checks in disposable VMs.
+- [Scenarios](scenarios/README.md): benign behavior-rule fixtures for
+  disposable VMs. Exit zero is not detection evidence. `LNX-C2-0003` is a
+  negative control, not a live fileless execution test.
+- [Browser fixtures](desktop-ui/README.md) exercise the UI with synthetic
+  replies. [Native desktop checks](desktop/README.md) distinguish isolated
+  X11 layout from an installed GNOME guest.
 
 No malware samples, ever. Generate test artifacts at runtime.
 
-Status: test VM guide below (P0.2.4); automated VM runner
-`scripts/vm-test.sh` (P0.2.7, ADR-0019).
-
 ## Test VM guide
 
-The manual way to run privileged tests in a throwaway VM. For CI and
-day-to-day runs use the automated runner (section "Automated runner"
-below), which does exactly this; the manual steps stay the reference and
-the fallback. Sources for every fact in this section, checked
-2026-12-12:
+Use the [automated runner](#automated-runner) where the harness allows it.
+The manual steps below explain how to prepare a disposable VM. Some tests
+require a fresh runner instance; others require a separate offline console.
+Image sources and prerequisites, checked 2026-12-12:
 [../docs/research/2026-12-12-test-vm-images.md](../docs/research/2026-12-12-test-vm-images.md).
 
 ### What runs where
@@ -212,8 +212,8 @@ Expected on every matrix entry: the kernel line from the table, a
 should read `[none]`, since these VMs boot without Secure Boot; another
 mode restricts some eBPF features. The LSM list contains `bpf` except on
 Ubuntu; tests that need BPF LSM there must add `bpf` to the
-`lsm=` kernel parameter. A different result is a finding: note it in the
-task log before testing. Results of the first boot of every entry:
+`lsm=` kernel parameter. Record differences with the test evidence before
+testing. Results of the first boot of every entry:
 [../docs/research/2026-12-12-vm-test-runners.md](../docs/research/2026-12-12-vm-test-runners.md).
 
 ### Safety rules
@@ -260,16 +260,24 @@ The additional `arch` (Arch Linux) and `centos9` (CentOS Stream 9) entries
 are for installer testing, not changes to the six-kernel matrix. Use the
 same NoCloud seed and disposable overlays. Allow about 1.3 GB for the
 CentOS disk alone. See [installer image provenance and refresh notes](../docs/research/2026-12-16-installer-vm-images.md).
-These guests still need boot and installer validation.
+For installer checks use the [portable CLI harness](integration/README.md#portable-clish),
+not just a successful boot. The separate [Wave 10 check](integration/README.md#wave10py)
+uses a fresh Debian 13 KVM guest for installed CLI scans, coverage and alert
+replay. It does not exercise the desktop. The [capability probe](integration/README.md#capability-probesh)
+uses the matching source rules directory and a separate host manifest digest.
 
 `--check` runs the "Checks before testing" list and prints one line per
 check; record that output and the summary line with the test results. The
 cache defaults to `${XDG_CACHE_HOME:-$HOME/.cache}/syte-test-vms`
-(`--cache` or `VM_TEST_CACHE` to change it). CI job `vm` runs it on
-Rocky 9 and Fedora, with [live alerts](integration/README.md#live-alertsh)
-on Fedora. Use the manual steps when the runner cannot run (no
-KVM and no time for TCG, aarch64 hosts, interactive debugging beyond
-`--keep`).
+(`--cache` or `VM_TEST_CACHE` to change it).
+
+The [CI workflow](../.github/workflows/ci.yml) builds and tests the Rust
+workspace. Its `vm` job runs runner and build-guard checks, then checks
+Rocky 9 with `--check` and `uname -r`. Only Fedora runs the
+[live alert harness](integration/README.md#live-alertsh), with the checked
+sensor from the same workflow. This is not a run of every scenario or
+matrix entry. Other guest harnesses, browser fixtures and installed desktop
+acceptance are separate manual checks.
 
 ## Test adequacy
 

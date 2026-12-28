@@ -60,3 +60,16 @@ filter excludes unspecified, loopback, private, shared, link-local,
 site-local and multicast ranges, plus reserved high IPv4 addresses. An
 address outside these ranges may still be on this host. The attempt does
 not show that the destination was reached.
+
+## LNX-C2-0003
+
+[LNX-C2-0003](LNX-C2-0003.yaml) requires an executable file identity and a
+`memfd` or `deleted` classification at exec, then an outbound TCP attempt
+under the same process key within 60 seconds. It uses the same address and
+indicator exclusions as `LNX-C2-0002`. A complete path below `/dev/shm`
+stays with that rule even for a deleted executable.
+
+This experimental audit-only sequence has high severity and medium
+confidence. Sandboxes and self-updaters can trigger it. The process may
+have executed another image before the attempt. The match proves neither
+a successful connection nor malicious intent.

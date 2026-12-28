@@ -1,22 +1,21 @@
 # Allowlists
 
-Status: v1 specification (P3.2.3). Code: `crates/engine/src/allowlist/`
-(model, validation, matching), `crates/store/src/allowlists.rs` (storage,
-expiry, audit). Earlier context: DETECTION.md (false-positive management),
-RESPONSE.md (condition 4), RULES.md 9.2.
+`crates/engine/src/allowlist/` defines the model and matching;
+`crates/store/src/allowlists.rs` handles storage, expiry and audit.
+`crates/agent/src/alerts.rs` coordinates alert suppression and the separate
+[manual response checks](RESPONSE.md#forward-eligibility).
 
 ## 1. Overview
 
-An allowlist entry is an operator's statement that a known benign match
-must not raise an alert or trigger a response. It names one scope (path,
+An allowlist entry asks the agent to suppress eligible alerts for a known
+benign match. It does not stop collection. It names one scope (path,
 hash, lineage, user or rule) with one value, may narrow itself to one rule,
 has an optional expiry, a required reason and the operator who added it.
 Every addition, removal and expiry is written to the action audit.
 
-Entries are an attacker's favourite target: one broad entry silences the
-agent. So every value is hostile input, bounded and validated; entries
-that would cover too much are refused; health alerts and `critical` alerts
-are never exempt; and a value the engine cannot validate never matches.
+Broad exemptions can hide unrelated matches. Values are bounded and
+validated; invalid values never suppress alerts. Health and `critical`
+alerts are never suppressed. This does not authorize a manual action.
 
 ## 2. Entry model
 
@@ -90,7 +89,7 @@ allowlisted file and another one is still about the other file.
   or `rule` field) is refused. The agent's reports about itself (lost
   events, skipped files) must not be silenced by data an attacker could
   write.
-- Severity `critical`: never suppressed (an owner question, 11).
+- Severity `critical`: never suppressed, even by a matching rule entry.
 - An entry the engine cannot validate (a damaged or tampered row) is left
   out of the set and counted; it never matches.
 
@@ -100,22 +99,28 @@ Before dedupe. The alerter builds the alert, checks it and only then
 admits it to the dedupe table:
 
 - A suppressed match creates no dedupe entry, takes no table slot and
-  updates no stored alert. So an entry added while an alert is open stops
-  its repeats at once (DETECTION.md, alert model), and a flood of
-  suppressed matches cannot fill the table.
+  updates no stored alert. Once the consumer adopts a new set, it can
+  suppress subsequent repeats without removing the existing alert.
 - The cost is one alert build per match, also for repeats that dedupe
   would merge, plus a scan of at most 4096 entries. Matches are rule hits,
   not raw events.
-- Response (P4.1.2) calls the same check on the alert it acts on
-  (RESPONSE.md condition 4). A suppressed match never reaches it.
+- `AlertOutcome::Suppressed` carries the entry id. Suppression affects the
+  alert, not the original event stream or a requested scan's results.
 
-The outcome of a suppressed match is `AlertOutcome::Suppressed` with the
-entry's id; nothing is stored or sent. Counting suppressions per entry for
-`ctl` is the agent's job.
+Manual forward actions use `Entry::blocks_manual`, **not** `Allowlist::check`.
+The store owner checks current wall time and stored evidence at review and
+again before recording a successful preview or a pending intent, even for
+critical alerts. For an applicable entry, a matching path or hash on
+**one** file suffices to block action. Missing or inconsistent
+identity, lineage or digest evidence can also prevent approval.
+
+Any live entry, even for another rule, blocks `kill-tree` and `suspend-tree`
+and prevents a new [lab denial permit](RESPONSE.md#deadline-and-audit).
+Receipt-based recovery uses its own guards, not the forward exemption check.
 
 ## 6. Expiry
 
-- `now` is the wall time of the alert candidate (the triggering event's
+- For suppression, `now` is the wall time of the candidate (the event's
   `ts_wall`, or the scan time of a scan without an event): the check reads
   no clock.
 - An entry with `expires = E` matches when `now < E`. At `now = E` it is
@@ -170,8 +175,9 @@ existing id. Removing an unknown id changes nothing and writes nothing.
 - Packs never carry allowlist entries: an exemption is operator data, as
   a mode is (RULES.md 9.3). A pack cannot silence its own or another
   pack's detections.
-- After every change the agent rebuilds the engine's set from the store
-  and swaps it into the alerter (`Alerter::set_allowlist`).
+- After each change the agent attempts to rebuild the set from the store.
+  The consumer adopts the latest offered set with `Alerter::set_allowlist`;
+  a successful store change does not confirm that swap.
 
 ### 9.1 In the agent (P1.6.5)
 
@@ -183,14 +189,17 @@ existing id. Removing an unknown id changes nothing and writes nothing.
 - Expiry: at start and at the earliest stored `expires` (at most one
   hour ahead, so a wall clock set forward is noticed) the thread calls
   `expire_allowlist_entries(now)` and rebuilds. No expiring row, no
-  timer.
+  periodic expiry timer.
+- Only a complete, valid refresh supplies the store owner's manual snapshot.
+  A failed expiry or load, an oversized set or even one invalid row blocks
+  forward previews, forward apply and new lab permits until a valid refresh.
 - The new set goes into one slot the consumer checks before every match
   with a flag and `try_lock`: no I/O, no wait on the event path, at most
   three sets alive at once.
 - A failed read or removal is counted (`alerts.allowlist_load_failed`,
   `alerts.allowlist_expire_failed`) and logged, and the refresh runs
-  again after 60 seconds. A failed read keeps the set in force (empty at
-  start, so nothing is suppressed); after a failed removal the set is
+  again after 60 seconds. A failed read keeps the previous suppression set
+  (empty at start); after a failed removal the suppression set is
   built from the rows read, expired ones included. A retry mends a
   passing failure (a lock, an I/O error); a database SQLite opened
   read-only refuses every write until the agent restarts.
@@ -201,8 +210,8 @@ existing id. Removing an unknown id changes nothing and writes nothing.
   suspend, since the thread's wake-ups are monotonic deadlines that stop
   while suspended. After a resume it finishes the wait it had left, at
   most one hour (or 60 seconds after a failure).
-- `alerts.suppressed` counts suppressed matches in all; per-entry counts
-  for `ctl allowlist list` are still planned (P5.1.5).
+- `alerts.suppressed` counts suppressed matches across entries.
+  `syte-ctl allowlist list` shows stored entries, not the active set.
 
 ## 10. Points left by earlier tasks
 

@@ -5,6 +5,14 @@ document.addEventListener('DOMContentLoaded', () => {
   'use strict';
   const scenario = new URLSearchParams(location.search).get('case') || '';
   if (!scenario.startsWith('obs-')) return;
+  const activity = scenario.startsWith('obs-activity');
+  const legacy = scenario === 'obs-activity-missing';
+  const inactive = scenario === 'obs-activity-off';
+  const split = scenario.startsWith('obs-udp-') ? scenario.slice('obs-udp-'.length) : null;
+  const dns = scenario.startsWith('obs-dns-') ? scenario.slice('obs-dns-'.length) : null;
+  const tracking = scenario.startsWith('obs-flows-') ? scenario.slice('obs-flows-'.length) : null;
+  const cutChecks = dns === 'cut' || tracking === 'cut';
+  const cut = scenario === 'obs-activity-truncated';
   const limited = scenario === 'obs-ip-limited';
   const absent = scenario === 'obs-ip-absent';
   const pastLoss = scenario === 'obs-ip-detached-loss';
@@ -15,6 +23,9 @@ document.addEventListener('DOMContentLoaded', () => {
   const conflict = ['obs-ip-conflict', 'obs-ip-invalid-built', 'obs-ip-duplicate-built'].includes(scenario);
   const duplicate = scenario === 'obs-ip-duplicate';
   const truncated = scenario === 'obs-ip-truncated';
+  const mixedGeneration = scenario === 'obs-udp-generation-conflict';
+  const duplicateGeneration = scenario === 'obs-udp-generation-duplicate';
+  const udpGeneration = scenario === 'obs-udp-generation' || mixedGeneration || duplicateGeneration;
   const states = [
     ['established', 'Established'], ['syn_sent', 'SYN sent'], ['syn_recv', 'SYN received'],
     ['fin_wait1', 'FIN wait 1'], ['fin_wait2', 'FIN wait 2'], ['time_wait', 'Time wait'], ['close', 'Closed'],
@@ -66,6 +77,31 @@ document.addEventListener('DOMContentLoaded', () => {
         data.processes = []; data.sockets = []; data.eligible = 0; data.offered = 0;
         if (scenario === 'obs-gap-empty') { data.incomplete = true; data.gaps.denied = 3; data.gaps.missing = 1; }
         break;
+      case 'obs-activity-off':
+        data.tcp_flows = [];
+        break;
+      case 'obs-activity':
+      case 'obs-activity-truncated': {
+        const process = { pid: 501, start_ns: '9007199254740993' };
+        const flow = { process, remote: '[2001:db8::b]:443', started: '9007199254740994', failed: false };
+        data.tcp_flows = [
+          { ...flow, established: '9007199254740995', closed: '9007199254740999', sent: '18446744073709551615', received: '0' },
+          { ...flow, remote: '192.0.2.6:443', closed: '9007199254740998' },
+          { ...flow, remote: '192.0.2.7:443', closed: '9007199254740997', failed: true },
+          { ...flow, remote: '192.0.2.8:443', established: '9007199254740996' }
+        ];
+        data.udp_activity = [
+          { local: '192.0.2.5:42000', remote: '203.0.113.7:53', outbound: true, at: '9007199254740994', bytes: 64, query: 'example.com' },
+          { local: '[2001:db8::1]:2354', remote: '[2001:db8::2]:5432', outbound: false, at: '9007199254740993', bytes: 0 }
+        ];
+        if (cut) {
+          data.sockets = [];
+          data.stale = true;
+          data.incomplete = true;
+        }
+        corrupt?.(data);
+        break;
+      }
       case 'obs-tcp-states':
         sockets.length = 17;
         states.forEach(([state], i) => {
@@ -124,6 +160,9 @@ document.addEventListener('DOMContentLoaded', () => {
         Object.assign(data.gaps, { missing: 2, denied: 1, failed: 1, stale: 1 });
         Object.assign(data.socket_gaps, { limited: 1, malformed: 2, unmatched: 5, other_namespace: 3 });
         break;
+      case 'obs-incomplete':
+        data.incomplete = true;
+        break;
       case 'obs-aggregate':
         data.eligible = 512; data.offered = 42; data.incomplete = true;
         break;
@@ -155,6 +194,75 @@ document.addEventListener('DOMContentLoaded', () => {
   const processReads = new Set();
   const inject = reply => {
     const result = reply.ok && reply.data?.[0];
+    if (split && result?.pipeline) {
+      const add = (key, value) => result.pipeline.push({ name: `network.udp.${key}`, value: String(value) });
+      add('dropped', split === 'saturated' ? '18446744073709551615' : 3);
+      if (split !== 'legacy') {
+        add('kernel_dropped', split === 'saturated' ? '18446744073709551614' : 1);
+        add('recheck_discarded', 2);
+        add('other_discarded', split === 'mismatch' ? 1 : 0);
+        add('stats_failed', 4);
+        if (split === 'duplicate') add('kernel_dropped', 1);
+        if (split === 'stats') add('stats_failed', 4);
+        if (split === 'cut') result.pipeline = { items: result.pipeline, truncated: true };
+      }
+    }
+    if (activity && !legacy && result?.pipeline) {
+      result.pipeline.push({ name: 'sensor.process.tcp.available', value: '1' },
+        { name: 'sensor.process.tcp.missed', value: '0' }, { name: 'sensor.process.tcp.lost', value: '9007199254740993' },
+        { name: 'sensor.process.tcp.invalid', value: '1' }, { name: 'network.udp.active', value: inactive ? '0' : '1' },
+        { name: 'network.dns.enabled', value: inactive ? '0' : '1' },
+        { name: 'network.udp.dropped', value: '3' }, { name: 'network.udp.invalid', value: '0' });
+      if (!inactive) result.pipeline.push({ name: 'network.udp.pauses', value: '2' });
+      if (cut) result.pipeline = { items: result.pipeline, truncated: true };
+    }
+    if (udpGeneration && result?.pipeline) {
+      // Keep identical, valid drop arithmetic in all three publication cases.
+      const reloads = result.pipeline.find(row => row.name === 'config.reloads');
+      if (duplicateGeneration) result.pipeline.push({ ...reloads });
+      const generation = mixedGeneration ? String(BigInt(reloads.value) - 1n) : reloads.value;
+      const running = { udp_monitor: true, dns_queries: false, scan_downloads: false, watch_user_persistence: false };
+      result.pipeline.push({ name: 'network.udp.active', value: '1' }, { name: 'network.udp.pauses', value: '1' });
+      result.coverage = { generation, requested: { ...running }, running, delivery: null, last_scan: null,
+        checks: [{ name: 'udp_monitor', state: 'degraded', reason: 'loss_since_start', required: false }] };
+    }
+    if ((inactive || dns || tracking) && result?.pipeline) {
+      const active = ['live', 'disabled', 'cut', 'duplicate', 'restart'].includes(dns);
+      const enabled = active && dns !== 'disabled' && dns !== 'restart';
+      if (dns || tracking) {
+        for (const [name, value] of Object.entries({
+          'network.udp.active': Number(active), 'network.dns.enabled': Number(enabled),
+          'network.udp.dropped': 0, 'network.udp.invalid': 0, 'network.udp.pauses': active ? 0 : 1,
+          'sensor.process.tcp.available': 1, 'sensor.process.tcp.failed': 7, 'sensor.process.tcp.lost': 0,
+          'sensor.process.tcp.missed': 0, 'sensor.process.tcp.invalid': 0
+        })) result.pipeline.push({ name, value: String(value) });
+      }
+      if (dns === 'legacy') delete result.coverage;
+      else {
+        const running = { udp_monitor: !inactive && !tracking, dns_queries: enabled || dns === 'paused',
+          scan_downloads: false, watch_user_persistence: false };
+        const check = (name, state, reason) => ({ name, state, reason, required: false });
+        const off = name => check(name, 'off', 'not_requested');
+        const paused = name => check(name, 'paused', 'capture_suspended');
+        const checks = [
+          !running.udp_monitor ? off('udp_monitor') : active ? check('udp_monitor', 'live', 'capture_active') : paused('udp_monitor'),
+          dns === 'paused' ? paused('dns_queries') : dns === 'restart' ? check('dns_queries', 'restart_required', 'still_off') :
+            enabled ? check('dns_queries', 'live', 'questions_enabled') : off('dns_queries'),
+          off('scan_downloads'), off('watch_user_persistence')
+        ];
+        if (dns === 'duplicate') checks.push(off('dns_queries'));
+        result.pipeline.push({ name: 'sensor.process.built_in', value: '1' });
+        if (tracking !== 'degraded') Object.assign(result.sensors[0], { sent: '23', dropped: '0' });
+        const tcp = { name: 'tcp_flows', state: 'live', reason: 'attached', required: true };
+        if (tracking === 'degraded') Object.assign(tcp, { state: 'degraded', reason: 'loss_since_start' });
+        if (tracking === 'unavailable') Object.assign(tcp, { state: 'unavailable', reason: 'sensor_stopped' });
+        if (tracking !== 'missing') checks.push(tcp);
+        if (tracking === 'duplicate') checks.push({ ...tcp });
+        result.coverage = { generation: result.pipeline.find(row => row.name === 'config.reloads').value,
+          requested: { ...running, dns_queries: running.dns_queries || dns === 'restart' }, running,
+          checks: cutChecks ? { items: checks, truncated: true } : checks, delivery: null, last_scan: null };
+      }
+    }
     if (scenario.startsWith('obs-ip-') && result?.pipeline && scenario !== 'obs-ip-missing') {
       const content = [{ name: 'ioc.sha256', value: '42' }];
       if (scenario !== 'obs-ip-incomplete') content.push({ name: 'ioc.ip', value: scenario === 'obs-ip-zero' ? '0' : '7' });
@@ -233,6 +341,21 @@ document.addEventListener('DOMContentLoaded', () => {
     const inspect = () => query('.obs-detail')?.textContent || '';
     const fact = name => [...document.querySelectorAll('.obs-detail dt')].find(dt => dt.textContent === name)?.nextElementSibling.textContent;
     const network = Boolean(query('.obs-network'));
+    if (udpGeneration) {
+      assert(network && query('.obs-recent'), 'Missing Network controls');
+      query('.obs-recent').click();
+      query('.obs-activity-filters button:last-child').click();
+      const report = query('#overlay[open] .obs-activity [role="status"]');
+      const has = text => report.textContent.includes(text);
+      assert(has('Stale status') === mixedGeneration && has(mixedGeneration ? 'UDP: unknown' : 'UDP: degraded') &&
+        has(mixedGeneration ? 'dropped: unknown' : 'dropped: 3'), 'Wrong UDP publication or aggregate');
+      const unknown = mixedGeneration || duplicateGeneration;
+      const sources = unknown ? 'unknown' : 'kernel: 1 · address recheck discards: 2 · other discards: 0';
+      assert(has(`Drop sources — ${sources}`) && has(`Failed stats reads: ${unknown ? 'unknown' : 4} (not packets)`),
+        `Wrong UDP source generation: ${report.textContent}`);
+      query('#close').click();
+      return true;
+    }
     const filter = name => [...document.querySelectorAll('.obs-chips button')].find(b => b.textContent === name).click();
     const search = value => {
       const input = query('.obs-bar input');
@@ -243,8 +366,186 @@ document.addEventListener('DOMContentLoaded', () => {
     const summary = query('.obs-coverage summary')?.textContent || '';
     const coverageText = query('.obs-coverage')?.textContent || '';
     const destination = query('.obs-destination');
-    if (!network) assert(!destination, 'Destination coverage leaked into Files');
-    if (scenario.startsWith('obs-ip-')) {
+    const recent = query('.obs-recent');
+    if (!network) assert(!destination && !recent, 'Network controls leaked into Files');
+    if (split) {
+      assert(network && recent, 'Missing Network controls');
+      recent.click();
+      const panel = query('#overlay[open] .obs-activity');
+      const has = text => panel.textContent.includes(text);
+      assert(!has('Drop sources') && !has('Failed stats reads'), 'UDP losses on TCP panel');
+      const udp = query('.obs-activity-filters button:last-child');
+      udp.click();
+      const total = split === 'cut' ? 'unknown' : split === 'saturated' ? '18446744073709551615' : '3';
+      assert(has(`dropped: ${total}`) && panel.scrollWidth <= panel.clientWidth + 1, 'Lost UDP total or clipped sources');
+      if (split === 'legacy') assert(!has('Drop sources') && !has('Failed stats reads'), 'Invented historical loss cause');
+      else {
+        const kernel = split === 'saturated' ? '18446744073709551614' : '1';
+        const sources = ['cut', 'duplicate', 'mismatch'].includes(split) ? 'unknown' :
+          `kernel: ${kernel} · address recheck discards: 2 · other discards: 0`;
+        assert(has(`Drop sources — ${sources}`) && has(`Failed stats reads: ${split === 'cut' || split === 'stats' ? 'unknown' : 4} (not packets)`),
+          'Inconsistent UDP loss attribution');
+        const now = Date.now;
+        try {
+          Date.now = () => now() + 60000;
+          udp.click();
+          assert(has('Stale status') && has('Drop sources — unknown') && has('Failed stats reads: unknown'), 'Expired UDP evidence');
+        } finally { Date.now = now; }
+      }
+      query('#close').click();
+      return true;
+    }
+    if (dns || tracking) {
+      assert(network && rows() === 42 && recent && destination, 'Missing Network controls');
+      const before = calls;
+      recent.click();
+      const panel = query('#overlay[open] .obs-activity');
+      const has = text => panel.textContent.includes(text);
+      const warning = panel.querySelector('.shell-warning');
+      assert(has('Failed connections observed since startup: 7 (not sensor loss)') &&
+        has('Gaps since startup — missed: 0 · lost: 0 · invalid: 0') && !panel.querySelector('small.shell-warning') &&
+        (cutChecks ? warning?.textContent === 'Coverage checks truncated' : !warning), 'TCP outcomes counted as sensor loss');
+      const state = cutChecks || tracking === 'missing' || tracking === 'duplicate' ? 'unknown' :
+        tracking === 'degraded' || tracking === 'unavailable' ? tracking : 'available';
+      assert(has(`TCP tracking: ${state}`), `Ignored TCP coverage in favor of gauge: ${panel.textContent}`);
+      if (tracking) {
+        query('#close').click();
+        assert(calls === before && rows() === 42, 'Tracking evidence changed socket holders');
+        return true;
+      }
+      const udp = query('.obs-activity-filters button:last-child');
+      udp.click();
+      const expected = {
+        live: 'active · DNS questions: enabled', disabled: 'active · DNS questions: disabled',
+        paused: 'paused · DNS questions: paused', legacy: 'inactive · DNS questions: unknown',
+        restart: 'active · DNS questions: restart required', cut: 'unknown · DNS questions: unknown',
+        duplicate: 'active · DNS questions: unknown'
+      };
+      assert(expected[dns] && has(`UDP: ${expected[dns]}`), `Wrong DNS state: ${panel.textContent}`);
+      assert(has('DNS questions: disabled') === (dns === 'disabled') && has('Coverage checks truncated') === (dns === 'cut'),
+        'Inferred a DNS preference from capture gauges');
+      if (dns === 'paused') assert(has('dropped: 0') && has('pauses: 1') && has('DNS · Requested: on · Running: on'),
+        'Paused worker inferred zero gaps or disabled settings');
+      if (dns === 'restart') assert(has('DNS · Requested: on · Running: off'), 'Lost restart-only change');
+      if (dns === 'legacy') assert(!has('Requested:'), 'Inferred policy from legacy gauges');
+      const now = Date.now;
+      try {
+        Date.now = () => now() + 60000;
+        udp.click();
+        assert(has('Stale status') && has('UDP: unknown · DNS questions: unknown') && !has('Requested:'), 'Expired monitor status');
+      } finally { Date.now = now; }
+      query('#close').click();
+      assert(rows() === 42 && calls === before, 'Monitor status changed the holder sample');
+      return true;
+    }
+    if (activity) {
+      assert(network && rows() === (cut ? 0 : 42) && recent && destination, 'Activity replaced holders or IP coverage');
+      if (cut) assert(summary.includes('Stale sample · Partial sample') && !summary.includes('Partial socket coverage'),
+        'Unknown sample limits attributed to socket holders');
+      const before = calls;
+      recent.click();
+      const panel = query('#overlay[open] .obs-activity');
+      const [tcp, udp] = document.querySelectorAll('.obs-activity-filters button');
+      const entries = () => [...panel.querySelectorAll('li')].map(row => row.textContent);
+      const has = text => panel.textContent.includes(text);
+      function checkExact(...values) {
+        const rows = [...panel.querySelectorAll('li')];
+        assert(rows.every(row => row.querySelector('details:not([open]) > summary')), 'Missing collapsed details');
+        const details = rows[0].querySelector('details');
+        const toggle = details.querySelector('summary');
+        assert(!rows[0].innerText.includes('900719925474099'), 'Raw times shown by default');
+        toggle.click();
+        assert(details.open && details.textContent.includes('ns since boot') && values.every(value => details.textContent.includes(value)),
+          'Exact details unavailable');
+        toggle.click();
+        assert(!details.open, 'Exact values did not collapse');
+      }
+      assert(panel?.tabIndex === 0 && tcp.getAttribute('aria-pressed') === 'true' && has('Separate from socket holders'), 'Inaccessible activity');
+      assert(has(`TCP tracking: ${cut || legacy ? 'unknown' : 'available'}`), 'Wrong TCP tracking status');
+      if (legacy || inactive) {
+        assert(!entries().length && has(inactive ? 'No entries in this snapshot' : 'List not reported'), 'Missing vs empty flows');
+      } else {
+        const flows = entries();
+        checkExact('501@9007199254740993', 'Started 9007199254740994', 'Established 9007199254740995',
+          'Closed 9007199254740999', 'Bytes sent: 18446744073709551615 · Received: 0');
+        const visible = [...panel.querySelectorAll('li')].map(row => row.innerText);
+        assert(visible[0].includes('Started 104d 5h 59m 59s after boot') && visible[0].includes('Setup 1 ns · Start to close 5 ns') &&
+          visible[0].includes('Sent: ≈16 EiB · Received: 0 B') && !visible[0].includes('18446744073709551615'), 'Unreadable TCP timing or sizes');
+        assert(!visible[1].includes('Setup') && visible[1].includes('Start to close 4 ns') && visible[1].includes('Sent: unknown') &&
+          visible[3].includes('Setup 2 ns') && !visible[3].includes('Start to close'), 'Inferred unobserved duration or byte count');
+        assert(flows.length === 4 && flows[0].includes('Established then closed') && flows[0].includes('[2001:db8::b]:443') &&
+          flows[0].includes('501@9007199254740993') && flows[0].includes('Started 9007199254740994') &&
+          flows[0].includes('Established 9007199254740995') && flows[0].includes('Closed 9007199254740999') &&
+          flows[0].includes('Bytes sent: 18446744073709551615 · Received: 0'), 'Lost lifetime, times or byte precision');
+        assert(!panel.querySelector('button, a') && !has('relay.service') && has('not wire totals'), 'Traffic attributed to holder');
+        assert(flows[1].includes('Closed · establishment unknown') && flows[1].includes('Bytes sent: unknown') &&
+          flows[2].includes('Failed') && flows.filter(row => row.includes('Failed')).length === 1 && flows[3].includes('Closed unknown') &&
+          flows[3].includes('Establishment observed · no close observed') && has('A close can be missed'),
+          'Inferred outcome or byte totals');
+        if (cut) assert(has('Stale sample') && has('Partial sample') && has('Status counters truncated') && has('lost: unknown'), 'Unmarked gaps');
+        else assert(has('lost: 9007199254740993'), 'Lost TCP gap precision');
+      }
+      udp.click();
+      assert(udp.getAttribute('aria-pressed') === 'true' && tcp.getAttribute('aria-pressed') === 'false' && !has('Connector') &&
+        has('opt-in') && has('no process attribution'), 'Mixed TCP and UDP evidence');
+      if (legacy || inactive) {
+        assert(has('List not reported') && has(inactive ? 'UDP: inactive · DNS questions: disabled' : 'UDP: unknown · DNS questions: unknown'),
+          'Inferred UDP or DNS support from sockets');
+      } else {
+        const packets = entries();
+        checkExact('At 9007199254740994 · Payload: 64 B');
+        assert(panel.querySelector('li').innerText.includes('104d 5h 59m 59s after boot · Payload: 64 B'), 'Unreadable UDP timing or size');
+        assert(packets.length === 2 && packets[0].includes('Observed outgoing') && packets[0].includes('Local 192.0.2.5:42000') &&
+          packets[0].includes('Remote 203.0.113.7:53') && packets[0].includes('At 9007199254740994 · Payload: 64 B') &&
+          packets[0].includes('DNS question: example.com') && packets[1].includes('Observed incoming') && packets[1].includes('Payload: 0 B') &&
+          !packets[1].includes('DNS question'), 'Incorrect UDP observations');
+        assert(cut ? has('UDP: unknown · DNS questions: unknown') && has('dropped: unknown') :
+          has('UDP: active · DNS questions: enabled') && has('dropped: 3') && has('pauses: 2'), 'Incorrect UDP coverage');
+      }
+      const now = Date.now;
+      try {
+        Date.now = () => now() + 60001;
+        tcp.click();
+        assert(has('Stale status') && has('TCP tracking: unknown'), 'Expired status treated as current');
+      } finally { Date.now = now; }
+      query('#close').click();
+      assert(calls === before && rows() === (cut ? 0 : 42), 'Filters made another read or changed holders');
+      if (scenario !== 'obs-activity') return;
+      try {
+        for (const change of [
+          s => { s.tcp_flows = { items: s.tcp_flows, truncated: true }; },
+          s => { s.udp_activity = { items: s.udp_activity, truncated: true }; },
+          s => { s.tcp_flows = Array(65).fill(s.tcp_flows[0]); },
+          s => { s.udp_activity = Array(65).fill(s.udp_activity[0]); },
+          s => { s.tcp_flows[0].sent = 1; }, s => { s.tcp_flows[0].received = '00'; },
+          s => { s.tcp_flows[0].failed = true; }, s => { s.udp_activity.reverse(); },
+          s => { s.udp_activity[0].query = '<img src=x>'; },
+          s => { s.udp_activity[0].query = { str: 'example.com', truncated: true }; },
+          s => { s.udp_activity[0].query = 'example.com.'; }, s => { s.udp_activity[0].payload = 'raw'; }
+        ]) {
+          corrupt = change;
+          const error = await window.Agent.observations().catch(e => e);
+          assert(error.title === 'Invalid response', `Accepted invalid activity: ${change}`);
+        }
+        corrupt = s => {
+          delete s.tcp_flows;
+          s.udp_activity = Array.from({ length: 64 }, (_, i) => ({ ...s.udp_activity[1], at: String(64 - i) }));
+          s.udp_activity[0].bytes = 1536;
+        };
+        await window.Desktop.refresh();
+        await new Promise(requestAnimationFrame);
+        assert(!panel.isConnected && recent !== query('.obs-recent'), 'Refresh retained old activity');
+        query('.obs-recent').click();
+        assert(query('.obs-activity').textContent.includes('List not reported'), 'Old flows survived replacement');
+        query('.obs-activity-filters button:last-child').click();
+        const fresh = document.querySelectorAll('.obs-activity li');
+        assert(fresh[0].innerText.includes('64 ns after boot · Payload: 1.5 KiB') &&
+          fresh[0].querySelector('details').textContent.includes('At 64 · Payload: 1536 B'), 'Lost fractional payload precision');
+        assert(fresh.length === 64 && fresh[0].textContent.includes('At 64 ·') && fresh[63].textContent.includes('At 1 ·') &&
+          !query('.obs-activity').textContent.includes('example.com'), 'Wrong replacement window');
+        query('#close').click();
+      } finally { corrupt = undefined; }
+    } else if (scenario.startsWith('obs-ip-')) {
       assert(network && rows() === 42 && destination, 'Destination status must not replace the sample');
       const zero = scenario === 'obs-ip-zero';
       const missing = scenario === 'obs-ip-missing';
@@ -419,7 +720,8 @@ document.addEventListener('DOMContentLoaded', () => {
     } else if (scenario === 'obs-socket-gap' || scenario === 'obs-file-gap') {
       const sockets = scenario === 'obs-socket-gap';
       const affected = network === sockets;
-      assert(summary.includes(affected ? 'Partial' : 'Other sample limitations'), 'Wrong coverage label: ' + summary);
+      const expected = sockets ? 'Partial socket coverage' : 'Partial executable coverage';
+      assert(summary.includes(affected ? expected : 'Other sample limitations'), 'Wrong coverage label: ' + summary);
       assert(rows() === (affected ? 0 : 42), 'Wrong records');
       assert(coverageText.includes(sockets ? 'Access denied: 1' : 'Without executable metadata: 42'), 'Missing gap');
       assert(query('.obs-page').textContent.includes('Coverage is uncertain') === affected, 'Wrong empty state');
@@ -437,6 +739,9 @@ document.addEventListener('DOMContentLoaded', () => {
       assert(fact('dpkg checksum') === 'Unknown', 'Borrowed checksum across process lifetimes');
       assert(network && inspect().includes('9007199254740993') && !inspect().includes('relay.service') &&
         !inspect().includes('example-relay') && !inspect().includes('4:123') && !inspect().includes('501@'), 'Wrong lifetime joined');
+    } else if (scenario === 'obs-incomplete') {
+      assert(rows() === 42 && query('.obs-coverage summary').getAttribute('aria-label') === 'Partial sample' &&
+        coverageText.includes('cause is unknown') && coverageText.includes('recent network activity'), 'Unexplained limits misattributed');
     } else if (scenario === 'obs-aggregate') {
       assert(coverageText.includes('42 offered of 512 eligible'), 'Missing offered/eligible: ' + coverageText);
       assert(summary.includes('Partial'), 'Aggregate incompleteness must be partial: ' + summary);

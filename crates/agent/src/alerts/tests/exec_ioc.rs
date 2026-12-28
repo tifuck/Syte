@@ -70,6 +70,10 @@ impl Exec {
         let list = self.root.join("rules.d/test.ioc.txt");
         fs::write(&list, text).unwrap();
         fs::set_permissions(&list, Permissions::from_mode(0o600)).unwrap();
+        self.publish();
+    }
+
+    fn publish(&self) {
         let outcome = reload(
             &self.config,
             &self.root.join("agent.toml"),
@@ -132,6 +136,11 @@ impl Exec {
         counter(&self.stats, &format!("alerts.exec_ioc_{name}"))
     }
 
+    fn checked(&self, scope: CheckScope) -> bool {
+        let times = self.config.status_with_successes().3;
+        times.age_s(scope, boot_ns()).is_some()
+    }
+
     fn stored(mut self) -> Vec<StoredAlert> {
         self.rules.finish(&self.flags, &mut self.ids);
         let (_tmp, state) = self.fx.take().unwrap().shutdown();
@@ -151,6 +160,8 @@ fn a_listed_executable_is_raised_once_and_cites_its_exec() {
     symlink(exec.root.join("clean"), &link).unwrap();
     exec.run(clean);
     assert_eq!((exec.count("checked"), exec.count("matched")), (1, 0));
+    assert!(exec.checked(CheckScope::ExecIocChecks));
+    assert!(exec.checked(CheckScope::IocSha256));
 
     fs::remove_file(&link).unwrap();
     symlink(&listed, &link).unwrap();
@@ -211,6 +222,10 @@ fn yara_without_hash_lists_scans_the_verified_executable_and_cites_the_exec() {
     let trigger = exec.run(event);
     assert_eq!((exec.count("checked"), exec.count("matched")), (1, 0));
     assert_eq!(counter(&exec.stats, "alerts.live_checked"), 1);
+    assert!(exec.checked(CheckScope::LiveFileChecks));
+    assert!(exec.checked(CheckScope::Yara));
+    assert!(!exec.checked(CheckScope::ExecIocChecks));
+    assert!(!exec.checked(CheckScope::IocSha256));
     let client = exec.fx.as_ref().unwrap().client();
     let pending = client.request(ClientRequest::Get(key(1))).unwrap();
     let ClientAnswer::Get(Ok(Some(detail))) = answer(&pending) else {
@@ -223,6 +238,91 @@ fn yara_without_hash_lists_scans_the_verified_executable_and_cites_the_exec() {
     assert_eq!(alert.rule_id.as_str(), Some("yara:demo:marker"));
     assert_eq!(alert.evidence.events.items(), [trigger.key()]);
     assert_eq!(alert.evidence.files.items()[0].sha256, Some(digest));
+}
+
+#[test]
+fn a_clean_exec_dates_live_yara_once_not_on_cache_reuse() {
+    let mut exec = Exec::with_config("exec-yara-cache", yara_only);
+    let (event, _) = exec.process("script", b"#!/bin/sh\n# different content\n");
+    exec.run(event.clone());
+    assert!(exec.checked(CheckScope::LiveFileChecks));
+    assert!(exec.checked(CheckScope::Yara));
+    assert!(exec.checked(CheckScope::Detectors));
+    assert!(!exec.checked(CheckScope::BehaviorRules));
+    assert!(!exec.checked(CheckScope::ExecIocChecks));
+    let first = exec.config.status_with_successes().3;
+    exec.run(event);
+    assert_eq!(counter(&exec.stats, "alerts.live_cached"), 1);
+    assert_eq!(exec.config.status_with_successes().3, first);
+    assert!(exec.stored().is_empty());
+}
+
+#[test]
+fn dispatch_and_ip_misses_date_only_the_checks_that_ran() {
+    use syte_common::{Connection, Protocol};
+
+    let mut exec = Exec::with_config("dispatch-miss", yara_only);
+    let local = exec.root.join("rules.d");
+    let put = |name: &str, bytes: &str| {
+        let path = local.join(name);
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(path, Permissions::from_mode(0o600)).unwrap();
+    };
+    let peer = |remote: Option<&str>| {
+        let mut event = bash(PID, None, "unit");
+        event.payload = EventPayload::NetConnect(Connection {
+            protocol: Protocol::Tcp,
+            direction: None,
+            local: None,
+            remote: remote.map(|addr| addr.parse().unwrap()),
+        });
+        event
+    };
+    let miss = Some("198.51.100.7:443");
+    let header = "format: 1\nid: LOCAL-IOC\ntitle: T\ndescription: D\n\
+                  false_positives: [none known]\nseverity: high\nconfidence: high\n";
+    let rule = format!("{header}event: net.connect\nmatch:\n  net.remote.ioc: true\n");
+    put("net.rules.yaml", &rule);
+    exec.publish();
+    exec.run(peer(miss));
+    assert!(exec.checked(CheckScope::BehaviorRules));
+    assert!(!exec.checked(CheckScope::IocIp), "empty list");
+    put(
+        "net.ioc.txt",
+        "#ioc-list 1\n#type: ip\n#id: local-net\n#source: in-house\n\
+         #license: MIT OR Apache-2.0\n192.0.2.0/24\n",
+    );
+    let chain = format!(
+        "{header}sequence:\n  window: 1s\n  by: [process.key]\n  steps:\n    - event: process.exec\
+         \n    - event: net.connect\n      match:\n        net.remote.ioc: true\n"
+    );
+    for dispatch in [&rule, &chain] {
+        put("net.rules.yaml", dispatch);
+        exec.publish();
+        assert!(!exec.checked(CheckScope::BehaviorRules));
+        exec.run(peer(None));
+        assert!(!exec.checked(CheckScope::IocIp), "no remote address");
+        exec.run(peer(miss));
+        assert!(exec.checked(CheckScope::BehaviorRules));
+        assert!(exec.checked(CheckScope::IocIp));
+        assert!(exec.checked(CheckScope::Detectors));
+        assert_eq!(counter(&exec.stats, "alerts.raised"), 0);
+    }
+
+    put("net.rules.yaml", &format!("{rule}status: disabled\n"));
+    exec.publish();
+    assert_eq!(exec.config.rules().local_skipped(), 0);
+    exec.run(peer(miss));
+    assert!(!exec.checked(CheckScope::BehaviorRules));
+    assert!(!exec.checked(CheckScope::IocIp));
+    assert!(!exec.checked(CheckScope::Detectors));
+
+    put("net.rules.yaml", &exhaustion_rules());
+    exec.publish();
+    exec.run(bash(PID, None, &"x".repeat(8100)));
+    assert_eq!(exec.config.rule_health().evaluations_exhausted, 1);
+    assert!(!exec.checked(CheckScope::BehaviorRules));
+    assert!(!exec.checked(CheckScope::Detectors));
 }
 
 #[test]
@@ -266,6 +366,9 @@ fn write_uses_current_lists_not_stale_yara_and_does_not_also_raise_integrity() {
     };
     exec.list(&[digest]);
     exec.rules.raise_live(vec![item], &mut exec.ids);
+    assert!(!exec.checked(CheckScope::Yara));
+    assert!(exec.checked(CheckScope::IocSha256));
+    assert!(exec.checked(CheckScope::LiveFileChecks));
     assert_eq!(exec.count("matched"), 0);
     let alerts = exec.stored();
     assert_eq!(alerts.len(), 1);

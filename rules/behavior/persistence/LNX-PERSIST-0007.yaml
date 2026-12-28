@@ -1,0 +1,32 @@
+format: 1
+id: LNX-PERSIST-0007
+title: File event at a user SSH authorization or startup path
+description: >
+  Syte observed a creation, writable close or move into a user SSH
+  authorization, shell startup, desktop autostart or systemd user unit path.
+  This does not identify the writer, reveal the contents or establish that
+  access was granted, a program ran or the activity was malicious.
+false_positives:
+  - Users updating SSH access, shell settings or login applications.
+  - Software installing user services or scheduled tasks.
+attack: [T1098.004, T1546.004, T1547.013, T1543.002, T1053.006]
+severity: medium
+confidence: low
+class: sensitive
+status: experimental
+event: [file.create, file.write_close, file.rename_to]
+match:
+  file.path:
+    glob:
+      - '/home/?*/.ssh/authorized_keys'
+      - '/home/?*/.ssh/authorized_keys2'
+      - '/home/?*/.profile'
+      - '/home/?*/.bashrc'
+      - '/home/?*/.bash_profile'
+      - '/home/?*/.zshrc'
+      - '/home/?*/.config/autostart/?*.desktop'
+      - '/home/?*/.config/systemd/user/?*.service'
+      - '/home/?*/.config/systemd/user/?*.timer'
+  none:
+    - file.path: {prefix: [/home/./, /home/../]}
+response: []

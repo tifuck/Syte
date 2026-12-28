@@ -1,9 +1,8 @@
 # IOC list format v1
 
-Status: specification v1 (P3.3.1), implemented in `crates/engine`
-(module `ioc`). The agent's list loader reads the files (P3.3.7, with the
-rule loader of P3.1.6: [OVERVIEW.md](OVERVIEW.md), "Loading detection
-content"); the starter content of P3.5.9 ships in the default pack.
+Format and lookup: `crates/engine/src/ioc/`. File loading:
+`crates/agent/src/rules/ioc.rs` ([OVERVIEW.md](OVERVIEW.md), "Loading
+detection content").
 Default lists: [../../rules/ioc/](../../rules/ioc/README.md).
 
 Decisions: ADR-0004 (IOCs are plain text with a header naming the source
@@ -22,18 +21,19 @@ An IOC list is a UTF-8 text file: a header that names the list, its type,
 its source and its licence, then one indicator per line. A list holds one
 type of indicator:
 
-- `sha256`: SHA-256 digests of known bad file content. A match is an
-  alert of category `malware` (DETECTION.md, alert model), built by the
-  scanner (P3.3.3).
+- `sha256`: SHA-256 digests of known bad file content. A match can raise a
+  `malware` alert (DETECTION.md, alert model).
 - `ip`: IPv4 and IPv6 addresses and networks. A match sets the rule field
   `net.remote.ioc` (RULES.md 4.9); rules decide what to alert on (P3.5.5).
-- `domain`: reserved for v1 (DNS telemetry, P6.7.2). A v1.0 parser rejects
-  such a list (I009) rather than load part of it.
+- `domain`: reserved. The parser rejects domain lists (I009). DNS
+  observations do not match indicators.
 
-What an alert gets from a match: the digest or the matched network, the
-list id, the entry's label (a short family or campaign name, if the list
-gives one), the list's `severity` and `confidence` hints, and the list's
-source and licence for attribution.
+A hash alert uses `ioc:<list id>`, the list's severity and confidence,
+the optional entry label in the title and the digest in file evidence.
+An IP lookup supplies only a boolean to the rule. The alert carries the
+rule's id, severity and confidence and the observed connection, not the
+matched network, list id or label. Neither alert carries the list's source
+or licence; read the list header for attribution.
 
 Terms: **loader** is the agent component that lists the directories and
 reads the files; **parser** is the engine function that checks one file;
@@ -72,11 +72,17 @@ per-entry field is the label.
 
 | Source | Location | Holds | An invalid file |
 |---|---|---|---|
-| Packaged pack | `/usr/share/<name>/rules/ioc/<id>.ioc.txt` | pack lists | fails the pack's lists |
-| Updated pack (v1, P6.7.3) | the active pack under `/var/lib/<name>/` | pack lists | fails the pack's lists; rollback |
-| Local | `/etc/<name>/rules.d/*.ioc.txt` | local lists | skips that file |
+| Packaged pack | `/usr/share/syte/rules/ioc/<id>.ioc.txt` by default | pack lists | fails the pack |
+| Updated pack (design, P6.7.3) | the active pack under `/var/lib/<name>/` | pack lists | fails the pack; rollback |
+| Local | `/etc/syte/rules.d/*.ioc.txt` by default | local lists | skips that file |
 
-- Precedence follows RULES.md 2.3: packaged pack, then updated pack, then
+- The agent reads `rules.packaged_dir` and `rules.local_dir` at startup
+  and reload. It does not fetch network feeds or follow `#source` URLs.
+  The [default pack](../../rules/README.md) has no IP list. See the
+  [local list example](../../rules/behavior/command-and-control/README.md#setup).
+  Both `LNX-C2-0002` and `LNX-C2-0003` exclude attempts to listed
+  destinations even if the direct rule `LNX-C2-0001` is off.
+- Design precedence (RULES.md 2.3): packaged pack, updated pack, then
   local lists. An updated pack replaces the packaged pack's lists as a
   whole. Local lists add indicators; they cannot remove pack indicators
   (section 4.5).
@@ -86,22 +92,18 @@ per-entry field is the label.
   any list is parsed ([PACKS.md](PACKS.md); `format_ioc` declares this
   format's version).
 - Local files are named `*.ioc.txt`, one list per file, any file name.
-  Rule files (`*.rules.yaml`) and FIM files (`*.fim.yaml`) share the
-  directory; each loader ignores the others' files.
+  The behavior loader reads `*.rules.yaml` separately.
 - The loader reads regular files only, in byte order of their paths, and
   skips symlinks, directories, hidden files and other suffixes as RULES.md
-  2.3 does (a skipped symlink or a file in a subdirectory of `rules.d` is
-  warning I101).
+  2.3 does. The agent logs walk findings separately from parser codes.
 
 ### 2.3 Failure policy
 
-As RULES.md 11.3: the lists of a pack load all or nothing (one invalid
-list file fails every list of the pack, and the caller keeps the previous
-set or rolls the update back, with a critical health alert); a local file
-with an error is skipped with all its entries and raises a health alert.
+As in RULES.md 11.3, pack content loads all or nothing. An invalid local
+file is skipped with all its entries.
 The agent publishes one immutable snapshot of behavior rules, IOC lists
 and compiled YARA rules with the configuration. An invalid list, behavior
-rule or YARA source in a pack refuses the whole pack. At startup or with
+rule or YARA source in a pack refuses the whole pack. On refusal with
 no active pack, only local rules and lists remain. With an active pack,
 a refusal keeps the running snapshot unchanged. An invalid local list
 counts toward the IOC skip total in the load summary and raises the
@@ -160,9 +162,10 @@ value I007 (I010 for the licence). A new key is a new format version
 
 `severity` and `confidence` are hints for the alert a hash match raises
 (P3.3.3). For `ip` lists the matching rule's own severity and confidence
-apply. The confidence default is `medium` so that automatic response,
-which needs `high` (RESPONSE.md), happens only for lists whose author
-says so.
+apply. List confidence defaults to `medium`. Setting it to `high` does not
+trigger automatic response. The separate
+[pre-exec experiment](RESPONSE.md#experimental-pre-exec-denial) requires
+explicit selection of a qualifying local SHA-256 list.
 
 ## 4. Entries
 
@@ -219,7 +222,7 @@ labels per list (section 6), not on labelled entries.
 - An indicator listed twice in one list is warning I102; the first entry
   (its label) is kept. For `ip` lists, entries are equal when address and
   prefix are.
-- The same indicator in several lists is allowed. A match reports one
+- The same indicator in several lists is allowed. A lookup selects one
   entry: the one from the list of highest precedence (local over updated
   over packaged pack), then the list whose path sorts first.
 - Nested networks match the most specific network (longest prefix); equal
@@ -227,12 +230,11 @@ labels per list (section 6), not on labelled entries.
 
 ### 4.6 False positives
 
-This format has no allow mechanism. An allowlist entry by hash or path
-([ALLOWLISTS.md](ALLOWLISTS.md)) suppresses a false positive of a pack
-list on the host, except for a `critical` alert, which no entry
-suppresses: that needs a pack update (or the agent left in `audit` mode,
-ADR-0006, which never acts on it). A local list entry is removed by
-editing the file. Local lists can only add indicators.
+This format has no allow mechanism. A matching hash or path allowlist
+entry ([ALLOWLISTS.md](ALLOWLISTS.md)) can suppress a non-`critical`
+file alert. Suppression does not change the lookup or the scan result.
+Remove a local indicator by editing the list and reloading. Local lists
+cannot remove pack indicators.
 
 ## 5. Licences
 
@@ -253,8 +255,7 @@ list needs them.
   list is I010 with a message that says so; optional packs, their
   location and their licence files are P3.5.9 and P6.7.3.
 - Local lists may carry any licence, including `LicenseRef-` ids: the
-  operator's own data is not shipped. The licence is still checked for
-  syntax and reported with every match, so `ctl` can show it.
+  operator's own data is not shipped. The parser still checks licence syntax.
 - Every third-party source of the packaged lists is recorded with its URL
   and licence in [../../rules/ioc/README.md](../../rules/ioc/README.md)
   before it is added (P3.5.9); a `CC-BY-4.0` list keeps its attribution
@@ -314,8 +315,10 @@ and reports up to 100 findings per file; further findings are counted. It
 stops after I001 for the file size or a BOM, I003, I004, a missing or
 unknown type (I006, I008) and I009, which make the rest meaningless, and
 after I015 for a per-list limit. Messages quote at most 64 bytes of the
-offending text, escaped. `ctl config check` (P1.4.6) runs the same
-validation.
+offending text, escaped. The loader validates lists at startup and reload.
+`syte-ctl config check` checks `agent.toml`, not detection content.
+Use `syte-ctl status` for `ioc.sha256`, `ioc.ip` and `ioc.local_skipped`
+when reported, and the agent log for file diagnostics.
 
 ### 7.2 Codes
 
@@ -405,5 +408,5 @@ A local IP list (documentation ranges):
 
 - Optional packs (GPL content, ADR-0009): location, manifest and licence
   file; until then GPL lists are refused in packs (P3.5.9, P6.7.3).
-- Domain lists: entry form (exact names, suffix matching), canonical
-  form (IDNA, trailing dot) and limits arrive with DNS telemetry (P6.7.2).
+- Domain lists would need an entry form (exact names, suffix matching),
+  canonical form (IDNA, trailing dot) and limits.

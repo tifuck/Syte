@@ -1,11 +1,14 @@
-//! Consumer-local process state. Only counters, the startup snapshot and a
-//! bounded immutable view for readers cross thread boundaries.
+//! Consumer-local process state. Only counters, check times, the startup
+//! snapshot and a bounded immutable view for readers cross thread boundaries.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use syte_common::{BootId, Counter, Event, EventPayload, Ident, List, MonoTime, ProcessList};
+use syte_common::{
+    BootId, CheckHistory, CheckScope, CheckTimes, Counter, Event, EventPayload, Ident, List,
+    MonoTime, ProcessKey, ProcessList, Text,
+};
 use syte_engine::process_tree::ProcessTree;
 use syte_engine::rules::limits::WINDOW_MAX;
 use syte_sensor_linux::procfs::SeedRecord;
@@ -25,6 +28,7 @@ const SEED_BATCH: usize = 16;
 
 #[derive(Debug, Default)]
 struct Totals {
+    successes: CheckHistory,
     live_events: AtomicU64,
     exit_visible: AtomicU64,
     expired: AtomicU64,
@@ -38,6 +42,10 @@ struct Totals {
 }
 
 impl CounterSource for Totals {
+    fn successes(&self, times: &mut CheckTimes) {
+        times.include(&self.successes);
+    }
+
     fn counters(&self, out: &mut Vec<Counter>) {
         for (name, total) in [
             ("tree.live_events", &self.live_events),
@@ -73,6 +81,34 @@ struct View {
     next: Instant,
     dirty: bool,
     no_seed: bool,
+    published_keys: Vec<ProcessKey>,
+}
+
+impl View {
+    // A dirty page may just repeat a stale or unrelated event. Date only
+    // changes to the live identities in a complete publication, not changes
+    // to displayed fields. Keep at most one page of keys, not another tree.
+    fn changed_keys(&self, list: &ProcessList, identity_gap: bool) -> Option<Vec<ProcessKey>> {
+        let rows = list.processes.items();
+        if identity_gap
+            || list.seeding
+            || list.incomplete
+            || list.processes.is_truncated()
+            || rows.iter().any(|p| {
+                p.name.as_ref().is_some_and(Text::is_truncated)
+                    || p.exe.as_ref().is_some_and(Text::is_truncated)
+                    || p.tty.as_ref().is_some_and(Text::is_truncated)
+            })
+        {
+            return None;
+        }
+        let keys = rows.iter().map(|p| p.key);
+        self.published_keys
+            .iter()
+            .copied()
+            .ne(keys.clone())
+            .then(|| keys.collect())
+    }
 }
 
 pub(crate) struct Lineage {
@@ -81,6 +117,7 @@ pub(crate) struct Lineage {
     totals: Arc<Totals>,
     latest_exit: Option<MonoTime>,
     pending: Option<Pending>,
+    identity_gap: bool,
 }
 
 impl Lineage {
@@ -100,6 +137,7 @@ impl Lineage {
             tree,
             view: None,
             totals,
+            identity_gap: false,
             pending: startup.map(|startup| Pending {
                 startup,
                 records: Default::default(),
@@ -123,12 +161,19 @@ impl Lineage {
             next: Instant::now(),
             dirty,
             no_seed,
+            published_keys: Vec::new(),
         });
         self
     }
 
     pub(crate) fn stats(&self) -> Arc<dyn CounterSource> {
         self.totals.clone()
+    }
+
+    pub(super) fn batch_consumed(&self) {
+        self.totals
+            .successes
+            .record(CheckScope::Consumer, crate::alerts::boot_ns());
     }
 
     pub(super) fn observe(&mut self, event: &Event) {
@@ -161,7 +206,8 @@ impl Lineage {
         let Some(pending) = &mut self.pending else {
             return;
         };
-        if let Some((records, incomplete)) = pending.startup.take() {
+        if let Some((records, incomplete, identity_gap)) = pending.startup.take() {
+            self.identity_gap |= identity_gap;
             // One BOOTTIME upper bound for the whole walk, including parent
             // links across batches. Queued events can predate its publication.
             pending.observed_at = crate::alerts::health_clock().0;
@@ -186,6 +232,7 @@ impl Lineage {
             if accepted {
                 self.totals.seeded.fetch_add(1, Ordering::Relaxed);
             } else {
+                self.identity_gap = true;
                 self.totals.seeds_rejected.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -237,7 +284,7 @@ impl Lineage {
         let now = Instant::now();
         if now >= view.next {
             let counts = self.tree.counters();
-            view.dirty = !view.hub.publish_processes(ProcessList {
+            let list = ProcessList {
                 boot_id: view.boot_id,
                 seeding: self.pending.is_some(),
                 incomplete: view.no_seed
@@ -246,7 +293,17 @@ impl Lineage {
                     || counts.refused != 0
                     || counts.seeds_rejected != 0,
                 processes: List::from_items(self.tree.live_processes()),
-            });
+            };
+            let keys = view.changed_keys(&list, self.identity_gap);
+            view.dirty = !view.hub.publish_processes(list);
+            if !view.dirty
+                && let Some(keys) = keys
+            {
+                view.published_keys = keys;
+                self.totals
+                    .successes
+                    .record(CheckScope::ProcessTree, crate::alerts::boot_ns());
+            }
             view.next = now + Duration::from_secs(1);
         }
         view.dirty.then(|| view.next.saturating_duration_since(now))

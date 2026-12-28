@@ -27,6 +27,10 @@ pub enum Error {
         /// The cause.
         source: io::Error,
     },
+    /// A portable transition marker blocks database access.
+    PortableTransition,
+    /// The store could not determine whether a transition marker exists.
+    PortableTransitionCheckFailed,
     /// The state directory path exists but is not a directory.
     NotADirectory(PathBuf),
     /// A database file (or its `-wal`, `-shm` or `-journal` side file) is
@@ -89,6 +93,9 @@ pub enum Error {
     EventNotCited(EventKey),
     /// An alert with this key is already stored.
     DuplicateAlert(EventKey),
+    /// Committing an alert or repeat would exceed its live-page budget
+    /// including acknowledgement headroom.
+    Capacity,
     /// No alert with this key is stored.
     NotFound(EventKey),
     /// A new allowlist entry is out of bounds. Names the field (`scope`,
@@ -119,6 +126,10 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
+            Self::PortableTransition => f.write_str("store unavailable: portable transition"),
+            Self::PortableTransitionCheckFailed => {
+                f.write_str("portable transition marker check failed")
+            }
             Self::NotADirectory(path) => write!(f, "{}: not a directory", path.display()),
             Self::NotAFile(path) => write!(f, "{}: not a regular file", path.display()),
             Self::Permissions { path, mode } => write!(
@@ -154,6 +165,7 @@ impl fmt::Display for Error {
             Self::NotAnAlert => f.write_str("the event is not an alert.raise event"),
             Self::EventNotCited(key) => write!(f, "event {key} is not cited by the alert"),
             Self::DuplicateAlert(key) => write!(f, "alert {key} is already stored"),
+            Self::Capacity => f.write_str("alert write would exceed its live-page budget"),
             Self::NotFound(key) => write!(f, "no alert {key}"),
             Self::InvalidAllowlistEntry(field) => {
                 write!(f, "allowlist entry {field} is out of bounds")

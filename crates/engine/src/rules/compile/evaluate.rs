@@ -35,7 +35,13 @@ pub(super) const EVENT_WORK_LIMIT: usize = 64 << 20;
 pub struct CompiledRules {
     set: Arc<RuleSet>,
     dispatch: Dispatch,
-    ioc: Option<Arc<IocSet>>,
+    ioc: Option<BoundIoc>,
+}
+
+#[derive(Debug)]
+struct BoundIoc {
+    set: Arc<IocSet>,
+    has_networks: bool,
 }
 
 #[derive(Debug)]
@@ -55,6 +61,13 @@ pub struct EventMatches<'a> {
     rules: Vec<PlannedRule<'a>>,
     lineage: Vec<ProcessEvidence>,
     target: Option<ProcessEvidence>,
+    checks: Checks,
+}
+
+#[derive(Debug, Default)]
+struct Checks {
+    evaluated: bool,
+    ip_checked: bool,
     /// A rule read `process.first_seen.exe`: another value can change the
     /// matches.
     first_seen_read: bool,
@@ -68,9 +81,22 @@ pub struct SequenceMatches<'a> {
     rules: Vec<(PlannedRule<'a>, Vec<Arc<Event>>)>,
     lineage: Vec<ProcessEvidence>,
     target: Option<ProcessEvidence>,
+    checks: Checks,
 }
 
 impl SequenceMatches<'_> {
+    /// An enabled step was evaluated, even on a miss. Lifecycle maintenance,
+    /// ignored replays and passes that lost partials do not count.
+    pub const fn evaluated(&self) -> bool {
+        self.checks.evaluated
+    }
+
+    /// This pass checked a valid peer against a nonempty IP set, including
+    /// lookups for sequence grouping. A miss counts too.
+    pub const fn ip_checked(&self) -> bool {
+        self.checks.ip_checked
+    }
+
     // Only restore a missing snapshot when the tree still identifies the
     // cited exec's exact observation at the last step. A key can span execs.
     fn complete_actor(&mut self, tree: &ProcessTree) {
@@ -156,6 +182,17 @@ impl FirstSeenMatches {
 }
 
 impl EventMatches<'_> {
+    /// An enabled single-event rule was evaluated, even on a miss.
+    /// Replaying held first-seen matches is not a fresh evaluation.
+    pub const fn evaluated(&self) -> bool {
+        self.checks.evaluated
+    }
+
+    /// This pass checked a valid peer against a nonempty IP set, hit or miss.
+    pub const fn ip_checked(&self) -> bool {
+        self.checks.ip_checked
+    }
+
     /// Effective mode and alert input in load order. Pass the latter to
     /// [`crate::alert::Alerter::rule_match`] or [`crate::alert::build_rule_alert`].
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (Mode, RuleMatch<'_>)> {
@@ -260,7 +297,10 @@ impl CompiledRules {
     #[must_use]
     pub fn with_ioc(self, ioc: Arc<IocSet>) -> Self {
         Self {
-            ioc: Some(ioc),
+            ioc: Some(BoundIoc {
+                has_networks: ioc.ip_len() != 0,
+                set: ioc,
+            }),
             ..self
         }
     }
@@ -291,7 +331,7 @@ impl CompiledRules {
         scratch: &mut EvaluationScratch,
         first_seen_exe: Option<bool>,
     ) -> Result<EventMatches<'a>, WorkExhausted> {
-        let (rules, first_seen_read) = self.run(
+        let (rules, checks) = self.run(
             event,
             tree,
             scratch,
@@ -304,7 +344,7 @@ impl CompiledRules {
             rules,
             lineage: Vec::new(),
             target: None,
-            first_seen_read,
+            checks,
         };
         if !matches.rules.is_empty()
             && let Some(fields) = EventFields::new(event, tree)
@@ -327,7 +367,7 @@ impl CompiledRules {
         tree: &ProcessTree,
         scratch: &mut EvaluationScratch,
     ) -> Result<Option<FirstSeenMatches>, WorkExhausted> {
-        if !seen.first_seen_read {
+        if !seen.checks.first_seen_read {
             return Ok(None);
         }
         let matches = self.rule_matches_with(seen.event, tree, scratch, Some(true))?;
@@ -358,7 +398,10 @@ impl CompiledRules {
                 .collect(),
             lineage: held.lineage.clone(),
             target: held.target.clone(),
-            first_seen_read: true,
+            checks: Checks {
+                first_seen_read: true,
+                ..Checks::default()
+            },
         }
     }
 
@@ -399,6 +442,7 @@ impl CompiledRules {
             rules: Vec::new(),
             lineage: Vec::new(),
             target: None,
+            checks: Checks::default(),
         };
         let Some(fields) = EventFields::new(event, tree) else {
             return Ok(matches);
@@ -444,23 +488,29 @@ impl CompiledRules {
             if lifecycle && begin(state) {
                 for (planned, sequence) in sequences() {
                     if sequence.by().contains(&Field::ProcessKey) {
-                        let _ = state.advance(planned.index, sequence, event, fields, 0);
+                        let _ = state.advance(planned.index, sequence, event, |_| fields, 0);
                     }
                 }
             }
             return Err(error);
         }
-        if !begin(state) || staged.is_empty() {
+        if !begin(state) {
             return Ok(matches);
         }
-        // A `by` field may require IOC data even if no predicate read it.
-        evaluation.resolve_ioc();
+        let evicted = state.evicted();
         for (planned, sequence, mask) in staged {
-            if let Some(earlier) =
-                state.advance(planned.index, sequence, event, evaluation.fields, mask)
-            {
+            if let Some(earlier) = state.advance(
+                planned.index,
+                sequence,
+                event,
+                |field| evaluation.fields_for(field),
+                mask,
+            ) {
                 matches.rules.push((planned, earlier));
             }
+        }
+        if state.evicted() == evicted {
+            matches.checks = evaluation.checks;
         }
         if !matches.rules.is_empty() {
             matches.lineage = fields.lineage();
@@ -479,8 +529,8 @@ impl CompiledRules {
     ) -> Evaluation<'event, '_, 'scratch> {
         Evaluation {
             fields,
-            first_seen_read: false,
-            ioc: self.ioc.as_deref(),
+            checks: Checks::default(),
+            ioc: self.ioc.as_ref(),
             kind,
             lane,
             text: &self.dispatch.text,
@@ -512,7 +562,7 @@ impl CompiledRules {
             .map(|(matches, _)| matches)
     }
 
-    /// The matches, and whether a rule read `process.first_seen.exe`.
+    /// Only a complete pass returns its matches and checks.
     fn run(
         &self,
         event: &Event,
@@ -521,11 +571,11 @@ impl CompiledRules {
         units: usize,
         scan: u64,
         first_seen_exe: Option<bool>,
-    ) -> Result<(Vec<PlannedRule<'_>>, bool), WorkExhausted> {
+    ) -> Result<(Vec<PlannedRule<'_>>, Checks), WorkExhausted> {
         scratch.budget.reset(units.min(EVENT_WORK_LIMIT), scan);
         let mut matches = Vec::new();
         let Some(fields) = EventFields::new(event, tree) else {
-            return Ok((matches, false));
+            return Ok((matches, Checks::default()));
         };
         let kind = event.kind();
         let fields = fields.with_first_seen_exe(first_seen_exe);
@@ -541,7 +591,7 @@ impl CompiledRules {
                 matches.push(planned);
             }
         }
-        Ok((matches, state.first_seen_read))
+        Ok((matches, state.checks))
     }
 }
 
@@ -552,9 +602,9 @@ enum MatchLane {
 
 struct Evaluation<'event, 'rules, 'scratch> {
     fields: EventFields<'event>,
-    first_seen_read: bool,
-    // Taken by the first `net.remote.ioc` test: at most one lookup per event.
-    ioc: Option<&'rules IocSet>,
+    checks: Checks,
+    // Taken by the first `net.remote.ioc` test or sequence grouping, once per pass.
+    ioc: Option<&'rules BoundIoc>,
     kind: EventKind,
     lane: MatchLane,
     text: &'rules TextMatchers,
@@ -579,12 +629,14 @@ struct Pass {
 // `none` must not turn a deferred or exhausted predicate into a match.
 type Decision = Result<Option<bool>, WorkExhausted>;
 
-impl<'rules> Evaluation<'_, 'rules, '_> {
+impl<'event, 'rules> Evaluation<'event, 'rules, '_> {
     fn accepts(
         &mut self,
         rule: usize,
         condition: Option<&Condition>,
     ) -> Result<bool, WorkExhausted> {
+        // Dispatch already checked mode and kind. Omitted `match` means true.
+        self.checks.evaluated = true;
         let Some(condition) = condition else {
             return Ok(true);
         };
@@ -631,18 +683,21 @@ impl<'rules> Evaluation<'_, 'rules, '_> {
         Ok(result)
     }
 
-    fn resolve_ioc(&mut self) {
-        if let Some(ioc) = self.ioc.take() {
-            self.fields = self.fields.with_ioc(ioc);
+    fn fields_for(&mut self, field: Field) -> EventFields<'event> {
+        if field == Field::NetRemoteIoc
+            && let Some(ioc) = self.ioc.take()
+        {
+            let (fields, valid_peer) = self.fields.with_ioc(&ioc.set);
+            self.fields = fields;
+            self.checks.ip_checked = valid_peer && ioc.has_networks;
         }
+        self.fields
     }
 
     fn field(&mut self, rule: usize, test: &FieldTest) -> Result<bool, WorkExhausted> {
         let field = test.field();
-        if field == Field::NetRemoteIoc {
-            self.resolve_ioc();
-        }
-        self.first_seen_read |= field == Field::ProcessFirstSeenExe;
+        let fields = self.fields_for(field);
+        self.checks.first_seen_read |= field == Field::ProcessFirstSeenExe;
         // Resolve joined fields as argv first. Existence and truncation need
         // no join, and the first actual scan prepays the join before copying.
         let source = match field {
@@ -652,7 +707,7 @@ impl<'rules> Evaluation<'_, 'rules, '_> {
             Field::TargetCmdline => Field::TargetArgs,
             _ => field,
         };
-        'candidate: for (depth, value) in self.fields.values(source).enumerate() {
+        'candidate: for (depth, value) in fields.values(source).enumerate() {
             self.budget.charge(1)?;
             for (index, op) in test.indexed_ops() {
                 self.budget.charge(1)?;

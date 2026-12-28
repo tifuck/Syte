@@ -639,8 +639,8 @@ ranged_int! {
 
 ranged_int! {
     /// How long the store keeps an acknowledged alert after its
-    /// acknowledgement, in milliseconds (P5.3.3). Unacknowledged alerts
-    /// never age out; only the size cap ([`StoreMaxBytes`]) removes them.
+    /// acknowledgement, in milliseconds (P5.3.3). The agent never prunes
+    /// unacknowledged alerts, even under the size cap ([`StoreMaxBytes`]).
     ///
     /// Default 90 days. Minimum 1 day. Maximum 3650 days.
     AlertRetentionMs(u64): 86_400_000, default 7_776_000_000, max 315_360_000_000;
@@ -658,9 +658,9 @@ ranged_int! {
 
 ranged_int! {
     /// The store's size cap: bytes of database pages in use (P5.3.3).
-    /// Above it the store removes the least recently changed alerts,
-    /// acknowledged ones first, whatever their age, counts them and raises
-    /// a health alert.
+    /// The agent reclaims space from the least recently changed acknowledged
+    /// alerts regardless of age. A new alert that would exceed the cap is
+    /// refused, not stored at the expense of an unacknowledged alert.
     ///
     /// Default 256 MiB: tens of thousands of alerts, and the integrity check
     /// on open reads the whole file in about a second. Minimum 16 MiB.
@@ -730,6 +730,19 @@ impl Config {
     /// before parsing it. Never panics.
     pub fn from_toml_str(text: &str) -> Result<Self, ConfigError> {
         let (config, root) = parse::<Self>(text, SECRET_KEYS)?;
+        if config.agent.dns_queries && !config.agent.udp_monitor {
+            let path = [
+                Segment::Key("agent".into()),
+                Segment::Key("dns_queries".into()),
+            ];
+            return Err(ConfigError::at(
+                text,
+                &path,
+                key_pos(root.get_ref(), "agent.dns_queries"),
+                "requires agent.udp_monitor = true",
+                SECRET_KEYS,
+            ));
+        }
         if let Some((first, second)) = config.overlap() {
             // Name the key the document sets; the defaults never overlap.
             let (key, other, pos) = match key_pos(root.get_ref(), second) {
@@ -787,7 +800,7 @@ fn key_pos(table: &DeTable<'_>, path: &str) -> Option<usize> {
 /// An error at such a key, inside it or at a table that contains it names
 /// the key and never its value. Output sections (P5.2.x) add their keys
 /// here.
-const SECRET_KEYS: &[&str] = &[];
+const SECRET_KEYS: &[&str] = &["updates.base_url", "updates.repo"];
 
 /// Parses `text` into `T`: the size limit, then TOML, then `T`'s own
 /// rules. Returns the parsed document too, for checks across keys.
@@ -865,7 +878,15 @@ impl ConfigError {
         if let (Some(root), Some(pos)) = (root, pos) {
             locate(root, pos, &mut path);
         }
-        Self::at(text, &path, pos, error.message(), secrets)
+        // Without a parsed table even the parser's message can quote input,
+        // for example a duplicate key inside an inline table.
+        let message = match root {
+            None if error.message().starts_with("duplicate key") => "duplicate key",
+            None => "invalid TOML syntax",
+            Some(_) if path.is_empty() => "invalid configuration",
+            Some(_) => error.message(),
+        };
+        Self::at(text, &path, pos, message, secrets)
     }
 
     /// An error at `path` (empty: the whole document), at byte `pos` of
@@ -882,14 +903,50 @@ impl ConfigError {
             before.iter().filter(|&&b| b == b'\n').count() + 1
         });
         let key = (!path.is_empty()).then(|| render_path(path));
-        let message = (!is_secret(path, secrets)).then(|| bounded(message, MESSAGE_MAX_BYTES));
+        let message = (!is_secret(path, secrets)).then(|| value_message(path, message));
         Self { key, line, message }
     }
 }
 
+// Serde can quote a rejected mirror even when it was pasted into a flag.
+// Keep valid settings visible on reload, but never retain such input here.
+fn value_message(path: &[Segment], message: &str) -> Box<str> {
+    if let [Segment::Key(section), Segment::Key(field), rest @ ..] = path
+        && section == "updates"
+    {
+        match field.as_str() {
+            "enabled" | "auto_apply" => return "expected a boolean".into(),
+            "channel" => return "expected one of `stable`, `beta`".into(),
+            "public_keys" if !rest.is_empty() => {
+                return ValueError::InvalidPublicKey.to_string().into();
+            }
+            "public_keys" => {
+                let limit = ValueError::TooMany {
+                    max: PUBLIC_KEYS_MAX,
+                }
+                .to_string();
+                if message == limit {
+                    return limit.into();
+                }
+                return format!(
+                    "expected a list of at most {PUBLIC_KEYS_MAX} minisign public keys"
+                )
+                .into();
+            }
+            _ => {}
+        }
+    }
+    bounded(message, MESSAGE_MAX_BYTES)
+}
+
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let message = self.message().unwrap_or(REDACTED);
+        let message = self.message().unwrap_or(match self.key() {
+            Some("updates") => "expected a table",
+            Some("updates.base_url") => "not a URL: expected an HTTPS or local file mirror",
+            Some("updates.repo") => "not a repository name: expected owner/name",
+            _ => REDACTED,
+        });
         match (self.line, self.key()) {
             (Some(line), Some(key)) => write!(f, "line {line}, key `{key}`: {message}"),
             (Some(line), None) => write!(f, "line {line}: {message}"),
@@ -1023,6 +1080,14 @@ pub struct AgentConfig {
     /// Default `info`.
     #[serde(deserialize_with = "log_level")]
     pub log_level: LogLevel,
+    /// Observe local UDP packets for the activity view. Default false.
+    pub udp_monitor: bool,
+    /// Include standard DNS question names. Requires `udp_monitor`. Default false.
+    pub dns_queries: bool,
+    /// Audit downloaded files. Default false.
+    pub scan_downloads: bool,
+    /// Audit changes to user persistence locations. Default false.
+    pub watch_user_persistence: bool,
 }
 
 impl Default for AgentConfig {
@@ -1030,6 +1095,10 @@ impl Default for AgentConfig {
         Self {
             state_dir: AbsPath::known(concat!("/var/lib/", name!())),
             log_level: LogLevel::default(),
+            udp_monitor: false,
+            dns_queries: false,
+            scan_downloads: false,
+            watch_user_persistence: false,
         }
     }
 }
@@ -1177,8 +1246,14 @@ impl Default for RulesConfig {
 /// segments.
 ///
 /// Configuration form: a TOML string.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct RepoName(Cow<'static, str>);
+
+impl fmt::Debug for RepoName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(SECRET_VALUE)
+    }
+}
 
 impl RepoName {
     /// Checks and copies a repository name.
@@ -1219,8 +1294,14 @@ impl<'de> Deserialize<'de> for RepoName {
 /// whitespace or quote. A trailing `/` is dropped.
 ///
 /// Configuration form: a TOML string.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct BaseUrl(String);
+
+impl fmt::Debug for BaseUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(SECRET_VALUE)
+    }
+}
 
 impl BaseUrl {
     /// The most bytes.
@@ -1397,6 +1478,26 @@ pub const RELOAD: &[KeyReload] = &[
         reason: "the log filter is one atomic value",
     },
     KeyReload {
+        key: "agent.udp_monitor",
+        reload: Reload::Restart,
+        reason: "the UDP monitor starts with the agent",
+    },
+    KeyReload {
+        key: "agent.dns_queries",
+        reload: Reload::Restart,
+        reason: "the UDP monitor selects DNS parsing at start",
+    },
+    KeyReload {
+        key: "agent.scan_downloads",
+        reload: Reload::Restart,
+        reason: "download monitoring starts with the agent",
+    },
+    KeyReload {
+        key: "agent.watch_user_persistence",
+        reload: Reload::Restart,
+        reason: "user persistence monitoring starts with the agent",
+    },
+    KeyReload {
         key: "store.retention_ms",
         reload: Reload::Restart,
         reason: STORE_REASON,
@@ -1546,6 +1647,13 @@ impl Config {
         [
             ("agent.state_dir", agent.state_dir.to_string()),
             ("agent.log_level", agent.log_level.to_string()),
+            ("agent.udp_monitor", agent.udp_monitor.to_string()),
+            ("agent.dns_queries", agent.dns_queries.to_string()),
+            ("agent.scan_downloads", agent.scan_downloads.to_string()),
+            (
+                "agent.watch_user_persistence",
+                agent.watch_user_persistence.to_string(),
+            ),
             ("store.retention_ms", store.retention_ms.get().to_string()),
             (
                 "store.audit_retention_ms",
@@ -1749,6 +1857,10 @@ mod tests {
 [agent]
 state_dir = "/srv/state"
 log_level = "debug"
+udp_monitor = true
+dns_queries = true
+scan_downloads = true
+watch_user_persistence = true
 
 [store]
 retention_ms = 86_400_000
@@ -1793,11 +1905,38 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
     }
 
     #[test]
+    fn dns_queries_require_udp_monitoring() {
+        for udp in ["", "udp_monitor = false"] {
+            check_err(
+                &format!("[agent]\ndns_queries = true\n{udp}"),
+                Some("agent.dns_queries"),
+                2,
+                "requires agent.udp_monitor",
+            );
+        }
+        let udp = parse_ok("[agent]\nudp_monitor = true");
+        assert!(!udp.agent().dns_queries);
+    }
+
+    // Hold prerequisites constant when comparing a single key with its default.
+    fn single_change(section: &str, line: &str) -> (Config, Config) {
+        let base = if line.starts_with("dns_queries = ") {
+            "udp_monitor = true\n"
+        } else {
+            ""
+        };
+        let table = format!("[{section}]\n{base}");
+        (parse_ok(&table), parse_ok(&format!("{table}{line}\n")))
+    }
+
+    #[test]
     fn every_key_is_read() {
         let config = parse_ok(ALL_SET);
         let agent = config.agent();
         assert_eq!(agent.state_dir.as_str(), "/srv/state");
         assert_eq!(agent.log_level, LogLevel::Debug);
+        assert!(agent.udp_monitor && agent.dns_queries);
+        assert!(agent.scan_downloads && agent.watch_user_persistence);
         let store = config.store();
         assert_eq!(store.retention_ms.get(), 86_400_000);
         assert_eq!(store.audit_retention_ms.get(), 172_800_000);
@@ -1829,8 +1968,8 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
                 .into_iter()
                 .find(|(_, keys)| keys.iter().any(|k| line.starts_with(&format!("{k} = "))))
                 .unwrap();
-            let one = format!("[{section}]\n{line}\n");
-            assert_ne!(parse_ok(&one), Config::default(), "{one}");
+            let (base, one) = single_change(section, line);
+            assert_ne!(one, base, "{line}");
         }
         for &level in LogLevel::ALL {
             let config = parse_ok(&format!("[agent]\nlog_level = \"{level}\""));
@@ -1912,6 +2051,11 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
                 "[agent]\nlog_level = true",
                 "agent.log_level",
                 "expected one of `error`",
+            ),
+            (
+                "[agent]\nscan_downloads = 'true'",
+                "agent.scan_downloads",
+                "a boolean",
             ),
             (
                 "[pipeline]\nqueue_capacity = \"4096\"",
@@ -2154,6 +2298,82 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
     }
 
     #[test]
+    fn update_source_errors_never_quote_the_location() {
+        for (text, key) in [
+            ("updates = 'file:///srv/mirror-x'", "updates"),
+            ("updates.base_url = 'file://mirror-x'", "updates.base_url"),
+            (
+                "[updates]\nbase_url = 'https://example.com/mirror-x?x'",
+                "updates.base_url",
+            ),
+            (
+                "updates = { base_url = ['file:///srv/mirror-x'] }",
+                "updates.base_url",
+            ),
+            ("updates.repo = 'mirror-x/a/b'", "updates.repo"),
+        ] {
+            let error = parse_err(text);
+            assert_eq!(error.key(), Some(key));
+            assert_eq!(error.message(), None);
+            assert!(!format!("{error} {error:?}").contains("mirror-x"));
+        }
+        for text in [
+            "[updates]\nbase_url = 'file:///srv/mirror-x",
+            "[updates]\nbase_url = { 'mirror-x' = 1, 'mirror-x' = 2 }",
+        ] {
+            let error = parse_err(text);
+            assert_eq!((error.key(), error.line()), (None, Some(2)));
+            assert!(!format!("{error} {error:?}").contains("mirror-x"));
+        }
+    }
+
+    #[test]
+    fn update_field_errors_keep_only_the_expected_type() {
+        let bad_key = ValueError::InvalidPublicKey.to_string();
+        for (text, key, line, reason) in [
+            (
+                "[updates]\nenabled = \"file:///srv/private-mirror\"",
+                "updates.enabled",
+                2,
+                "expected a boolean",
+            ),
+            (
+                "updates.auto_apply = '''file:///srv/private-mirror\nextra'''",
+                "updates.auto_apply",
+                1,
+                "expected a boolean",
+            ),
+            (
+                "updates = { channel = 'private-mirror' }",
+                "updates.channel",
+                1,
+                "expected one of `stable`, `beta`",
+            ),
+            (
+                "updates.public_keys = 'file:///srv/private-mirror'",
+                "updates.public_keys",
+                1,
+                "expected a list of at most 2 minisign public keys",
+            ),
+            (
+                "[updates]\npublic_keys = [\n'''private-mirror\nextra'''\n]",
+                "updates.public_keys[0]",
+                3,
+                bad_key.as_str(),
+            ),
+        ] {
+            let error = parse_err(text);
+            assert_eq!((error.key(), error.line()), (Some(key), Some(line)));
+            assert_eq!(error.message(), Some(reason));
+            assert!(!format!("{error} {error:?}").contains("private-mirror"));
+        }
+        let error = parse_err("[updates]\npublic_keys = ['''private-mirror\nextra");
+        assert!(error.line().is_some());
+        assert_eq!(error.message(), Some("invalid TOML syntax"));
+        assert!(!format!("{error} {error:?}").contains("private-mirror"));
+    }
+
+    #[test]
     fn error_text_is_bounded() {
         let long_key = "k".repeat(10_000);
         let e = parse_err(&format!("[agent]\n{long_key} = 1\n"));
@@ -2231,6 +2451,8 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
         let agent = config.agent();
         assert_eq!(agent.state_dir.as_str(), "/var/lib/syte");
         assert_eq!(agent.log_level, LogLevel::Info);
+        assert!(!agent.udp_monitor && !agent.dns_queries);
+        assert!(!agent.scan_downloads && !agent.watch_user_persistence);
         let store = config.store();
         assert_eq!(store.retention_ms.get(), 90 * 86_400_000);
         assert_eq!(store.audit_retention_ms.get(), 365 * 86_400_000);
@@ -2793,12 +3015,18 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
                 .into_iter()
                 .find(|(_, keys)| keys.iter().any(|k| line.starts_with(&format!("{k} = "))))
                 .unwrap();
-            let file = parse_ok(&format!("[{section}]\n{line}\n"));
+            let (running, file) = single_change(section, line);
             let key = format!("{section}.{}", line.split(" = ").next().unwrap());
-            let changes = running.changes(&file);
+            // Compare the real values first, then check the public report.
+            let mut changes = running.changes_with(&file, &[]);
             assert_eq!(changes.len(), 1, "{line}: {changes:?}");
             assert_eq!(changes[0].key, key);
             assert_ne!(changes[0].old, changes[0].new);
+            if matches!(key.as_str(), "updates.base_url" | "updates.repo") {
+                changes[0].old = SECRET_VALUE.to_owned();
+                changes[0].new = SECRET_VALUE.to_owned();
+            }
+            assert_eq!(running.changes(&file), changes);
             let next = running.reloaded(&file).unwrap();
             match Config::reload_of(&key).unwrap() {
                 Reload::Applied => {

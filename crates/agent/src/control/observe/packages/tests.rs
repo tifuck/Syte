@@ -31,8 +31,8 @@ Architecture: all
 
 ";
 
-fn frozen(_: &Instant) -> Duration {
-    Duration::ZERO
+fn frozen() -> checksums::Budget {
+    checksums::Budget::new(|_| Duration::ZERO)
 }
 
 struct Fixture {
@@ -115,8 +115,25 @@ impl Fixture {
         path
     }
 
+    fn small_sample(&mut self) {
+        fs::write(self.tmp.path().join("usr/bin/sample"), b"ok").unwrap();
+        self.paths[1].2 = host_stamp(&self.root, self.paths[1].1).unwrap().observed;
+        let manifest = self.base.join("info/libsample:amd64.md5sums");
+        fs::write(&manifest, record(b"ok").replace("example", "sample")).unwrap();
+        fs::set_permissions(manifest, Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn limited(&self, cache: &mut Cache, count: usize, bytes: u64) -> Owners {
+        let mut budget = frozen();
+        budget.content = bytes;
+        let paths = &self.paths[..count];
+        cache
+            .lookup(&self.root, self.uid, paths, &mut || false, budget)
+            .unwrap()
+    }
+
     fn lookup(&self, cache: &mut Cache) -> Option<Owners> {
-        cache.lookup(&self.root, self.uid, &self.paths, &mut || false, frozen)
+        cache.lookup(&self.root, self.uid, &self.paths, &mut || false, frozen())
     }
 }
 
@@ -159,6 +176,165 @@ fn record(bytes: &[u8]) -> String {
     }
     line.push_str("  usr/bin/example\n");
     line
+}
+
+#[test]
+fn partial_reads_leave_room_for_small_files_and_rotate_even_at_one_byte() {
+    let mut f = Fixture::new();
+    f.sums(&record(b"other"));
+    f.small_sample();
+    let (large, small) = (f.paths[0].0, f.paths[1].0);
+    let mut cache = Cache::default();
+    let first = f.limited(&mut cache, 2, 4);
+    assert_eq!(first[&large].1, None);
+    assert_eq!(first[&small].1, Some(true));
+    let next = f.limited(&mut cache, 2, 4);
+    assert_eq!(next[&large].1, Some(false));
+    assert_eq!(next[&small].1, Some(true));
+
+    let mut cache = Cache::default();
+    for pass in 1..=8 {
+        let sums = f.limited(&mut cache, 2, 1);
+        assert_eq!(sums[&small].1, (pass >= 4).then_some(true));
+        assert_eq!(sums[&large].1, (pass == 8).then_some(false));
+    }
+}
+
+#[test]
+fn partial_hash_requires_unchanged_file_and_trusted_manifest() {
+    let mut f = Fixture::new();
+    let mut cache = Cache::default();
+    let (key, path, _) = f.paths[0];
+    f.sums(&record(b"sample"));
+    assert_eq!(f.limited(&mut cache, 1, 3)[&key].1, None);
+    let manifest = f.sums(&record(b"edited"));
+    assert_eq!(f.limited(&mut cache, 1, 3)[&key].1, None);
+    let exe = f.tmp.path().join("usr/bin/example");
+    fs::write(&exe, b"edited").unwrap();
+    fs::set_permissions(&exe, Permissions::from_mode(0o750)).unwrap();
+    f.paths[0].2 = host_stamp(&f.root, path).unwrap().observed;
+    assert_eq!(f.limited(&mut cache, 1, 3)[&key].1, None);
+    assert_eq!(f.limited(&mut cache, 1, 3)[&key].1, Some(true));
+    fs::remove_file(manifest).unwrap();
+    assert_eq!(f.limited(&mut cache, 1, 0)[&key].1, None);
+    f.sums(&record(b"edited"));
+    fs::set_permissions(&exe, Permissions::from_mode(0o722)).unwrap();
+    f.paths[0].2 = host_stamp(&f.root, path).unwrap().observed;
+    assert_eq!(f.limited(&mut cache, 1, 6)[&key].1, None);
+}
+
+#[test]
+fn new_paths_keep_progress_but_a_changed_database_resets_it() {
+    let f = Fixture::new();
+    f.sums(&record(b"sample"));
+    let mut cache = Cache::default();
+    let key = f.paths[0].0;
+    assert_eq!(f.limited(&mut cache, 1, 2)[&key].1, None);
+    cache.attempted = None;
+    assert_eq!(f.limited(&mut cache, 2, 4)[&key].1, Some(true));
+    fs::write(f.base.join("info/example.list"), "/usr/bin/example\n").unwrap();
+    cache.attempted = None;
+    assert_eq!(f.limited(&mut cache, 1, 2)[&key].1, None);
+    assert_eq!(f.limited(&mut cache, 1, 4)[&key].1, Some(true));
+}
+
+fn cutoff_after_first_probe() -> checksums::Budget {
+    thread_local! {
+        static FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    }
+    FIRST.with(|first| first.set(true));
+    checksums::Budget::new(|_| {
+        if FIRST.with(|first| first.replace(false)) {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(30)
+        }
+    })
+}
+
+#[test]
+fn deferred_manifest_after_rescan_preserves_progress_but_reports_unknown() {
+    let f = Fixture::new();
+    f.sums(&record(b"sample"));
+    let key = f.paths[0].0;
+    let expanded = [f.paths[0], f.paths[3]];
+    for initial in [2, 6] {
+        let mut exhausted = frozen();
+        exhausted.metadata = 0;
+        for budget in [exhausted, cutoff_after_first_probe()] {
+            let mut cache = Cache::default();
+            let first = f.limited(&mut cache, 1, initial);
+            assert_eq!(first[&key].1, (initial == 6).then_some(true));
+            cache.attempted = None;
+            let skipped = cache
+                .lookup(&f.root, f.uid, &expanded, &mut || false, budget)
+                .unwrap();
+            assert_eq!(skipped[&key].1, None);
+            let resumed = f.limited(&mut cache, 1, 6 - initial);
+            assert_eq!(resumed[&key].1, Some(true));
+        }
+    }
+}
+
+#[test]
+fn deferred_hash_cannot_resume_against_a_replaced_manifest() {
+    let f = Fixture::new();
+    f.sums(&record(b"sample"));
+    let mut cache = Cache::default();
+    let key = f.paths[0].0;
+    assert_eq!(f.limited(&mut cache, 1, 3)[&key].1, None);
+    cache.attempted = None;
+    let budget = cutoff_after_first_probe();
+    let expanded = [f.paths[0], f.paths[3]];
+    let skipped = cache
+        .lookup(&f.root, f.uid, &expanded, &mut || false, budget)
+        .unwrap();
+    assert_eq!(skipped[&key].1, None);
+    f.sums(&record(b"other"));
+    assert_eq!(f.limited(&mut cache, 1, 3)[&key].1, None);
+    assert_eq!(f.limited(&mut cache, 1, 3)[&key].1, Some(false));
+}
+
+#[test]
+fn finished_sums_get_first_use_of_time_but_partials_keep_a_turn() {
+    let mut f = Fixture::new();
+    f.sums(&record(b"sample"));
+    f.small_sample();
+    let (large, small) = (f.paths[0].0, f.paths[1].0);
+    let mut cache = Cache::default();
+    assert_eq!(f.limited(&mut cache, 2, 4)[&small].1, Some(true));
+    assert_eq!(f.limited(&mut cache, 2, 1)[&large].1, None);
+    let budget = cutoff_after_first_probe();
+    let fast = cache
+        .lookup(&f.root, f.uid, &f.paths[..2], &mut || false, budget)
+        .unwrap();
+    assert_eq!(fast[&small].1, Some(true));
+    assert_eq!(fast[&large].1, None);
+
+    let mut reserved = checksums::Budget::new(|_| Duration::from_millis(15));
+    reserved.content = 3;
+    let resumed = cache
+        .lookup(&f.root, f.uid, &f.paths[..2], &mut || false, reserved)
+        .unwrap();
+    assert_eq!(resumed[&small].1, None);
+    assert_eq!(resumed[&large].1, Some(true));
+}
+
+#[test]
+fn work_cutoff_still_validates_finished_comparisons() {
+    let mut f = Fixture::new();
+    f.sums(&record(b"sample"));
+    f.small_sample();
+    let mut cache = Cache::default();
+    let warm = f.lookup(&mut cache).unwrap();
+    let budget = cutoff_after_first_probe();
+    let answer = cache
+        .lookup(&f.root, f.uid, &f.paths, &mut || false, budget)
+        .unwrap();
+    // Rotation starts the warm pass at sample; the next path hits the cutoff.
+    assert_eq!(answer[&f.paths[1].0].1, Some(true));
+    assert_eq!(answer[&f.paths[0].0].1, None);
+    assert_eq!(f.lookup(&mut cache).unwrap(), warm);
 }
 
 #[test]
@@ -224,7 +400,7 @@ fn late_checksum_cancellation_preserves_owners_and_rejects_an_upgrade_race() {
     let paths = &f.paths[..1];
     let key = paths[0].0;
     let mut lookup = |stop: &mut dyn FnMut() -> bool| {
-        cache.lookup(&f.root, f.uid, paths, stop, frozen).unwrap()[&key].clone()
+        cache.lookup(&f.root, f.uid, paths, stop, frozen()).unwrap()[&key].clone()
     };
     assert_eq!(lookup(&mut || false).1, Some(true));
     // Locate the last cancellation point on the warm path without depending
@@ -284,7 +460,7 @@ fn cancellation_keeps_previous_window_including_misses() {
     let first = [f.paths[0], f.paths[3]];
     let next = [f.paths[1]];
     let lookup = |cache: &mut Cache, paths: &[Candidate<'_>], stop| {
-        cache.lookup(&f.root, f.uid, paths, &mut || stop, frozen)
+        cache.lookup(&f.root, f.uid, paths, &mut || stop, frozen())
     };
     let owners = lookup(&mut cache, &first, false).unwrap();
     assert!(lookup(&mut cache, &first, true).is_none());

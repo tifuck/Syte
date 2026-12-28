@@ -1,11 +1,16 @@
 # tests/scenarios
 
-Benign emulations of attacker behavior, one per detection rule, named after the rule id. Each states the ATT&CK technique, what it does, how it cleans up, and the expected alert. No real payloads; network targets use documentation IP ranges or localhost.
+Benign fixtures named for experimental behavior rules. Each case describes
+its expected alert or non-match and the ATT&CK technique where applicable.
+No real payloads; network targets use documentation IP ranges or localhost.
 
 Run every scenario **only inside a disposable Linux VM**, offline. Each
 requires `systemd-detect-virt` to recognize the VM and the flag
 `--in-disposable-vm`. Exit zero means the scenario finished, not that
-detection ran. All rules are audit only: no response.
+detection ran. Use audit mode and the matching source pack. Verify the
+agent's coverage, stored alerts and cited events separately. The Fedora
+[CI harness](../integration/README.md#live-alertsh) exercises `LNX-EXEC-0004`,
+`LNX-EXEC-0001` and `LNX-EXEC-0008`, not the whole directory.
 
 ## LNX-EXEC-0001 (T1059.004)
 
@@ -60,16 +65,48 @@ directory. That interpreter checks isolation and attempts TCP port 9 on
 sent. It prints `pid=<pid> program=<path>`. The copy and directory are
 removed; the namespace disappears on exit. Never remount a `noexec` path.
 
-With pack v10, the exec and connect hooks, verified executable identity and
+With pack v11, the exec and connect hooks, verified executable identity and
 no local IP list, expect one high severity, medium confidence `LNX-C2-0002`
 alert citing the exec and only the `192.0.2.1` attempt under the same process
 key within 60 seconds. A listed destination should yield `LNX-C2-0001`
 instead. The separate `LNX-EXEC-0008` alert is expected. This proves neither
 connection success nor malware.
 
-Both `LNX-C2-0002` and `LNX-PERSIST-0005` require a stable process identity
-(PID and start time). A fast exit can prevent executable verification or
-writer attribution, so the sensor may miss the sequence.
+`LNX-C2-0002`, `LNX-C2-0003` and `LNX-PERSIST-0005` require a stable
+process key (PID and start time). A fast exit can prevent executable
+verification or leave a file notification without a process key.
+
+## LNX-C2-0003 (T1071)
+
+As guest root in a fresh `testvm` NoCloud runner guest with `unshare`,
+`ip`, `setpriv`, GNU `timeout` and Python 3:
+`sh LNX-C2-0003.sh --in-disposable-vm`. This is a **negative control**.
+The guest's linked Python interpreter runs unprivileged with a memfd-like
+argument. It attempts TCP port 9 on `192.0.2.1` in a new loopback-only
+network namespace. The port must refuse the connection. No application
+data is sent. The fixture prints `pid=<pid> program=<path>` and the namespace
+expires on exit. Expect no `LNX-C2-0003` alert: an argument is not fileless
+execution. The script does not query the agent. The separate
+[guest file checks](../integration/README.md#network-visibilitypy-and-visibility-filespy)
+also use a linked executable as a negative control.
+
+The positive cases use synthetic events in
+[pack_repository.rs](../../crates/engine/tests/pack_repository.rs), test
+`fileless_exec_then_unlisted_outbound_tcp_attempt`, not a live fileless
+program. With pack v11, a verified memfd or deleted executable followed
+within 60 seconds by an unlisted outbound TCP attempt outside the excluded
+ranges should yield one high severity, medium confidence `LNX-C2-0003`
+alert. A complete executable path under `/dev/shm` belongs to `LNX-C2-0002`
+instead. The process key must match across both events. It identifies a
+process lifetime, not necessarily one executable image. The attempt proves
+neither success nor malware.
+
+The live sensor requires a verified executable identity and proof of zero
+links both at exec and during `/proc` verification. It recognizes a memfd
+only on the kernel's private shared-memory device. It classifies deleted
+files only on ext4, XFS or Btrfs. Unlinked files on ordinary tmpfs or
+overlayfs and events missing the required proof do not qualify, even if
+the path ends in ` (deleted)`.
 
 ## LNX-PERSIST-0001 (T1053.003) and LNX-PERSIST-0002 (T1543.002)
 
@@ -115,7 +152,7 @@ alive for attribution. Python prints `pid=<pid> program=<path> path=<path>`,
 checks file identity before unlinking and removes the temporary program.
 No unit, job, `systemctl` call or mount change is involved.
 
-With pack v10, the exec hook and `sensor.file.systemd_system.watched` set to
+With pack v11, the exec hook and `sensor.file.systemd_system.watched` set to
 1, expect one high severity, medium confidence `LNX-PERSIST-0005` alert
 citing the verified exec and identified `file.write_close` under the same
 process key within 60 seconds. Missing actor or file identity must not
@@ -126,6 +163,26 @@ The 60-second window uses the time the sensor reads the fanotify notification,
 not the exact time of the file operation. Delayed delivery can affect a match
 near the cutoff. Unpaired moves into a watched directory appear as
 `file.create`, not `file.rename_to`, and cannot complete this sequence.
+
+## LNX-PERSIST-0006 (T1546.004) and LNX-PERSIST-0007 (T1547.013)
+
+Run as guest root in a fresh `testvm` NoCloud runner guest with GNU `timeout`
+and Python 3. Both fixtures use empty, non-executable files, print
+`path=<path>` and check identity before removal. Neither activates a job,
+unit or desktop entry. With pack v11 and the relevant watch active, expect
+at least one medium severity, low confidence alert for each final path.
+These observations do not identify a writer or establish malicious intent.
+
+- `sh LNX-PERSIST-0006.sh --in-disposable-vm`: with `/etc/profile.d` present
+  and `sensor.file.profile_d.watched` at 1, exclusively create and close a
+  unique `.sh` file there, then remove it. Expect `LNX-PERSIST-0006`.
+- `sh LNX-PERSIST-0007.sh --in-disposable-vm`: requires `setpriv` and the
+  runner's unprivileged `tester` account. Start the agent with
+  `agent.watch_user_persistence = true` (off by default). As that user,
+  create missing `~/.config/autostart` directories, allow one watch refresh,
+  and move an empty `.tmp` file to a unique `.desktop` name without
+  replacement. Expect `LNX-PERSIST-0007` for the destination (`file.create`),
+  not for staging. Remove the file and only directories the fixture created.
 
 ## LNX-EXEC-0004 (T1059.004)
 
@@ -151,4 +208,5 @@ Expected with the default pack, complete argv and verified exe: one low
 severity, low confidence behavior alert, `LNX-EXEC-0004`, “Bash invocation
 with a script path under /dev/shm”, citing the exec and its actor. No
 response. See the [rule limits](../../rules/behavior/execution/README.md).
-The engine test checks the built alert; live agent acceptance is P1.6.1.
+The engine test checks the built alert; [live-alert.sh](../integration/README.md#live-alertsh)
+checks live delivery, storage and replay.

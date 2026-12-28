@@ -1,8 +1,10 @@
 # Native desktop capture (Ubuntu)
 
 Use the unprivileged GTK 3 / WebKitGTK 4.1 **client executable**, not a
-browser, the design mockup, a launcher that forks, or the agent. These are
-X11 layout checks, not Wayland, compositor, installer or accessibility tests.
+browser, the design mockup, a launcher that forks, or the agent. `capture.sh`
+checks X11 layout, not Wayland, the compositor, installation or accessibility.
+The separate [installed guest check](#installed-ubuntu-desktop-acceptance-p1036)
+uses real GNOME sessions. Neither script runs in CI.
 
 ## Prepare without starting a display
 
@@ -103,9 +105,10 @@ of the wrapper. Use a disposable environment with no daemonizing launchers.
    (`01-search`, `02-Tab`, `03-Escape` in the example; `01-click` for a
    first click). Reject blank, partial or stale frames. Include keyboard
    and pointer paths.
-3. At both sizes review every screen, tab, menu, dialog, filter and state
-   (including empty, offline, loading and error). Check focus, long strings,
-   contrast, clipping, overlap and scrolling against the
+3. At both sizes review reachable menus, dialogs, loading and error states.
+   No agent means no populated screens. Use [browser fixtures](../desktop-ui/README.md)
+   for synthetic data and the installed guest below for real reads. Check
+   focus, long strings, contrast, clipping, overlap and scrolling against the
    [design](../../docs/design/DESKTOP-APP.md). Record client revision,
    runtime versions, inputs, dimensions and observed defects. Repeat after
    fixes. A screenshot alone is not acceptance evidence.
@@ -117,9 +120,9 @@ of the wrapper. Use a disposable environment with no daemonizing launchers.
 `installation.sh` is the installed-app check: real GNOME sessions (Xorg,
 then native Wayland after a relogin) in a disposable Ubuntu 24.04 KVM
 guest, the guarded `--desktop` bundle installed by its own `install.sh` as
-guest root, the login helper started by XDG autostart and the window opened
-from the GNOME application search. Unlike `capture.sh` above it uses no
-Xvfb, no fixture in the product and no host display, bus or session.
+guest root, the XDG autostart entry installed for the login helper and the
+window opened from the GNOME application search. Unlike `capture.sh` above,
+it uses no Xvfb, product fixture or host display, bus or session.
 
 | File | Runs | Role |
 | --- | --- | --- |
@@ -167,15 +170,25 @@ profile to `install.sh --desktop`.
 
 ## Run
 
-Build the same-revision production sensor and the guarded desktop bundle
-first (`scripts/ebpf-build.sh exec-sensor`, `packaging/bundle.sh --desktop`)
-and take the archive, `release.manifest` and sensor SHA-256 values from that
-build's output, not from the archive. Hold the shared heavy-work lock and
-keep load low:
+Follow the [guarded build recipe](../../packaging/README.md#build-offline)
+with the [desktop prerequisites](../../packaging/README.md#compatibility-and-optional-desktop)
+and `sh packaging/bundle.sh --desktop`. Use the same revision for the
+production sensor, bundle, harness and rule manifest. Take the archive,
+`release.manifest` and sensor SHA-256 values from the trusted build records,
+not from the archive.
+
+`installation.sh` downloads signed checksums, **not the disk image**.
+To populate a private cache, set `CACHE` to its absolute path and run the
+[VM runner](../../scripts/README.md#vm-test-runner) once:
+`sh scripts/vm-test.sh --cache "$CACHE" --accel kvm --check ubuntu2404 -- uname -r`.
+Use the same `--cache` and the successful run's `sha256` value as `--pin`.
+The image must be a regular file, not a symlink, at
+`$CACHE/images/ubuntu2404/<image-sha256>/noble-server-cloudimg-amd64.img`.
+If Ubuntu's signed checksum changes, stage and verify the new image first.
 
 ```sh
 nice -n 15 ionice -c 3 timeout -k 5s 715s sh tests/desktop/installation.sh \
-  --cache "$HOME/.cache/syte/target/<task>/vm-cache" --pin <image-sha256> \
+  --cache "$CACHE" --pin <image-sha256> \
   --bundle <bundle.tar.gz> --archive-sha <sha> --manifest-sha <sha> \
   --sensor-sha <sha> --boot-timeout 180 --timeout 600 <private-evidence-dir>
 ```
@@ -187,61 +200,69 @@ budget, 93 runner error. One pass takes about 5 minutes including about
 
 ## What a pass verifies
 
-In this order; each guest step prints `PASS` lines into its log.
+The harness checks system state and captures frames. Review the images
+against the matching CLI output: a frame difference does not verify the
+screen, its text, a notification or the completeness of its data.
 
-1. Signed image and pinned checksum; signed archive origins of the desktop
-   packages; stock AppArmor state as above.
+1. Pinned image digest checked against signed Ubuntu checksums; desktop
+   packages from the signed Ubuntu archive; stock AppArmor state as above.
 2. Install, with the desktop user not logged in:
    `install.sh --desktop --user tester --sha256 <manifest>` from the
    authenticated bundle. Binaries, launcher, autostart entry and icon;
-   enabled and active service; embedded sensor object hash and the v10
-   default pack in the journal; all three process hooks attached; no
-   restart; enrollment receipt `tester <uid> <gid> <syte-gid> added`.
+   enabled and active service; embedded sensor object hash and default pack
+   v11 manifest digest (19 members, 13 behavior rules); exec, fork and exit
+   hooks attached, not a check of TCP coverage; no restart; enrollment
+   receipt `tester <uid> <gid> <syte-gid> added`.
    AppArmor: the installer installed Ubuntu's `bwrap-userns-restrict`
-   (byte-identical to the `apparmor-profiles` copy), `bwrap` and
-   `unpriv_bwrap` are loaded, the sysctl is still `1` and the receipt mode
+   (byte-identical to the `apparmor-profiles` copy), `bwrap` is loaded,
+   the sysctl is still `1` and the receipt mode
    is `desktop-userns`. The hicolor icon cache contains `syte`.
    Numeric socket ACL; `status`, `alerts list`, `processes` as `tester`
-   with no supplementary groups or capabilities; `nobody` refused; the
-   desktop binary refuses root.
+   with no supplementary groups or capabilities. The desktop binary refuses
+   root. For `status` as `nobody` the script checks only a nonzero exit.
+   Manually confirm exit 4 in `install.log` and a socket permission denial
+   in `desktop-acceptance/status-nobody.out`. A timeout is not a denial.
 3. `/etc/syte/rules.d` exists (`root:root`, `0755`, created by the
    installer), `rules set LNX-EXEC-0004 --severity high` (the login
    helper notifies only high and critical alerts), then the benign
    `LNX-EXEC-0004` scenario as `nobody` while `tester` is logged out:
-   one stored high, open alert.
+   a stored high alert readable by `tester`. This severity is a test override.
 4. First login (GNOME on Xorg, logind `Type=x11`): exactly one
-   `syte-session` (from XDG autostart, an
-   `app-gnome-syte\x2dsession-<pid>.scope`), in the x11 session; a
-   second launch exits 0 at the runtime lock; journal line
-   `status indicator shown`; no delivery failure. The GNOME message tray
-   holds the catch-up notification for the alert stored while logged out.
+   `syte-session` in the X11 session. A second launch exits 0 without
+   replacing it. The script logs the helper's cgroup but does not check its
+   origin. Manually check `session.log` for the GNOME XDG autostart scope
+   (`app-gnome-syte\x2dsession-<pid>.scope`) and inspect the indicator and
+   catch-up notification. A missing `status indicator shown` line is a note,
+   not a failure.
 5. Real CLI as root: `status`, `processes`, `observations`, `rules list`,
    `config show`, `incidents list`, `allowlist add --scope path --value
    /opt/example/demo --reason "installed acceptance test"`, `allowlist
-   list`, `mode audit`, `actions list`, `alerts list`. The read commands
-   also as `tester`; `allowlist add` as `tester` is refused
-   (`permission_denied`). The allowlist entry and its action record stay
-   for the GUI.
+   list`, `mode audit`, `actions list`, `alerts list`. Inspect the logged
+   exit codes of the repeated reads as `tester`; the loop does not require
+   each to succeed. For `allowlist add` as `tester`, the script checks only
+   a nonzero exit. Manually confirm exit 1 in `cli.log` and the agent's
+   `permission_denied` in `desktop-acceptance/cli/user-allowlist-add.txt`.
+   The root entry and its action record stay for the GUI. Only the CLI lists
+   incidents or changes policy in this test.
 6. Menu launch: Super, type `syte`, click the Watcher launcher
    tile. `/usr/bin/syte-desktop` of `tester`, `GDK_BACKEND` unset,
    one X11 display connection and no Wayland one (socket peers), GTK 3 and
-   WebKitGTK 4.1 mapped, a `WebKitWebProcess` under the bwrap profile,
-   `WM_CLASS` `syte`, `_GTK_THEME_VARIANT` `dark`. Captures as
+   WebKitGTK 4.1 mapped, a `WebKitWebProcess` present (inspect its logged
+   AppArmor label), `WM_CLASS` `syte`, `_GTK_THEME_VARIANT` `dark`. Captures as
    launched, restored and maximized, then all ten screens through the
    app's own command search (Ctrl K, type the title, Return; each capture
-   must differ from the one before), the command
-   search itself and the screen after Escape (compared with the screen
-   before: under 1% of pixels changed).
+   after the first must differ from its predecessor), then the search itself
+   and its dismissal with Escape (under 1% changed in a reduced grayscale
+   comparison with the original Settings frame).
 7. Alt+F4: the client exits by itself; agent PID and invocation and the
-   helper PID are unchanged. Then every open alert is acknowledged, the
-   scenario runs again and `dbus-monitor` on the user's bus sees the
-   helper's `Notify` (`1 alert. Highest severity: high. ...`) with the app
-   closed.
+   helper PID are unchanged. Guest root acknowledges the listed open alerts
+   via `syte-ctl`. The scenario runs again with the app closed. `dbus-monitor`
+   checks for a notification request, not whether the user saw it.
 8. Logout and native Wayland: GDM is set to the `ubuntu` Wayland session,
    `gnome-session-quit --logout --no-prompt` runs as `tester`, the helper
-   ends (about 10 s, when the user manager stops) and the agent keeps its
+   ends when the user manager stops and the agent keeps its
    PID. GDM restarts and auto-logs in on Wayland (`Type=wayland`): one
-   fresh helper, indicator shown. The window is launched from the search
+   fresh helper. Inspect the indicator in the capture. Launch from search
    (Return on the result) with `WAYLAND_DISPLAY` set, `GDK_BACKEND` unset,
    `libwayland-client` mapped and exactly one connection to the Wayland
    socket and none to an X11 (Xwayland) socket. Overview and Alerts
@@ -250,11 +271,10 @@ In this order; each guest step prints `PASS` lines into its log.
    Denial: `nobody` runs the helper on a private bus; it says `read access
    to the agent denied` and stays up until stopped. `rules reset`.
 10. `remove.sh --desktop`: desktop files, enrollment and
-    `/etc/apparmor.d/bwrap-userns-restrict` gone, both bwrap profiles
-    unloaded, sysctl still `1`, receipt mode `cli`; agent active with the
-    same PID; alerts, the allowlist entry, `agent.toml` and `rules.d`
-    retained. The GNOME search no
-    longer lists the launcher.
+    `/etc/apparmor.d/bwrap-userns-restrict` gone, `bwrap` profile unloaded,
+    sysctl still `1`, receipt mode `cli`; agent active with the same PID;
+    alerts, the allowlist entry, `agent.toml` and `rules.d` retained. Inspect
+    the final GNOME search capture for a lingering launcher.
 
 Screenshots (`screens/`, one line each in `index.tsv`: file, session,
 what it shows): `x11-login-desktop`, `x11-login-catchup`,
@@ -264,7 +284,7 @@ to `x11-10-settings`, `x11-ctrlk-search`, `x11-ctrlk-dismissed`,
 `wayland-menu-search`, `wayland-00-window`, `wayland-overview`,
 `wayland-alerts`, `wayland-after-close`, `after-remove-search`. They show
 only the disposable guest: generated IDs, the test accounts and benign
-scenario processes. Guest state (`desktop-acceptance/`, including every
+scenario processes. Guest state (`desktop-acceptance/`, including selected
 CLI output under `cli/`) and logs are copied to the evidence directory;
 keep it private and outside git.
 
@@ -287,8 +307,11 @@ exactly that.
 - GNOME maximizes the window at launch on this 1280x800 display; Ubuntu's
   tiling assistant makes Super+Up a toggle. Window sizes and placement are
   GNOME's and not pixel-stable.
-- Not covered: the polkit acknowledgement helper (not installed by the
-  bundle; the Alerts view shows that acknowledgement is not set up),
-  authorization prompts, the indicator menu with a screen reader,
-  disabling the AppIndicator extension, the systemd user unit launcher,
-  accessibility, HiDPI and other distributions.
+- The harness opens the Alerts list, not an alert detail. In a separate
+  installed guest check, manually open the current, unacknowledged scenario
+  alert, compare it with `syte-ctl alerts show <alert-id>` and verify that
+  **Acknowledge** is disabled with a setup explanation. The bundle does not
+  install the polkit helper. A CLI acknowledgement does not test the UI.
+- Not covered: the polkit helper, authorization prompts, the indicator menu
+  with a screen reader, disabling the AppIndicator extension, the systemd
+  user unit launcher, accessibility, HiDPI and other distributions.

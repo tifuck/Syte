@@ -6,9 +6,9 @@
 //! - The `alerts` thread owns the [`Store`]. It is the only code in the
 //!   agent that touches the database: alert writes, dedupe updates and the
 //!   control socket's reads and acknowledgements all run here, one at a
-//!   time, in the order they were submitted. It blocks on its request
-//!   channel while idle, so an idle agent uses no CPU. It runs no code it
-//!   was handed: answers go out as values on bounded channels.
+//!   time, in the order they were submitted. It waits for a request or the
+//!   next maintenance deadline. It runs no code it was handed: answers go
+//!   out as values on bounded channels.
 //! - [`AlertPath`] lives on the consumer thread, next to the
 //!   [`EventStamper`](syte_common::EventStamper). It owns the
 //!   engine's [`Alerter`] and follows the engine's alert flow
@@ -29,8 +29,9 @@
 //!
 //! One state directory has one owner per process: [`AlertService::start`]
 //! refuses a directory whose `alerts` thread has not ended, also one left
-//! running after a shutdown deadline passed. No lock is held across a
-//! database call. Manual requests carry data only, never executable work.
+//! running after a shutdown deadline passed. No claim mutex is held across
+//! a database call. Manual requests carry the state directory interlock,
+//! never executable work.
 //!
 //! # Bounds
 //!
@@ -53,19 +54,26 @@
 //!
 //! # Failures
 //!
-//! A refused alert write is counted and its key forgotten at once, so the
-//! next match raises a full alert. A refused update is counted only: an
-//! update carries the alert's whole count, so the next one makes up for it.
-//! A store or update that fails on the `alerts` thread sends the alert's
-//! key back on the feedback channel; [`AlertPath::alerter`] applies those
-//! [`Alerter::forget`] calls before every match. An update already queued
-//! behind a failed store then fails with "not found" and is forgotten
-//! again, which is harmless. If the feedback channel is full the key is
-//! lost and counted: the next update of that alert fails the same way and
-//! sends it again. The first failure after a success is logged; later ones
-//! are only counted until a write succeeds again. Alert writes are not
-//! retried and nothing loops back into the event queue. Audit finalization
-//! alone gets one immediate retry on database or I/O failure.
+//! The consumer forgets a refused insert's dedupe key at once. After a
+//! failed insert or an update of a missing alert, the writer sends the key
+//! back. [`AlertPath::alerter`] applies [`Alerter::forget`] to received
+//! keys before each match. A full feedback channel loses the key and counts
+//! the loss. Other failed or refused updates keep the key: the next repeat
+//! carries the cumulative count.
+//!
+//! The writer retries only the insert or update transaction, in place, on
+//! selected transient SQLite or I/O errors. At most two retries may start
+//! within one second for writes up to 2 MiB, never on capacity refusal or
+//! during shutdown. Failed attempts count even if a retry succeeds. Nothing
+//! loops back into the event queue.
+//!
+//! Delivery failures share one logged episode until a new alert or changed
+//! repeat commits with no intervening failure. Reads, acknowledgements,
+//! stale repeats and pruning cannot clear it. Known losses, including
+//! refused writes and dropped live changes, survive recovery, not restart.
+//! A loss need not mean a stored alert was lost.
+//!
+//! Manual audit finalization gets one immediate retry on database or I/O failure.
 //! An unresolved manual outcome prevents further manual intents and is
 //! reconciled when idle and at shutdown, never by repeating the effect.
 //! With `preexec-lab`, one separate intent uses ordinary read capacity for
@@ -85,10 +93,10 @@
 //! [`Hub::publish_alert`]: one item per change, never one for an update
 //! that changed nothing or for an acknowledgement repeated. The hub never
 //! waits on a subscriber: a full buffer drops the change and counts it for
-//! `lost` (the `events.tail` policy), and the write itself is done
-//! already, so a slow or absent subscriber costs no stored alert. A change
-//! that cannot be read back or encoded reaches every subscriber as one
-//! dropped change (`alerts.publish_failed`). Changes before the boundary
+//! `lost` (the `events.tail` policy). A drop degrades delivery without
+//! undoing the committed write. If readback or encoding fails, the worker
+//! counts `alerts.publish_failed` once and each subscriber loses one
+//! change. Changes before the boundary
 //! are not published: the control thread replays them from the store with
 //! list pages (P1.6.3 step 3). Without subscribers nothing is read back.
 //!
@@ -104,14 +112,15 @@
 //! for a later poll, and [`AlertPath::poll_health`] says when its gate
 //! opens, so the consumer stage waits on the queue at most that long
 //! (`stage` module docs): a loss right before the queue goes idle is
-//! still stored. The gates run on the health clock ([`health_clock`],
-//! `CLOCK_BOOTTIME`), so a suspend counts toward them; the wait the stage derives is a relative duration on `Instant`,
+//! still reported to the alert path. The gates run on the health clock
+//! ([`health_clock`], `CLOCK_BOOTTIME`), so a suspend counts toward them;
+//! the wait the stage derives is a relative duration on `Instant`,
 //! which a suspend may stretch by at most one gate (the next poll then
 //! finds the gate open). When the queue closes, the stage's last call raises
 //! every flag still set, gates ignored ([`AlertPath::flush_health`]),
-//! before the `alerts` thread stops. Dedupe then merges repeats into one stored alert per
-//! window. Health alerts never enter the event queue, so a full queue
-//! cannot lose them or be filled by them.
+//! before the `alerts` thread stops. Health alerts bypass the event queue
+//! but use the same dedupe, bounded write channel and store budget as other
+//! alerts.
 //!
 //! # Allowlists (P1.6.5)
 //!
@@ -136,7 +145,7 @@
 //! - The thread wakes at the earliest stored expiry, at most
 //!   [`EXPIRY_CHECK_MAX`] ahead so a wall clock set forward is noticed,
 //!   removes what expired and rebuilds the set; with no expiring row it
-//!   waits only for requests. A failed removal or read is counted
+//!   needs no expiry timer. A failed removal or read is counted
 //!   (`alerts.allowlist_expire_failed`, `alerts.allowlist_load_failed`)
 //!   and logged, and the whole refresh runs again after
 //!   [`ALLOWLIST_RETRY`]. After a failed removal the set is still built
@@ -174,8 +183,8 @@
 //!   failure of either is counted (`alerts.incidents_restart_failed`) and
 //!   logged; alerts are stored all the same.
 //! - Only a committed write reaches the tracker: [`Incidents::raised`]
-//!   after `store_alert` succeeded, [`Incidents::repeated`] after an
-//!   update changed the stored alert, also the update `bind` returned,
+//!   after an insert, [`Incidents::repeated`] after an update changed
+//!   the stored alert, also the update `bind` returned,
 //!   which runs right after its alert. Each change it returns is written
 //!   with [`Store::record_incident`], after the alert change was
 //!   published, in order behind any change still waiting. A failed or
@@ -186,19 +195,18 @@
 //!   clock, so a quiet incident closes (`idle`, `span`) without a later
 //!   alert, whether the thread is idle or busy: a due check runs before
 //!   the next queued request is taken. With none open and nothing waiting
-//!   it waits only for requests. The
-//!   check is an [`Instant`] deadline, which stops during a suspend; the
-//!   health clock does not, so after a resume an incident past its limit
+//!   it needs no incident timer. The check is an [`Instant`] deadline,
+//!   which stops during a suspend; the health clock does not. After a
+//!   resume an incident past its limit
 //!   closes at the next check, at most [`INCIDENT_CHECK`] later, with
 //!   that check's wall time.
-//! - A failed incident write is counted (`alerts.incidents_record_failed`)
-//!   and logged once until one succeeds. The alert stays stored and the
-//!   change waits, with its link and close, at most
-//!   [`INCIDENT_RETRY_MAX`]. The next change
-//!   or check writes the waiting ones first, in order, stopping at the
-//!   first failure. Changes dropped at the limit (the oldest), with an
-//!   alert that is gone, or still waiting when the thread stops after one
-//!   last try are counted (`alerts.incidents_record_lost`) and logged. A
+//! - A failed incident write leaves the alert stored. The writer counts
+//!   retryable failures (`alerts.incidents_record_failed`) and retries in
+//!   order at the next change or check. At most [`INCIDENT_RETRY_MAX`]
+//!   changes wait, oldest dropped first. A change is lost if its alert is
+//!   gone, its age reaches five minutes, it exhausts [`INCIDENT_RETRY_MAX`]
+//!   retries or it remains after the last try at shutdown. Each drop counts
+//!   toward `alerts.incidents_record_lost` and delivery losses. A
 //!   lost link is recovered at the next start as above; a lost close
 //!   becomes `restart`, closed at that start.
 //! - The tracker's [`IncidentCounters`] and the open incidents are reported
@@ -207,30 +215,31 @@
 //!
 //! # Retention (P5.3.3)
 //!
-//! The `alerts` thread also prunes the store to the `[store]` limits of
-//! `agent.toml` ([`retention`]), between requests like the allowlist
-//! refresh:
+//! The `[store]` limits in `agent.toml` ([`retention`]) apply at alert
+//! admission and between requests. Neither path prunes unacknowledged alerts.
 //!
-//! - Each run is one [`Store::prune`] call: at most [`PRUNE_BATCH`]
-//!   alerts by age and as many by the size cap, one transaction, then at
-//!   most 4 MiB of free pages given back. While a call reports more to do,
-//!   the next runs as soon as the next queued request is served, so a
-//!   large backlog never holds up writes or clients for more than one
-//!   batch. Otherwise the next runs after [`PRUNE_INTERVAL`]; the first
-//!   right after start.
-//! - The cap is checked by each run, so the store can pass it by what one
-//!   [`PRUNE_INTERVAL`] of alerts writes.
+//! - [`Store::store_alert_bounded`] and [`Store::update_alert_bounded`]
+//!   must leave 64 KiB of the live-page budget for acknowledgements. They
+//!   can reclaim acknowledged alerts, least recently changed first, even
+//!   before expiry. If bounded reclamation cannot make room, the transaction
+//!   rolls back, including any removals or reopen. The first capacity refusal
+//!   schedules a prune; further refusals do not until a bounded write commits.
+//! - [`Store::prune_acknowledged`] runs at startup and normally every
+//!   [`PRUNE_INTERVAL`]. Each call removes at most [`PRUNE_BATCH`] alerts
+//!   by age and as many by size. Open incidents defer age removal only.
+//!   After the transaction, incremental vacuum returns up to 1024 free
+//!   pages. If more work remains, the next batch is scheduled after 100 ms.
+//!   The next successful prune also counts committed admission removals once.
 //! - Counters: `alerts.pruned` (by age), `alerts.pruned_capped`,
 //!   `alerts.pruned_incidents`, `alerts.pruned_events`,
 //!   `alerts.pruned_audit`, `alerts.prune_failed`, and
-//!   `alerts.store_bytes`, the pages in use after the last run. A run that
-//!   removed alerts by the cap raises `agent:store-capped` through the hook
-//!   [`AlertService::connect_health`] sets (one raised before waits for
-//!   it), logged once per episode. A failed run is counted and logged
-//!   once until one succeeds, and retried after [`PRUNE_INTERVAL`].
-//! - An alert the cap removed while its dedupe entry or incident is still
-//!   open makes the next update or incident write fail as "not found",
-//!   which the failure paths above already handle.
+//!   `alerts.store_bytes`, the bytes in use at the last successful prune.
+//!   `over_budget` reflects that measurement, not a refused write's projected
+//!   size or disk usage. Consecutive runs reporting size removals raise
+//!   `agent:store-capped` once through [`AlertService::connect_health`].
+//!   A failed run degrades delivery and is retried after [`PRUNE_INTERVAL`].
+//! - A repeat or pending incident link that names a reclaimed alert fails
+//!   with "not found", handled as above.
 //!
 //! # Live content checks
 //!
@@ -274,6 +283,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::fs::File;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -284,9 +294,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use syte_common::{
-    ACTIONS_PAGE_SIZE, ALLOWLIST_PAGE_SIZE, AlertHistory, Counter, Event, EventKey, EventPayload,
-    EventStamper, FileId, Ident, MonoTime, RequestId, SensorEvent, Sha256, SharedBody, StoreConfig,
-    User, WallTime,
+    ACTIONS_PAGE_SIZE, ALLOWLIST_PAGE_SIZE, AlertHistory, CheckScope, Counter, DeliveryHealth,
+    Event, EventKey, EventPayload, EventStamper, FileId, Ident, MonoTime, RequestId, SensorEvent,
+    Sha256, SharedBody, StoreConfig, User, WallTime,
 };
 use syte_engine::alert::{
     AgentAlert, AlertOutcome, AlertUpdate, Alerter, Cited, Context, KnownBad,
@@ -328,6 +338,13 @@ pub const WRITES_MAX: usize = 32;
 /// events together ([`write_cost`]): a few full alerts with 32 maximal
 /// cited events each (about 1.3 MiB per alert).
 pub const WRITE_BYTES_MAX: usize = 8 << 20;
+
+// One in-flight write, still charged to the channel. Never queue copies
+// behind later writes or sleep on the consumer. Age includes suspend.
+const RETRY_MAX: usize = 2;
+const RETRY_BYTES_MAX: usize = 2 << 20;
+const RETRY_AGE: Duration = Duration::from_secs(1);
+const RETRY_DELAY: Duration = Duration::from_millis(10);
 
 /// Ordinary client requests at once, excluding the reserved manual finish.
 /// Each holds one channel place until the `alerts` thread takes it, and one answer
@@ -375,6 +392,7 @@ pub const INCIDENT_CHECK: Duration = Duration::from_secs(60);
 /// Incident writes that failed and wait to be retried, oldest first; at
 /// the limit the oldest is dropped (module docs, incidents).
 pub const INCIDENT_RETRY_MAX: usize = 256;
+const INCIDENT_RETRY_AGE: Duration = Duration::from_secs(300);
 
 /// Alerts without an incident that one start gives one
 /// ([`Store::recover_unlinked_alerts`]); the rest wait for the next start.
@@ -455,14 +473,25 @@ fn release(count: &AtomicUsize, n: usize) {
 /// `CLOCK_MONOTONIC` (`MONOTONIC_USEC`), and waits on the queue are
 /// relative durations on `Instant` (module docs, health alerts).
 pub fn health_clock() -> (MonoTime, WallTime) {
-    let boot = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    let boot = boot_ns();
     let wall = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
-    (
-        MonoTime::from_nanos(timespec_nanos(boot)),
-        WallTime::from_unix_nanos(wall),
-    )
+    (MonoTime::from_nanos(boot), WallTime::from_unix_nanos(wall))
+}
+
+pub(crate) fn boot_ns() -> u64 {
+    timespec_nanos(rustix::time::clock_gettime(rustix::time::ClockId::Boottime))
+}
+
+// The latest applicable check, not an assertion that every detector ran.
+fn detector_success(rules: &Rules, scopes: &[CheckScope]) -> u64 {
+    let at = boot_ns();
+    for &scope in scopes {
+        rules.record_success(scope, at);
+    }
+    rules.record_success(CheckScope::Detectors, at);
+    at
 }
 
 /// A clock reading in nanoseconds; saturating, a negative part as 0.
@@ -815,10 +844,159 @@ impl CapHealth {
     }
 }
 
+/// Run-local evidence. Only the storage worker may clear a failure. Every
+/// failure advances the generation, even within an episode, so an older
+/// in-flight commit cannot clear a newer loss from the consumer.
+#[derive(Debug, Default)]
+struct Delivery {
+    /// Odd while degraded; saturation leaves it degraded.
+    generation: AtomicU64,
+    /// Concurrent failure publishers, bounded by the number of callers.
+    publishing: AtomicUsize,
+    episodes: AtomicU64,
+    reported: AtomicU64,
+    losses: AtomicU64,
+    retries: AtomicU64,
+    last_write_ns: AtomicU64,
+    /// Last measured usage, not the projected size of a rolled-back write.
+    over_budget: AtomicBool,
+    /// Coalesce admission refusals until a bounded write succeeds.
+    pressure: AtomicBool,
+    scans: OnceLock<Arc<Inbox>>,
+    scan_drops: AtomicU64,
+}
+
+impl Delivery {
+    fn publish(&self, update: impl FnOnce()) {
+        self.publishing.fetch_add(1, Ordering::Relaxed);
+        update();
+        self.publishing.fetch_sub(1, Ordering::Release);
+    }
+
+    fn failure(&self, lost: u64) {
+        self.publish(|| self.record_failure(lost));
+    }
+
+    fn record_failure(&self, lost: u64) {
+        if lost != 0 {
+            let _ = self
+                .losses
+                .try_update(Ordering::Release, Ordering::Relaxed, |n| {
+                    Some(n.saturating_add(lost))
+                });
+        }
+        let previous = self
+            .generation
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_add(1) | 1)
+            });
+        if previous.is_ok_and(|n| n & 1 == 0) {
+            self.episodes.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn observe_scans(&self) {
+        if let Some(inbox) = self.scans.get() {
+            let total = inbox.dropped();
+            if total <= self.scan_drops.load(Ordering::Acquire) {
+                return;
+            }
+            self.publish(|| {
+                let seen = self.scan_drops.fetch_max(total, Ordering::AcqRel);
+                if total > seen {
+                    self.record_failure(total - seen);
+                }
+            });
+        }
+    }
+
+    // Logging may block on the journal. Only the daemon and store owner
+    // call this, never a producer or a status reader.
+    fn report(&self) {
+        let episodes = self.episodes.load(Ordering::Acquire);
+        let reported = self.reported.fetch_max(episodes, Ordering::AcqRel);
+        for previous in reported..episodes {
+            let reason = if self.over_budget.load(Ordering::Acquire) {
+                "alert store above its live-byte cap"
+            } else if self.pressure.load(Ordering::Acquire) {
+                "alert write refused to preserve storage headroom"
+            } else {
+                "alerts or changes may be missing"
+            };
+            log::error!(
+                "alert delivery degraded (episode {}): {reason}; check delivery and loss counters",
+                previous + 1
+            );
+        }
+    }
+
+    fn before_write(&self) -> u64 {
+        self.observe_scans();
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn committed(&self, generation: u64) {
+        self.last_write_ns
+            .store(boot_ns().max(1), Ordering::Release);
+        self.observe_scans();
+        self.pressure.store(false, Ordering::Release);
+        if generation & 1 == 0 || generation == u64::MAX {
+            return;
+        }
+        self.report();
+        if self
+            .generation
+            .compare_exchange(
+                generation,
+                generation + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            log::info!("alert delivery recovered after a committed write");
+        }
+    }
+
+    // Losses and budget pressure can precede the generation change; the
+    // episode follows it. Reject a partial publication or any transition
+    // across the read, including a complete failure and recovery.
+    fn begin_sample(&self) -> Option<u64> {
+        // Account for outstanding scan drops before starting the sample.
+        self.observe_scans();
+        let generation = self.generation.load(Ordering::Acquire);
+        (self.publishing.load(Ordering::Acquire) == 0).then_some(generation)
+    }
+
+    fn finish_sample(&self, generation: u64, sample: DeliveryHealth) -> Option<DeliveryHealth> {
+        let idle = self.publishing.load(Ordering::Acquire) == 0;
+        let current = self.generation.load(Ordering::Acquire);
+        (idle && generation == current).then_some(sample)
+    }
+
+    fn snapshot(&self) -> DeliveryHealth {
+        self.observe_scans();
+        let last = self.last_write_ns.load(Ordering::Acquire);
+        DeliveryHealth {
+            degraded: self.generation.load(Ordering::Acquire) & 1 != 0,
+            episodes: self.episodes.load(Ordering::Acquire),
+            losses: self.losses.load(Ordering::Acquire),
+            retries: self.retries.load(Ordering::Acquire),
+            last_write_age_s: (last != 0).then(|| {
+                let age = Duration::from_nanos(boot_ns().saturating_sub(last));
+                u32::try_from(age.as_secs()).unwrap_or(u32::MAX)
+            }),
+            over_budget: self.over_budget.load(Ordering::Acquire),
+        }
+    }
+}
+
 /// Counters and limits shared by the path, the clients and the `alerts`
 /// thread.
 #[derive(Debug, Default)]
 struct Shared {
+    delivery: Delivery,
+    unavailable: bool,
     raised: AtomicU64,
     merged: AtomicU64,
     dedupe_evicted: AtomicU64,
@@ -956,6 +1134,8 @@ struct Reply {
     wake: Option<Arc<Hub>>,
     queued_read: Option<Arc<Shared>>,
     _finish: Option<Arc<FinishSlot>>,
+    // A synchronous timeout does not cancel the queued store operation.
+    manual_guard: Option<Arc<File>>,
 }
 
 impl Drop for Reply {
@@ -1155,6 +1335,7 @@ impl AlertPath {
                         if !self.submit(request, bytes) {
                             self.alerter.forget(key);
                             bump(&self.shared.store_refused);
+                            self.shared.delivery.failure(1);
                         }
                     }
                     None => {
@@ -1162,12 +1343,14 @@ impl AlertPath {
                             self.alerter.abandon(ticket);
                         }
                         bump(&self.shared.unstamped);
+                        self.shared.delivery.failure(1);
                     }
                 }
             }
             AlertOutcome::Update(update) => {
                 if !self.submit(Request::Update(update), 0) {
                     bump(&self.shared.update_refused);
+                    self.shared.delivery.failure(1);
                 }
             }
             AlertOutcome::Merged => {}
@@ -1366,13 +1549,31 @@ impl AlertPath {
 
 /// Without a store, keep only aggregate activity. The main thread drains
 /// these counters so logging never holds up the consumer.
-#[derive(Default)]
 pub(crate) struct LocalActivity {
     matches: AtomicU64,
     exhausted: AtomicU64,
+    pub(crate) stats: AlertStats,
 }
 
 impl LocalActivity {
+    fn new() -> Self {
+        let shared = Arc::new(Shared {
+            unavailable: true,
+            ..Shared::default()
+        });
+        shared.delivery.failure(0);
+        Self {
+            matches: AtomicU64::default(),
+            exhausted: AtomicU64::default(),
+            stats: AlertStats { shared },
+        }
+    }
+
+    fn missed(&self, n: u64) {
+        self.matches.fetch_add(n, Ordering::Relaxed);
+        self.stats.shared.delivery.failure(n);
+    }
+
     fn take(&self) -> Option<(u64, u64)> {
         let matches = self.matches.swap(0, Ordering::Relaxed);
         let exhausted = self.exhausted.swap(0, Ordering::Relaxed);
@@ -1381,8 +1582,8 @@ impl LocalActivity {
 
     pub(crate) fn report(&self) {
         if let Some((matches, exhausted)) = self.take() {
-            log::warn!(
-                "alert store unavailable: {matches} rule matches without allowlist checks, \
+            log::info!(
+                "alert activity: {matches} rule matches without allowlist checks, \
                  {exhausted} events exhausted the work or sequence state budget; no alerts stored"
             );
         }
@@ -1411,15 +1612,15 @@ impl LiveRules {
         path: Option<AlertPath>,
         scans: Arc<Inbox>,
     ) -> (Self, Option<Arc<LocalActivity>>) {
-        let output = path.ok_or_else(Arc::default);
+        let output = path.ok_or_else(|| Arc::new(LocalActivity::new()));
         let local = output.as_ref().err().cloned();
-        let (exec_stats, live_stats) = output.as_ref().map_or_else(
-            |_| (Arc::default(), Arc::default()),
-            |path| {
-                let shared = &path.shared;
-                (Arc::clone(&shared.exec_ioc), Arc::clone(&shared.live))
-            },
-        );
+        let shared = match &output {
+            Ok(path) => &path.shared,
+            Err(local) => &local.stats.shared,
+        };
+        let _ = shared.delivery.scans.set(Arc::clone(&scans));
+        let exec_stats = Arc::clone(&shared.exec_ioc);
+        let live_stats = Arc::clone(&shared.live);
         let exec = ExecIoc::start(Arc::clone(&state), crate::probe::proc_root(), exec_stats);
         let live = live::Live::start(Arc::clone(&state), live_stats);
         (
@@ -1446,15 +1647,15 @@ impl LiveRules {
         let findings = self.scans.drain();
         match &mut self.output {
             Ok(path) => {
+                path.shared.delivery.observe_scans();
                 for finding in &findings {
                     path.scan_finding(finding, |alert| stamper.stamp(alert));
                 }
             }
             Err(local) => {
+                local.stats.shared.delivery.observe_scans();
                 if !findings.is_empty() {
-                    local
-                        .matches
-                        .fetch_add(findings.len() as u64, Ordering::Relaxed);
+                    local.missed(findings.len() as u64);
                 }
             }
         }
@@ -1541,7 +1742,7 @@ impl LiveRules {
             let digest = self.sequence_digest(earlier, last);
             let path = match &mut self.output {
                 Ok(path) => path,
-                Err(local) => return bump(&local.matches),
+                Err(local) => return local.missed(1),
             };
             let outcome = path.alerter().rule_match(&RuleMatch {
                 context: Context {
@@ -1583,10 +1784,14 @@ impl LiveRules {
                 Ok(path) => path.exec_finding(checked, rules.ioc(), |alert| stamper.stamp(alert)),
                 Err(local) => {
                     if rules.ioc().lookup_sha256(&checked.digest).is_some() {
-                        bump(&local.matches);
+                        local.missed(1);
                     }
                 }
             }
+        }
+        // Both output paths looked up every verified digest in this publication.
+        if rules.ioc().sha256_len() != 0 {
+            detector_success(&rules, &[CheckScope::IocSha256, CheckScope::ExecIocChecks]);
         }
     }
 
@@ -1607,11 +1812,12 @@ impl LiveRules {
                 };
                 path.handle(outcome, cited, |alert| stamper.stamp(alert));
             }
-            Err(local) => bump(&local.matches),
+            Err(local) => local.missed(1),
         }
     }
 
     fn raise_live(&mut self, items: Vec<live::ResultItem>, stamper: &mut EventStamper) {
+        let mut last_ioc = None;
         for item in items {
             let rules = self.state.rules();
             let event = &item.event;
@@ -1619,9 +1825,8 @@ impl LiveRules {
             let file_id = Some(item.file_id);
             let mut matched = false;
             // Exec IOC matches were already handled when the hash arrived.
-            if item.check_ioc
-                && let Some(hit) = rules.ioc().lookup_sha256(&item.digest)
-            {
+            let check_ioc = item.check_ioc && rules.ioc().sha256_len() != 0;
+            if check_ioc && let Some(hit) = rules.ioc().lookup_sha256(&item.digest) {
                 matched = true;
                 self.live_match(event, stamper, |alerter| {
                     alerter.known_bad(&KnownBad {
@@ -1655,6 +1860,13 @@ impl LiveRules {
                     alerter.integrity(event, &item.path, item.file_id, previous, item.digest)
                 });
             }
+            if check_ioc {
+                last_ioc = Some(rules);
+            }
+        }
+        // A reload can split this drain. Only date the last actual lookup.
+        if let Some(rules) = last_ioc {
+            detector_success(&rules, &[CheckScope::IocSha256, CheckScope::LiveFileChecks]);
         }
     }
 }
@@ -1692,8 +1904,24 @@ impl Consumer for LiveRules {
             _ => Ok(None),
         };
         let exhausted = sequences.is_err() || matches.is_err() || held.is_err();
+        let mut checked_at = None;
         if exhausted || lost {
             self.evaluation_loss(flags, exhausted);
+        } else if let (Ok(single), Ok(sequence)) = (&matches, &sequences)
+            && (single.evaluated() || sequence.evaluated())
+        {
+            let at = detector_success(&rules, &[CheckScope::BehaviorRules]);
+            if single.ip_checked() || sequence.ip_checked() {
+                rules.record_success(CheckScope::IocIp, at);
+            }
+            checked_at = Some(at);
+        }
+        // A verified lookup can finish without a rule or a new store batch.
+        if seen == Seen::Known
+            && let Ok(path) = &self.output
+        {
+            let at = checked_at.unwrap_or_else(boot_ns);
+            path.shared.first_seen.checked(at);
         }
         if let Ok(hits) = &sequences {
             self.sequence_hits(hits, stamper);
@@ -1705,7 +1933,7 @@ impl Consumer for LiveRules {
             Err(local) => {
                 let count = matches.iter().len();
                 if count != 0 {
-                    local.matches.fetch_add(count as u64, Ordering::Relaxed);
+                    local.missed(count as u64);
                 }
                 return;
             }
@@ -1751,6 +1979,9 @@ impl Consumer for LiveRules {
     }
 
     fn finish(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) {
+        // Seal admission before the last drain. A producer still finishing
+        // a file must report a dropped finding, not a queued one.
+        self.scans.close();
         self.raise_scans(stamper);
         let checks = self.exec.finish();
         let items = self.live.drain();
@@ -1783,6 +2014,7 @@ pub struct AlertClient {
     requests: SyncSender<Request>,
     shared: Arc<Shared>,
     wake: Option<Arc<Hub>>,
+    manual_guard: Option<Arc<File>>,
 }
 
 impl fmt::Debug for AlertClient {
@@ -1792,6 +2024,14 @@ impl fmt::Debug for AlertClient {
 }
 
 impl AlertClient {
+    /// A per-operation handle. Its queued replies share the same flock.
+    pub(crate) fn with_manual_guard(&self, guard: File) -> Self {
+        Self {
+            manual_guard: Some(Arc::new(guard)),
+            ..self.clone()
+        }
+    }
+
     /// Submits `request` without waiting. On `Ok`, the answer arrives in
     /// the [`Pending`] and the hub's waker fires; on `Err` nothing was
     /// queued.
@@ -1841,6 +2081,7 @@ impl AlertClient {
             wake: self.wake.clone(),
             queued_read: finish.is_none().then(|| Arc::clone(shared)),
             _finish: finish,
+            manual_guard: self.manual_guard.clone(),
         };
         match self.requests.try_send(Request::Client(request, reply)) {
             Ok(()) => {
@@ -1865,14 +2106,60 @@ pub struct AlertStats {
 }
 
 impl AlertStats {
+    pub(crate) fn successes(&self, times: &mut syte_common::CheckTimes) {
+        times.include(&self.shared.first_seen.successes);
+    }
+
+    /// Whether this run opened a store, independent of write success.
+    pub fn available(&self) -> bool {
+        !self.shared.unavailable
+    }
+
+    /// Live evidence for this run, even if SQLite did not open. Omit a
+    /// racing sample rather than inventing an episode or a recovery.
+    pub fn status_delivery(&self) -> Option<DeliveryHealth> {
+        let delivery = &self.shared.delivery;
+        let generation = delivery.begin_sample()?;
+        delivery.finish_sample(generation, self.delivery())
+    }
+
+    fn delivery(&self) -> DeliveryHealth {
+        self.shared.delivery.snapshot()
+    }
+
+    /// A timed-out consumer may still drain concurrently. Only findings
+    /// this drain takes were abandoned; refusals are counted separately.
+    pub(crate) fn abandon_scans(&self) {
+        let delivery = &self.shared.delivery;
+        if let Some(inbox) = delivery.scans.get() {
+            inbox.close();
+            let abandoned = inbox.drain().len();
+            if abandoned != 0 {
+                delivery.failure(abandoned as u64);
+            }
+        }
+    }
+
+    pub(crate) fn report_delivery(&self) {
+        self.shared.delivery.observe_scans();
+        // The daemon reports an unavailable store at startup, before the
+        // local match counters exist. That episode lasts until restart.
+        if self.available() {
+            self.shared.delivery.report();
+        }
+    }
+
     /// Whether the `alerts` thread panicked.
     pub fn failed(&self) -> bool {
-        self.shared.failed.load(Ordering::Relaxed)
+        self.shared.failed.load(Ordering::Acquire)
     }
 
     /// The counters of the `status` response, named `alerts.*`: the dedupe
     /// counters, then what happened to writes and client requests.
     pub fn counters(&self) -> Vec<Counter> {
+        if !self.available() {
+            return Vec::new();
+        }
         let s = &self.shared;
         let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
         [
@@ -1972,7 +2259,7 @@ pub fn status_counters(stats: Option<&AlertStats>) -> Vec<Counter> {
         .ok()
         .map(|name| Counter {
             name,
-            value: u64::from(stats.is_some()),
+            value: u64::from(stats.is_some_and(AlertStats::available)),
         });
     available
         .into_iter()
@@ -1983,12 +2270,85 @@ pub fn status_counters(stats: Option<&AlertStats>) -> Vec<Counter> {
 /// Only a delivered intent can be waiting for an executor. Once its
 /// outcome is known, only the identical audit update can be retried.
 enum ManualFlight {
-    Awaiting(u64),
+    Awaiting(u64, Option<Arc<File>>),
     Unresolved {
         seq: u64,
         outcome: syte_common::ActionOutcome,
         retry_at: Instant,
+        _guard: Option<Arc<File>>,
     },
+}
+
+/// Only transient database errors. In particular, a read-only handle, a
+/// configured capacity refusal, bad evidence and a missing key cannot be
+/// repaired by repeating the same operation on the same connection.
+fn retryable(error: &syte_store::Error) -> bool {
+    match error {
+        syte_store::Error::Database(error) => error.sqlite_error().is_some_and(|code| {
+            // SQLite primary codes BUSY, LOCKED, IOERR and FULL.
+            matches!(code.extended_code.get() & 0xff, 5 | 6 | 10 | 13)
+        }),
+        syte_store::Error::Io { source, .. } => matches!(
+            source.kind(),
+            io::ErrorKind::Interrupted
+                | io::ErrorKind::WouldBlock
+                | io::ErrorKind::TimedOut
+                | io::ErrorKind::StorageFull
+        ),
+        _ => false,
+    }
+}
+
+fn within_retry_budget(bytes: usize, age: Duration) -> bool {
+    bytes <= RETRY_BYTES_MAX && age < RETRY_AGE
+}
+
+/// Retry only the transaction, never a request, publication, incident or
+/// response action. An insert has a unique key and an update is monotonic.
+/// Keep the original channel position and bytes until the final outcome.
+/// The retry window limits starts, not the duration of a database call.
+fn retry_write<T>(
+    shared: &Shared,
+    failures: &AtomicU64,
+    bytes: usize,
+    mut write: impl FnMut() -> syte_store::Result<T>,
+) -> syte_store::Result<(T, u64)> {
+    let start = boot_ns();
+    let allowed = || {
+        let age = Duration::from_nanos(boot_ns().saturating_sub(start));
+        within_retry_budget(bytes, age) && !shared.stopping.load(Ordering::Acquire)
+    };
+    let delivery = &shared.delivery;
+    let mut retries = 0;
+    loop {
+        let generation = delivery.before_write();
+        let error = match write() {
+            Ok(done) => return Ok((done, generation)),
+            Err(error) => error,
+        };
+        bump(failures);
+        if retries < RETRY_MAX && retryable(&error) && allowed() {
+            delivery.failure(0);
+            delivery.report();
+            thread::sleep(RETRY_DELAY);
+            if allowed() {
+                retries += 1;
+                delivery.retries.fetch_add(1, Ordering::Release);
+                continue;
+            }
+        }
+        delivery.failure(1);
+        return Err(error);
+    }
+}
+
+// Apart from the fixed record, the only allocation is a close reason
+// from the tracker's closed vocabulary (at most eight bytes).
+struct PendingIncident {
+    record: IncidentRecord,
+    alert: Option<EventKey>,
+    queued_ns: u64,
+    attempts: usize,
 }
 
 /// The `alerts` thread's state. `store` is declared before `_claim`, so
@@ -1998,8 +2358,6 @@ struct Worker {
     _claim: Claim,
     forget: SyncSender<EventKey>,
     shared: Arc<Shared>,
-    /// Whether the last write failed (logging only).
-    failing: bool,
     /// Whether the last first-seen batch failed (logging only).
     first_seen_failing: bool,
     /// The hub of the `alerts.tail` subscribers, from the first
@@ -2023,7 +2381,7 @@ struct Worker {
     incidents_failing: bool,
     /// Incident changes not written yet, oldest first, at most
     /// [`INCIDENT_RETRY_MAX`].
-    incidents_retry: VecDeque<(IncidentRecord, Option<EventKey>)>,
+    incidents_retry: VecDeque<PendingIncident>,
     /// When to run [`Worker::expire_incidents`] next; `None` while no
     /// incident is open and no write waits.
     incidents_at: Option<Instant>,
@@ -2052,7 +2410,7 @@ impl Worker {
                 bytes,
             } => {
                 release(&self.shared.writes_queued, 1);
-                self.store(&alert, &cited, then);
+                self.store(&alert, &cited, then, bytes);
                 drop((alert, cited));
                 release(&self.shared.write_bytes, bytes);
             }
@@ -2068,7 +2426,7 @@ impl Worker {
             Request::Client(request, mut reply) => {
                 reply.dequeue();
                 let intent = request.manual_intent();
-                let answer = self.answer(request, reply.wake.as_ref());
+                let answer = self.answer(request, &reply);
                 let pending = match &answer {
                     ClientAnswer::ManualRecord(Ok(seq)) if intent => Some(*seq),
                     _ => None,
@@ -2086,65 +2444,97 @@ impl Worker {
         }
     }
 
-    fn store(&mut self, alert: &Event, cited: &[Event], then: Option<AlertUpdate>) {
+    fn store(&mut self, alert: &Event, cited: &[Event], then: Option<AlertUpdate>, bytes: usize) {
         let key = alert.key();
-        match self.store.store_alert(alert, cited) {
-            Ok(_) => {
-                bump(&self.shared.stored);
-                self.succeeded();
-                self.publish(key);
-                let changes = self.incidents.raised(alert);
-                self.group(changes);
-                if let Some(update) = then {
-                    self.update(update);
-                }
-            }
-            Err(e) => {
-                bump(&self.shared.store_failed);
-                self.failed("storing", key, &e);
-            }
+        let s = &self.shared;
+        let result = retry_write(s, &s.store_failed, bytes, || {
+            self.store
+                .store_alert_bounded(alert, cited, self.retention.max_bytes)
+        });
+        let generation = match result {
+            Ok((_, generation)) => generation,
+            Err(error) => return self.write_failed(key, &error, false),
+        };
+        bump(&s.stored);
+        self.publish(key);
+        let changes = self.incidents.raised(alert);
+        self.group(changes);
+        self.shared.delivery.committed(generation);
+        if let Some(update) = then {
+            self.update(update);
         }
     }
 
     fn update(&mut self, update: AlertUpdate) {
-        match self
-            .store
-            .update_alert(update.alert, update.count, update.last_seen)
-        {
-            Ok(Some(_)) => {
-                bump(&self.shared.updated);
-                self.succeeded();
+        let max_bytes = self.retention.max_bytes;
+        self.update_with(update, |store| {
+            store.update_alert_bounded(update.alert, update.count, update.last_seen, max_bytes)
+        });
+    }
+
+    fn update_with(
+        &mut self,
+        update: AlertUpdate,
+        mut write: impl FnMut(&mut Store) -> syte_store::Result<Option<syte_store::AlertChange>>,
+    ) {
+        let s = &self.shared;
+        let result = retry_write(s, &s.update_failed, size_of::<AlertUpdate>(), || {
+            write(&mut self.store)
+        });
+        match result {
+            Ok((Some(_), generation)) => {
+                bump(&s.updated);
                 self.publish(update.alert);
                 let changes = self.incidents.repeated(&update);
                 self.group(changes);
+                self.shared.delivery.committed(generation);
             }
-            Ok(None) => bump(&self.shared.update_stale),
-            Err(e) => {
-                bump(&self.shared.update_failed);
-                self.failed("updating", update.alert, &e);
-            }
+            Ok((None, _)) => bump(&s.update_stale),
+            Err(error) => self.write_failed(update.alert, &error, true),
+        }
+    }
+
+    fn write_failed(&mut self, key: EventKey, error: &syte_store::Error, update: bool) {
+        let delivery = &self.shared.delivery;
+        let capacity = matches!(error, syte_store::Error::Capacity);
+        if capacity && !delivery.pressure.swap(true, Ordering::AcqRel) {
+            // Reclaim acknowledged rows for a future write, at most once
+            // per pressure episode. Never loop on a pinned store.
+            self.prune_at = Some(Instant::now());
+        }
+        delivery.report();
+        if update && !matches!(error, syte_store::Error::NotFound(_)) {
+            // A failed repeat is not evidence that the original is gone.
+            // Keep its key so the next repeat supplies the cumulative count.
+            return;
+        }
+        if self.forget.try_send(key).is_err() {
+            bump(&self.shared.forget_lost);
+            self.shared.delivery.failure(1);
         }
     }
 
     fn record_first_seen(&mut self, batch: Batch) {
         match batch.record(&mut self.store) {
-            Ok(()) if self.first_seen_failing => {
-                log::info!("alert store: first-seen writes succeed again");
-                self.first_seen_failing = false;
+            Ok(true) => {
+                self.shared.first_seen.checked(boot_ns());
+                if self.first_seen_failing {
+                    log::info!("alert store: first-seen writes succeed again");
+                    self.first_seen_failing = false;
+                }
             }
-            Ok(()) => {}
-            Err(e) if !self.first_seen_failing => {
-                log::error!(
-                    "alert store: recording first-seen executables failed: {e}; \
-                     further failures are counted until a write succeeds"
-                );
-                self.first_seen_failing = true;
+            Ok(false) => {}
+            Err(e) => {
+                self.shared.delivery.failure(0);
+                if !self.first_seen_failing {
+                    log::debug!("alert store: recording first-seen executables failed: {e}");
+                    self.first_seen_failing = true;
+                }
             }
-            Err(_) => {}
         }
     }
 
-    fn answer(&mut self, request: ClientRequest, hub: Option<&Arc<Hub>>) -> ClientAnswer {
+    fn answer(&mut self, request: ClientRequest, reply: &Reply) -> ClientAnswer {
         match request {
             ClientRequest::List {
                 after,
@@ -2179,7 +2569,9 @@ impl Worker {
             ClientRequest::ManualReceipt(seq) => {
                 ClientAnswer::ManualReceipt(self.store.manual_receipt(seq))
             }
-            ClientRequest::ManualRecord { log, expected } => self.record_manual(&log, expected),
+            ClientRequest::ManualRecord { log, expected } => {
+                self.record_manual(&log, expected, reply.manual_guard.clone())
+            }
             ClientRequest::ManualFinish { seq, outcome } => {
                 ClientAnswer::ManualFinish(self.finish_manual(seq, &outcome))
             }
@@ -2204,7 +2596,9 @@ impl Worker {
                 }
                 Err(e) => ClientAnswer::Acknowledge(self.acknowledged(alert, Err(e))),
             },
-            ClientRequest::Subscribe(id) => ClientAnswer::Subscribe(self.subscribe(id, hub)),
+            ClientRequest::Subscribe(id) => {
+                ClientAnswer::Subscribe(self.subscribe(id, reply.wake.as_ref()))
+            }
             ClientRequest::Incidents { after, limit } => {
                 ClientAnswer::Incidents(self.store.list_incident_changes(after, limit))
             }
@@ -2334,14 +2728,14 @@ impl Worker {
         seq: u64,
         outcome: &syte_common::ActionOutcome,
     ) -> syte_store::Result<()> {
-        match self.manual {
-            Some(ManualFlight::Awaiting(owner)) if owner == seq => {}
+        let guard = match &self.manual {
+            Some(ManualFlight::Awaiting(owner, guard)) if *owner == seq => guard,
             None if !self.shared.stopping.load(Ordering::Acquire) => {
                 // Idle idempotent replay cannot create a new outstanding intent.
                 return retry_finish(|| self.store.finish_manual(seq, outcome));
             }
             _ => return Err(syte_store::Error::Malformed("action_audit.manual")),
-        }
+        };
         let result = retry_finish(|| self.store.finish_manual(seq, outcome));
         if let Err(e) = &result {
             self.shared.unresolved.store(true, Ordering::Release);
@@ -2349,6 +2743,7 @@ impl Worker {
                 seq,
                 outcome: outcome.clone(),
                 retry_at: Instant::now() + FINISH_RETRY,
+                _guard: guard.clone(),
             });
             log::error!("manual audit {seq}: finalization failed: {e}; further intents disabled");
         } else {
@@ -2363,6 +2758,7 @@ impl Worker {
             seq,
             outcome,
             retry_at,
+            ..
         }) = &mut self.manual
         else {
             return;
@@ -2382,6 +2778,7 @@ impl Worker {
         &mut self,
         log: &syte_store::ManualLog,
         expected: Option<u64>,
+        guard: Option<Arc<File>>,
     ) -> ClientAnswer {
         use syte_common::ManualAction;
 
@@ -2422,7 +2819,7 @@ impl Worker {
         let recorded = self.store.record_manual(log);
         if log.outcome.is_none() {
             let owner = recorded.as_ref().ok().copied();
-            self.manual = owner.map(ManualFlight::Awaiting);
+            self.manual = owner.map(|seq| ManualFlight::Awaiting(seq, guard));
             self.shared
                 .finish
                 .store(owner.unwrap_or(0), Ordering::Release);
@@ -2495,7 +2892,15 @@ impl Worker {
         } else {
             bump(&self.shared.publish_failed);
         }
+        let lost = &hub.counters().alerts_lost;
+        let before = lost.load(Ordering::Relaxed);
         hub.publish_alert(body.as_ref());
+        // This worker alone publishes. An encoding failure already counts
+        // against each subscriber, so do not count the same loss twice.
+        let dropped = lost.load(Ordering::Relaxed).saturating_sub(before);
+        if dropped != 0 || body.is_none() {
+            self.shared.delivery.failure(dropped.max(1));
+        }
     }
 
     /// One alert's state: two reads with nothing in between, since this
@@ -2526,7 +2931,10 @@ impl Worker {
         let now = match done {
             Ok(now) => now,
             Err(syte_store::Error::NotFound(_)) => return Ok(None),
-            Err(e) => return Err(e),
+            Err(e) => {
+                self.shared.delivery.failure(0);
+                return Err(e);
+            }
         };
         let state = self.state(key);
         // Only an acknowledgement that changed the alert took a position.
@@ -2556,7 +2964,8 @@ impl Worker {
             }
             Err(e) => {
                 bump(&self.shared.allowlist_expire_failed);
-                log::error!("allowlist: removing expired entries failed: {e}");
+                self.shared.delivery.failure(0);
+                log::debug!("allowlist: removing expired entries failed: {e}");
                 false
             }
         };
@@ -2673,7 +3082,8 @@ impl Worker {
             }
             Err(e) => {
                 bump(&self.shared.incidents_restart_failed);
-                log::error!(
+                self.shared.delivery.failure(0);
+                log::debug!(
                     "incidents: recovering alerts without an incident failed: {e}; they stay \
                      without one"
                 );
@@ -2691,7 +3101,8 @@ impl Worker {
             }
             Err(e) => {
                 bump(&self.shared.incidents_restart_failed);
-                log::error!("incidents: closing those left open failed: {e}; they stay open");
+                self.shared.delivery.failure(0);
+                log::debug!("incidents: closing those left open failed: {e}; they stay open");
             }
         }
     }
@@ -2708,15 +3119,30 @@ impl Worker {
     /// Queues the tracker's changes behind those waiting, writes them in
     /// order, reports the counters and plans the next expiry run.
     fn group(&mut self, changes: Vec<IncidentChange>) {
+        let queued_ns = (self.clock)().0.as_nanos();
+        let mut blocked = false;
         for change in &changes {
+            // One raise can close every open incident and add a link. Drain
+            // before eviction, but stop at the first retryable failure.
+            if !blocked && self.incidents_retry.len() == INCIDENT_RETRY_MAX {
+                self.write_incidents();
+                blocked = !self.incidents_retry.is_empty();
+            }
             if self.incidents_retry.len() == INCIDENT_RETRY_MAX {
                 self.incidents_retry.pop_front();
                 bump(&self.shared.incidents_record_lost);
+                self.shared.delivery.failure(1);
             }
-            self.incidents_retry
-                .push_back((incident_record(&change.incident), change.alert));
+            self.incidents_retry.push_back(PendingIncident {
+                record: incident_record(&change.incident),
+                alert: change.alert,
+                queued_ns,
+                attempts: 0,
+            });
         }
-        self.write_incidents();
+        if !blocked {
+            self.write_incidents();
+        }
         let IncidentCounters {
             opened,
             joined,
@@ -2741,37 +3167,39 @@ impl Worker {
     /// rest wait for the next change or check. A change whose alert is gone
     /// can never be written and is dropped.
     fn write_incidents(&mut self) {
-        while let Some((record, alert)) = self.incidents_retry.front() {
-            match self.store.record_incident(record, *alert) {
-                Ok(_) => {
-                    bump(&self.shared.incidents_recorded);
-                    if self.incidents_failing {
-                        log::info!("incidents: writes succeed again");
-                        self.incidents_failing = false;
-                    }
-                }
-                Err(syte_store::Error::NotFound(key)) => {
-                    bump(&self.shared.incidents_record_lost);
-                    log::warn!(
-                        "incidents: alert {key} of incident {} is gone; its link is dropped",
-                        record.id
-                    );
+        let s = &self.shared;
+        while let Some(change) = self.incidents_retry.front_mut() {
+            let now = (self.clock)().0.as_nanos();
+            let age = Duration::from_nanos(now.saturating_sub(change.queued_ns));
+            if age >= INCIDENT_RETRY_AGE || change.attempts > INCIDENT_RETRY_MAX {
+                bump(&s.incidents_record_lost);
+                s.delivery.failure(1);
+                self.incidents_retry.pop_front();
+                continue;
+            }
+            if change.attempts > 0 {
+                s.delivery.retries.fetch_add(1, Ordering::Release);
+            }
+            change.attempts += 1;
+            match self.store.record_incident(&change.record, change.alert) {
+                Ok(_) => bump(&s.incidents_recorded),
+                Err(syte_store::Error::NotFound(_)) => {
+                    bump(&s.incidents_record_lost);
+                    s.delivery.failure(1);
                 }
                 Err(e) => {
-                    bump(&self.shared.incidents_record_failed);
+                    bump(&s.incidents_record_failed);
+                    s.delivery.failure(0);
                     if !self.incidents_failing {
-                        log::error!(
-                            "incidents: recording incident {} failed: {e}; it is retried \
-                             and further failures are counted until a write succeeds",
-                            record.id
-                        );
+                        log::debug!("incidents: recording failed: {e}; retry pending");
                         self.incidents_failing = true;
                     }
-                    break;
+                    return;
                 }
             }
             self.incidents_retry.pop_front();
         }
+        self.incidents_failing = false;
     }
 
     /// The last try for incident changes still waiting when the thread
@@ -2785,29 +3213,35 @@ impl Worker {
         let lost = self.incidents_retry.len();
         if lost > 0 {
             self.incidents_retry.clear();
+            let lost = u64::try_from(lost).unwrap_or(u64::MAX);
             self.shared
                 .incidents_record_lost
-                .fetch_add(u64::try_from(lost).unwrap_or(u64::MAX), Ordering::Relaxed);
-            log::error!(
+                .fetch_add(lost, Ordering::Relaxed);
+            self.shared.delivery.failure(lost);
+            log::debug!(
                 "incidents: {lost} incident changes were not written before the stop; \
                  the next start recovers their alerts"
             );
         }
     }
 
-    /// One prune run; the next follows at once while there is more to do,
-    /// else after [`PRUNE_INTERVAL`] (module docs, retention).
+    /// One bounded batch. Even when more work remains, yield to requests
+    /// and avoid a tight loop on an idle, over-budget store.
     fn prune(&mut self) {
         let now = (self.clock)().1;
-        let more = match self.store.prune(&self.retention, now, PRUNE_BATCH) {
+        let more = match self
+            .store
+            .prune_acknowledged(&self.retention, now, PRUNE_BATCH)
+        {
             Ok(done) => {
                 self.pruned(&done);
                 done.more
             }
             Err(e) => {
                 bump(&self.shared.prune_failed);
+                self.shared.delivery.failure(0);
                 if !self.prune_failing {
-                    log::error!(
+                    log::debug!(
                         "alert store: pruning failed: {e}; it is retried and further failures \
                          are counted until a run succeeds"
                     );
@@ -2816,7 +3250,11 @@ impl Worker {
                 false
             }
         };
-        let wait = if more { Duration::ZERO } else { PRUNE_INTERVAL };
+        let wait = if more {
+            Duration::from_millis(100)
+        } else {
+            PRUNE_INTERVAL
+        };
         self.prune_at = Some(Instant::now() + wait);
     }
 
@@ -2835,37 +3273,23 @@ impl Worker {
             log::info!("alert store: pruning succeeds again");
             self.prune_failing = false;
         }
-        if done.capped > 0 {
-            if !self.capping {
-                log::warn!(
-                    "alert store: above its size cap of {} bytes; the least recently changed \
-                     alerts are removed, acknowledged ones first",
-                    self.retention.max_bytes
-                );
-            }
+        let over_budget = done.bytes > self.retention.max_bytes;
+        if over_budget {
+            s.delivery.publish(|| {
+                s.delivery.over_budget.store(true, Ordering::Release);
+                s.delivery.record_failure(0);
+            });
+        } else {
+            s.delivery.over_budget.store(false, Ordering::Release);
+        }
+        if done.capped > 0 && !self.capping {
+            log::info!(
+                "alert store: reclaiming acknowledged alerts at the size cap of {} bytes",
+                self.retention.max_bytes
+            );
             s.cap_health.raise();
         }
         self.capping = done.capped > 0;
-    }
-
-    fn failed(&mut self, what: &str, key: EventKey, error: &syte_store::Error) {
-        if !self.failing {
-            log::error!(
-                "alert store: {what} alert {key} failed: {error}; \
-                 further failures are counted until a write succeeds"
-            );
-            self.failing = true;
-        }
-        if let Err(TrySendError::Full(_)) = self.forget.try_send(key) {
-            bump(&self.shared.forget_lost);
-        }
-    }
-
-    fn succeeded(&mut self) {
-        if self.failing {
-            log::info!("alert store: writes succeed again");
-            self.failing = false;
-        }
     }
 }
 
@@ -2990,7 +3414,7 @@ fn serve(mut worker: Worker, requests: Receiver<Request>) {
         match requests.try_recv() {
             Ok(request) => worker.run(request),
             Err(TryRecvError::Empty) => {
-                let Some(ManualFlight::Awaiting(_)) = worker.manual else {
+                let Some(ManualFlight::Awaiting(..)) = worker.manual else {
                     break;
                 };
                 let Some(end) = deadline else {
@@ -3011,7 +3435,7 @@ fn serve(mut worker: Worker, requests: Receiver<Request>) {
         let _ = worker.sweep_preexec(Instant::now());
     }
     match worker.manual {
-        Some(ManualFlight::Awaiting(seq)) => {
+        Some(ManualFlight::Awaiting(seq, _)) => {
             log::error!("manual audit {seq}: no outcome received before shutdown");
         }
         Some(ManualFlight::Unresolved { seq, .. }) => {
@@ -3023,6 +3447,7 @@ fn serve(mut worker: Worker, requests: Receiver<Request>) {
     // client, but it cannot leave the writer waiting for another finish.
     worker.shared.finish.store(0, Ordering::Release);
     worker.finish_incidents();
+    worker.shared.delivery.report();
 }
 
 /// The running `alerts` thread.
@@ -3057,7 +3482,6 @@ impl AlertService {
             _claim: claim,
             forget,
             shared: Arc::clone(&shared),
-            failing: false,
             first_seen_failing: false,
             feed: None,
             manual_allowlist: None,
@@ -3094,7 +3518,8 @@ impl AlertService {
                         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
                         .unwrap_or("panic without a message");
                     log::error!("alerts thread panicked: {message}; alerts are no longer stored");
-                    on_panic.failed.store(true, Ordering::Relaxed);
+                    on_panic.delivery.failure(0);
+                    on_panic.failed.store(true, Ordering::Release);
                 }
             })
             .map_err(StartError::Thread)?;
@@ -3118,6 +3543,7 @@ impl AlertService {
             requests: self.requests.clone(),
             shared: Arc::clone(&self.shared),
             wake,
+            manual_guard: None,
         }
     }
 
