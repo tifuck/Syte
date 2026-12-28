@@ -5,7 +5,7 @@ The default GDK backend selects Wayland or X11. The WebKit view gets initial
 keyboard focus; the document owns semantic controls, labels and tab order.
 The window neither starts nor stops the agent. See [ADR-0021](../../docs/decisions/0021-linux-desktop-runtime.md).
 
-This guide describes the unreleased client in the pack v11 source tree.
+This guide describes the 0.1.6 client in the pack v12 source tree.
 The `v0.1.5` tag uses pack v10. Use matching client and CLI builds.
 
 The bundled app is read-only. Use the Groups sidebar for Overview (Atlas),

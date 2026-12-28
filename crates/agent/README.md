@@ -159,7 +159,7 @@ bounded retries counts in `alerts.incidents_record_lost` but does not undo
 the alert. Failed allowlist expiry retries after 60 s; expired entries
 never suppress (the engine checks the alert's wall time).
 
-In this unreleased source, the restart-only `[store]` limits govern
+In 0.1.6, the restart-only `[store]` limits govern
 [retention and admission](../store/README.md#retention). Only acknowledged
 alerts can be removed. A new alert or repeat must leave 64 KiB of headroom
 for acknowledgements. If bounded reclamation cannot make it fit, the write
@@ -264,7 +264,7 @@ refused, 4 startup error (including another agent on the socket);
 For the [disposable guest validation](../../tests/integration/README.md#live-alertsh),
 check `syte-ctl --socket "$sock" status` against the guest's
 `control.socket_path`. The service can report ready without a sensor,
-pack or store. With the matching unreleased CLI and agent, `health ok`
+pack or store. With the matching 0.1.6 CLI and agent, `health ok`
 requires live **core** checks, including TCP, system watches, detectors,
 workers and verified alert delivery. Read each `state` and `reason`;
 optional gaps can remain. Missing coverage on older agents is unknown,
@@ -721,7 +721,7 @@ Check `ctl status` under `sensor.file.`:
 
 ## Optional monitors
 
-**For builds from this source only.** Omit all four keys below on v0.1.5:
+**For the 0.1.6 preview.** Omit all four keys below on v0.1.5:
 its `agent.toml` parser rejects them as unknown even when set to `false`.
 
 Edit the existing `[agent]` section in `/etc/syte/agent.toml`. These are the

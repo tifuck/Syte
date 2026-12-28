@@ -60,7 +60,7 @@ def usage(pid):
 
 
 @contextmanager
-def daemon(version=11):
+def daemon(version=12):
     with tempfile.TemporaryDirectory(dir=os.getcwd()) as state, open('daemon.log', 'w') as log:
         Path('agent.toml').write_text(f'''[agent]
 state_dir = "{state}"
@@ -261,7 +261,7 @@ def pad_pack():
         name = f'fim/pad{i}.yaml'
         (PACK.parent / name).write_bytes(pad)
         extra += f'{sha} {len(pad)} {name}\n'
-    text = PACK.read_text().replace('#version: 11', '#version: 12')
+    text = PACK.read_text().replace('#version: 12', '#version: 13')
     first = next(line for line in text.splitlines() if line.endswith(' fim/sensitive.yaml'))
     PACK.write_text(text.replace(first, extra + first))
 
@@ -308,7 +308,7 @@ def main():
                 modes = modes[1:] + modes[:1]
     pad_pack()
     for mode in ('alone', 'refresh'):
-        with daemon(12) as pid:
+        with daemon(13) as pid:
             measure(pid, mode, 'padded', scan)
 
 

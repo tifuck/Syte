@@ -298,7 +298,7 @@ start() {
 	agent=$!
 	track "$agent"
 	wait_for ready
-	grep -F "rules loaded: pack default version 11 (manifest SHA-256 $manifest, 13 rules)" "$W/agent.log" || fail 'wrong pack'
+	grep -F "rules loaded: pack default version 12 (manifest SHA-256 $manifest, 13 rules)" "$W/agent.log" || fail 'wrong pack'
 	wait_for is sensor.file.cron_d.watched 1
 	wait_for is sensor.file.systemd_system.watched 1
 	wait_for is sensor.file.ld_so_preload.watched 1

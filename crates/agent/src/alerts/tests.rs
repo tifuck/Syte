@@ -232,7 +232,7 @@ fn live_config(tmp: &TempDir, local: &str) -> Arc<ConfigState> {
     ))
     .unwrap();
     let rules = crate::rules::load(&config, None, &passwd).unwrap();
-    assert_eq!(rules.pack().unwrap().version(), 11);
+    assert_eq!(rules.pack().unwrap().version(), 12);
     assert_eq!(
         rules
             .set()

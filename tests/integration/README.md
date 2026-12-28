@@ -14,7 +14,7 @@ those builds, images and cases, not to later source or release bundles.
 
 Match the harness, binaries, sensor and rules to one revision except for
 explicit mismatch checks. These fixtures expect the source version of the
-default [pack](../../rules/pack.manifest), v11
+default [pack](../../rules/pack.manifest), v12
 (13 experimental behavior rules, including three sequences). The `v0.1.5`
 tag has pack v10 (ten experimental behavior rules, two sequences). The agent
 version alone does not identify the pack.
@@ -60,7 +60,7 @@ sh scripts/vm-test.sh --accel kvm --check --timeout 300 debian13 \
 ```
 
 The harness verifies private copies before installing. Check the running
-object, all four process hooks, system watches, audit mode, pack v11,
+object, all four process hooks, system watches, audit mode, pack v12,
 311 IOC hashes and 67 YARA definitions (56 public). An open store alone
 leaves delivery unknown and health degraded until a verified write on this
 agent boot. Compare `scan_file` rows with the final `scan` summary and
@@ -105,8 +105,8 @@ sh scripts/vm-test.sh --accel kvm --timeout 180 debian13 "$B/syte-agent" "$B/syt
   payload markers in responses and logs. It needs the guest's initial network
   namespace. It reads the agent socket directly, not the CLI or desktop.
 - `visibility-files.py` runs in a separate network namespace. It requires
-  pack v11 (19 members, 13 behavior rules) and the literal manifest header
-  `#min_agent: 0.1.5`. Recheck this fixture whenever the minimum changes.
+  pack v12 (19 members, 13 behavior rules) and the literal manifest header
+  `#min_agent: 0.1.6`. Recheck this fixture whenever the minimum changes.
   It enables download scanning and user persistence watches, adds benign
   local digests and checks closes, moves, system and user startup evidence,
   excluded names, wrong ownership and watch expiry. User persistence
@@ -372,7 +372,7 @@ sh scripts/vm-test.sh --cache "$VM_TEST_CACHE" --accel kvm --check --pin "$IMAGE
 The guest checks the driver before execution, then the six private copies,
 archive before extraction, release manifest, payload and reference pack.
 Each start must show the installed bytes, enabled system unit, current
-invocation's embedded object and default v11 pack digests, exec, fork and
+invocation's embedded object and default v12 pack digests, exec, fork and
 exit hooks without observed loss, 13 behavior rules and a healthy store.
 Both installed binaries' loader reports are checked for GUI libraries and missing
 dependencies. Only the [existing EOF-only fixture](../scenarios/README.md) runs
@@ -481,7 +481,7 @@ B="$B" SHA="$SHA" VM_TEST_CACHE="$VM_TEST_CACHE" sh scripts/vm-live-alert.sh
 
 `vm-test.sh` transfers each file by basename as the guest login user.
 After checking hashes, the harness reconstructs the root-owned default
-pack v11 (behavior, FIM, IOC and YARA) and an empty `rules.d`. At **each**
+pack v12 (behavior, FIM, IOC and YARA) and an empty `rules.d`. At **each**
 start it checks the object and verified manifest digests, loaded rule
 count, hooks, store and loss counters. The agent and all ctl calls run as
 root. Only the scenario runs as uid/gid 65534 with supplementary groups
@@ -688,7 +688,7 @@ accepts both. No rule pack is loaded:
 ## file-alerts.sh
 
 P2.1.1: from file sensor events to stored `LNX-PERSIST-0001`,
-`LNX-PERSIST-0002` and `LNX-PERSIST-0003` alerts, with the default v11 pack.
+`LNX-PERSIST-0002` and `LNX-PERSIST-0003` alerts, with the default v12 pack.
 Changes `/etc` as guest root. Requires the disposable runner guest `testvm`,
 no existing `/etc/ld.so.preload` (including dangling symlinks), `fanotify`
 and the guest's `python3`, but no eBPF object: a release build is enough.
@@ -1062,7 +1062,7 @@ sh scripts/vm-test.sh --check --timeout 120 fedora "$B/syte-agent" "$B/syte-ctl"
 ```
 
 Both starts check the private pack copy against `PACK_SHA` and require
-pack v11, 13 behavior rules, 311 IOC hashes and 67 YARA definitions, of
+pack v12, 13 behavior rules, 311 IOC hashes and 67 YARA definitions, of
 which 56 are public. The first start must log the capability probe and the
 expected object digest and attach the process sensor. A scan of a generated,
 never-executed test file must return 13 and `alerts list` must show the stored
@@ -1125,7 +1125,7 @@ verify it independently before updating the pin. Only **inside the disposable
 guest**, it installs the distribution's Rust compiler and Make, then runs
 `core-performance.py` with the guest's Python 3.9+ standard library. The
 harness checks root, VM, BTF, object digest, pack, store and three hook
-attachments. It expects pack v11. Do not run the Python file directly.
+attachments. It expects pack v12. Do not run the Python file directly.
 
 Both `scan` and `padded` require exactly one clean `scan_file` for the
 32 MiB `zeros.sh` with IOC and YARA both `checked`, then a complete `scan`

@@ -930,8 +930,8 @@ if ! absent "$root/$config"; then
 	fi
 fi
 
-# Pin the default v11 inventory before reading its paths.
-[ "$(hash "$pack/pack.manifest")" = a4f0af1a12272b5e2ad23f5434d1d52182b60fa7dc29782cb56b8dba520a22f4 ] || die 'expected the default v11 pack'
+# Pin the default v12 inventory before reading its paths.
+[ "$(hash "$pack/pack.manifest")" = 43ca9b412da26271ac9a5c2ba7538858d7d2eff016243e973008e1dc2ef56e83 ] || die 'expected the default v12 pack'
 while read -r want bytes path; do
 	case $want in ''|'#'*) continue ;; esac
 	[ "$(stat -c %s "$pack/$path")" = "$bytes" ] && [ "$(hash "$pack/$path")" = "$want" ] || die "bad pack member: $path"

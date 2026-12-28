@@ -2,7 +2,7 @@
 
 **Linux preview, not the MVP.** The `v0.1.5` tag contains pack v10 (10
 experimental behavior rules, including two sequences). This page describes
-**unreleased source** with pack v11 (13 experimental behavior rules,
+the **0.1.6 source** with pack v12 (13 experimental behavior rules,
 including three sequences). The TCP flow history, extra system watches
 and four optional monitors below are not in `v0.1.5`. Check
 `syte-ctl rules list` for the active pack and modes.
@@ -162,7 +162,7 @@ used both opt-ins and local hashes, not defaults.
 
 ## Detect and investigate
 
-- Default pack v11 has 19 members. Its `#min_agent: 0.1.5` is a manifest
+- Default pack v12 has 19 members. Its `#min_agent: 0.1.6` is a manifest
   requirement, not evidence that the release supplies the new inputs. The
   [behavior rules](../../rules/README.md) are experimental and report only.
   A match does not prove malice. A benign VM scenario for
@@ -467,7 +467,7 @@ and restore, kills and firewall actions [remain unverified live](REMAINING.md#3-
   can merge a version-only PR or prepare a tagged draft. Signing and
   publication remain separate maintainer steps. (P6.2.1)
 - **Portable update checks.** Unprivileged worker and store tests confirmed
-  that the response lock survived delayed audit finalization and failed
+  that the manual response lock survived delayed audit finalization and failed
   reconciliation. Staged installer checks covered lock contention, missing
   backups and interruptions during copy and rollback using placeholder
   DB, WAL and SHM files. A separate store-open guard unit test used a real
@@ -475,10 +475,36 @@ and restore, kills and firewall actions [remain unverified live](REMAINING.md#3-
   A local signed mirror exercised download failures, simulated installer
   failures, receipt mismatches, legacy records and the timer’s `--auto`
   CLI output. All nine [Settings fixtures](../../tests/desktop-ui/rules-settings/README.md#saved-update-status)
-  passed at both browser widths. These checks did not activate a system
-  service, perform live response actions on a host or guest, or verify the
-  installed journal or native Settings. The [release gates](REMAINING.md#safety-and-release-gates)
-  remain open.
+  passed at both browser widths. Those tests did not exercise a live
+  service or native Settings.
+- **Installed CLI upgrades.** Three stock Debian 13 guest runs used pack
+  v11 and changed the agent binary without changing the version. Reads
+  succeeded while the lock was held. The successful upgrade kept the new
+  agent and the database copy. The other runs restored the old agent,
+  receipt and original database after `SIGTERM` to the installer or a
+  cancelled service start during activation. The cancellation was induced,
+  not a naturally occurring startup failure. In all three cases the
+  service was active after the transaction and after restart, with the
+  expected database and original `LNX-EXEC-0004`
+  citation. Delivery was unknown at both snapshots. No manual response
+  effects occurred. The runs did not test power loss or a live split
+  between the database and its WAL.
+- **Installed update diagnostics.** On Wayland, the CLI exited 1 for
+  failed manifest and archive downloads and a simulated installer error.
+  A harmless signed fixture produced that error, not a live activation
+  rollback. CLI text and JSON, the seven-field saved status, the system
+  journal and native Settings showed the
+  [fixed reasons](../architecture/UPDATES.md#public-update-status) without
+  mirror URLs, paths or free-form errors. All six displayed fields and the
+  warning matched in the same Settings document. Only the failed manifest
+  download left verification and availability false. In the other cases
+  the `0.2.0` test manifest was verified and the update was marked
+  available, not installed.
+  Settings labelled `0.1.5` as installed for both download failures and as
+  **Last observed version** for the installer failure. A staged read also
+  covered a missing receipt. The installed receipt never changed and no
+  new release was activated. See the
+  [remaining limits](REMAINING.md#safety-and-release-gates).
 - The unprivileged GTK 3 / WebKitGTK 4.1 app has ten read-only screens for
   overview, alerts, processes, network, files, quarantine, allowlist, response
   log, rules and settings. Overview and Settings share the CLI's health

@@ -1,8 +1,8 @@
 # Syte: remaining work
 
 Start with [what works today](README.md). The `v0.1.5` tag has pack v10;
-the source with pack v11 is unreleased. Close the gaps in protection status
-and alert delivery **before adding coverage**. Audit remains the default.
+the 0.1.6 source uses pack v12. Close the gaps in protection status and
+alert delivery **before adding coverage**. Audit remains the default.
 
 ## Detection handoffs
 
@@ -171,7 +171,7 @@ history or prove a user saw a notification.
   `/etc/ld.so.preload` versus a sibling. Check post-exec, write-close, rename
   and download scans with replacement, missing handles, baseline reset and a
   stalled worker. Compare
-  retained citations, CLI and desktop for all three pack v11 sequences,
+  retained citations, CLI and desktop for all three pack v12 sequences,
   including expiry, reordering, reload and pressure. Require one fixed-reason
   notification with PID for each isolated qualifying chain, none for novelty
   or replay. The [fileless guest case](../../tests/scenarios/README.md#lnx-c2-0003-t1071)
@@ -192,11 +192,13 @@ history or prove a user saw a notification.
   neither installation nor current health. Older clients, pre-existing
   records and logs may still expose details.
   Check [release prerequisites](../../scripts/README.md#optional-release).
-  For the changed pack, bump the agent first, then align `#min_agent`,
-  [bundle and installer pins](../../rules/README.md#pack-manifest) and the
-  `visibility-files.py` fixture pinned to `0.1.5` in a separate PR before
-  drafting. Recheck inventory and stock guests. The release manifest's
-  `min_agent` is a different check.
+  Recheck the [pack v12 inventory](../../rules/README.md#pack-manifest),
+  both packaging pins and stock guests before drafting. The
+  `visibility-files.py` fixture expects `#min_agent: 0.1.6`. The release
+  manifest's `min_agent` is a separate check.
+
+See the [upgrade and diagnostic checks](README.md#install-and-use-the-desktop)
+for the evidence and limits of each case.
 
 ## 2. Start live coverage and broader detection
 
