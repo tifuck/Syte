@@ -55,7 +55,7 @@ copy 0644 packaging/syte-update.service usr/lib/systemd/system/syte-update.servi
 copy 0644 packaging/syte-update.timer usr/lib/systemd/system/syte-update.timer
 copy 0644 rules/pack.manifest "$pack/pack.manifest"
 # The installer pins these exact bytes too. Only then use the inventory paths.
-[ "$(hash "$dir/$pack/pack.manifest")" = a4f0af1a12272b5e2ad23f5434d1d52182b60fa7dc29782cb56b8dba520a22f4 ] || die 'expected default v11 inventory'
+[ "$(hash "$dir/$pack/pack.manifest")" = 43ca9b412da26271ac9a5c2ba7538858d7d2eff016243e973008e1dc2ef56e83 ] || die 'expected default v12 inventory'
 while read -r want bytes path; do
 	case $want in ''|'#'*) continue ;; esac
 	copy 0644 "rules/$path" "$pack/$path"

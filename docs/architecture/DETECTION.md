@@ -112,7 +112,7 @@ a new generation clears partials and replay history. Missing sensor fields
 and unknown ancestors stay absent. See RULES.md 7 for the supported subset
 and limits; thresholds remain unsupported.
 
-The unreleased [source pack](../../rules/behavior/README.md) v11 has three
+The 0.1.6 [source pack](../../rules/behavior/README.md) v12 has three
 high-severity, medium-confidence sequences, up from two in pack v10 at
 `v0.1.5`. They require
 `process.exe_id` and a second observation under the same `process.key`

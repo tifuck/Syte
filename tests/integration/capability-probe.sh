@@ -131,7 +131,7 @@ else
 	echo "PASS $mode: stored agent:sensor-failed"
 fi
 wait_for status
-grep -qF "rules loaded: pack default version 11 (manifest SHA-256 $PACK_SHA, 13 rules)" "$W/agent.log" || fail 'wrong pack'
+grep -qF "rules loaded: pack default version 12 (manifest SHA-256 $PACK_SHA, 13 rules)" "$W/agent.log" || fail 'wrong pack'
 [ "$(value rules.loaded)" = 13 ] && [ "$(value rules.pack_refusals)" = 0 ] &&
 	[ "$(value ioc.sha256)" = 311 ] && [ "$(value yara.rules)" = 67 ] &&
 	[ "$(value yara.public_rules)" = 56 ] || fail 'missing detectors'

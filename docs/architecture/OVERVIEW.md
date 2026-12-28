@@ -840,7 +840,7 @@ paths, for example, can cause writes even when no alert is raised.
 - `action_audit`: manual previews, refusals, intents and outcomes alongside
   other audited changes (P4.1.3).
 
-**Retention and admission (unreleased source).** The `alerts` thread uses
+**Retention and admission (0.1.6).** The `alerts` thread uses
 [`prune_acknowledged` and bounded writes](../../crates/store/README.md#retention).
 Unlike the legacy `prune` API, both protect unacknowledged alerts.
 

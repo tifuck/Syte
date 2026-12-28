@@ -310,7 +310,7 @@ This is not a complete execution history.
 
 ## Retention
 
-**Agent policy in this unreleased source:** only acknowledged alerts can
+**Agent policy in 0.1.6:** only acknowledged alerts can
 be removed, even under size pressure. `max_bytes` measures live SQLite pages
 across all tables and indices: `(page_count - freelist_count) * page_size`.
 It excludes free pages and the WAL. It is not a disk quota.

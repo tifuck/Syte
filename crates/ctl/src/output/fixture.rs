@@ -20,7 +20,7 @@ pub fn healthy() -> Status {
         ("sensor.file.cron_d.watched", 1),
         ("sensor.file.profile_d.watched", 1),
         ("sensor.file.systemd_system.watched", 1),
-        ("rules.pack.default.version", 11),
+        ("rules.pack.default.version", 12),
         ("rules.loaded", 13),
         ("rules.active", 13),
         ("yara.public_rules", 1),

@@ -65,7 +65,7 @@ directory. That interpreter checks isolation and attempts TCP port 9 on
 sent. It prints `pid=<pid> program=<path>`. The copy and directory are
 removed; the namespace disappears on exit. Never remount a `noexec` path.
 
-With pack v11, the exec and connect hooks, verified executable identity and
+With pack v12, the exec and connect hooks, verified executable identity and
 no local IP list, expect one high severity, medium confidence `LNX-C2-0002`
 alert citing the exec and only the `192.0.2.1` attempt under the same process
 key within 60 seconds. A listed destination should yield `LNX-C2-0001`
@@ -93,7 +93,7 @@ also use a linked executable as a negative control.
 The positive cases use synthetic events in
 [pack_repository.rs](../../crates/engine/tests/pack_repository.rs), test
 `fileless_exec_then_unlisted_outbound_tcp_attempt`, not a live fileless
-program. With pack v11, a verified memfd or deleted executable followed
+program. With pack v12, a verified memfd or deleted executable followed
 within 60 seconds by an unlisted outbound TCP attempt outside the excluded
 ranges should yield one high severity, medium confidence `LNX-C2-0003`
 alert. A complete executable path under `/dev/shm` belongs to `LNX-C2-0002`
@@ -152,7 +152,7 @@ alive for attribution. Python prints `pid=<pid> program=<path> path=<path>`,
 checks file identity before unlinking and removes the temporary program.
 No unit, job, `systemctl` call or mount change is involved.
 
-With pack v11, the exec hook and `sensor.file.systemd_system.watched` set to
+With pack v12, the exec hook and `sensor.file.systemd_system.watched` set to
 1, expect one high severity, medium confidence `LNX-PERSIST-0005` alert
 citing the verified exec and identified `file.write_close` under the same
 process key within 60 seconds. Missing actor or file identity must not
@@ -169,7 +169,7 @@ near the cutoff. Unpaired moves into a watched directory appear as
 Run as guest root in a fresh `testvm` NoCloud runner guest with GNU `timeout`
 and Python 3. Both fixtures use empty, non-executable files, print
 `path=<path>` and check identity before removal. Neither activates a job,
-unit or desktop entry. With pack v11 and the relevant watch active, expect
+unit or desktop entry. With pack v12 and the relevant watch active, expect
 at least one medium severity, low confidence alert for each final path.
 These observations do not identify a writer or establish malicious intent.
 

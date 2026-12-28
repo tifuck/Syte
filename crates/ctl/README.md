@@ -12,7 +12,7 @@ reads files with the agent's privileges. `config check` reads a local
 file without contacting the agent. `respond` requires local root even
 for an audited preview. It is separate from rule evaluation.
 
-This guide describes **unreleased source** (pack v11). The `v0.1.5` tag
+This guide describes the **0.1.6 source** (pack v12). The `v0.1.5` tag
 uses pack v10. For a signed install, check the installed `syte-ctl --help`
 for exit codes and `syte-ctl rules list` for the running pack and rule modes.
 

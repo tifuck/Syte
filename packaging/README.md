@@ -200,7 +200,7 @@ no option to supply an ordinary agent. It checks the three lifecycle
 program symbols, the digest string and the complete embedded ELF byte range.
 It remaps build paths (including Cargo registry sources), scans the staged
 files for local paths and test hooks and checks the pinned default
-inventory, sizes and hashes. The inventory below is pack v11 in this
+inventory, sizes and hashes. The inventory below is pack v12 in this
 source tree, not pack v10 in the `v0.1.5` release. No loose BPF object
 is installed.
 
@@ -761,8 +761,8 @@ defaults). Sensors and connected clients keep running during a reload.
 - `syte-ctl status`: after first start or restart, check the agent and
   pack versions, process hooks, store and the individual network, file,
   home and scan counters. Missing telemetry is unknown, not zero.
-  `alerts.store_available 1` means the store opened. In this unreleased
-  source, `health ok` requires live core checks, including `delivery`:
+  `alerts.store_available 1` means the store opened. In 0.1.6, `health ok`
+  requires live core checks, including `delivery`:
   a new alert or changed repeat must have committed this run. Check
   `delivery_history` and `losses` even after recovery. A failed attempt
   can succeed on retry; a capacity refusal can occur below `max_bytes`

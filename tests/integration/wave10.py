@@ -149,7 +149,7 @@ def install(work, uid):
     header, *members = copy('release.manifest', manifest, 16384).decode().splitlines()
     scheme, version, arch, _, _, embedded = header.split()
     require(scheme == 'portable-v1' and arch == 'x86_64' and embedded == sensor and len(members) == 27,
-            'expected stock CLI bundle with matching production object and v11 pack')
+            'expected stock CLI bundle with matching production object and v12 pack')
     for line in members:
         want, name = line.split('  ')
         require(re.fullmatch(r'(?:[a-z-]+/){0,6}[A-Za-z0-9_-][A-Za-z0-9_.-]*', name), 'unsafe member')
@@ -224,7 +224,7 @@ def coverage(work, version, *, pack=True, downloads='off', reloaded=None):
             and generation == report['generation'] == config['generation'] == rules['generation']
             and config['configured_mode'] == config['effective_mode'] == 'audit'
             and config['enforcement_supported'] is False, 'wrong version, generation or policy')
-    expected = dict(id='default', version='11', manifest_sha256=digest((work / PACK.relative_to('/')).read_bytes()))
+    expected = dict(id='default', version='12', manifest_sha256=digest((work / PACK.relative_to('/')).read_bytes()))
     require(rules['pack'] == (expected if pack else None) and rules['pack_refused'] is (not pack)
             and rules['overrides'] == rules['local_skipped'] == 0 and not any((CONFIG.parent / 'rules.d').iterdir())
             and len(rules['rules']) == rules['total'] == (13 if pack else 0)

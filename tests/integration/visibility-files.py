@@ -87,7 +87,7 @@ def copy_pack(pack):
     source = Path('rules')
     manifest = bounded(source / 'pack.manifest', 16384)
     entries = [line for line in manifest.decode().splitlines() if line and not line.startswith('#')]
-    require(len(entries) == 19 and b'\n#min_agent: 0.1.5\n' in manifest, 'unexpected inventory')
+    require(len(entries) == 19 and b'\n#min_agent: 0.1.6\n' in manifest, 'unexpected inventory')
     pack.mkdir()
     (pack / 'pack.manifest').write_bytes(manifest)
     for line in entries:
@@ -331,7 +331,7 @@ local_dir = "{work}/rules.d"
             require(current['configured_mode'] == current['effective_mode'] == 'audit'
                     and current['enforcement_supported'] is False, 'expected audit-only agent')
             rules = ctl('rules', 'list')
-            require(rules['boot_id'] == boot and rules['pack'] == dict(id='default', version='11', manifest_sha256=manifest)
+            require(rules['boot_id'] == boot and rules['pack'] == dict(id='default', version='12', manifest_sha256=manifest)
                     and rules['total'] == 13 and not rules['pack_refused'] and not rules['local_skipped'], 'wrong pack')
             by_id = {r['id']: r for r in rules['rules']}
             for rule in (SYSTEM, USER, 'LNX-C2-0003'):
