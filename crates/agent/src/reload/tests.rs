@@ -99,6 +99,64 @@ fn a_reloadable_key_is_applied_and_published() {
 }
 
 #[test]
+fn update_sources_reload_without_logging_their_locations() {
+    let start = parse(
+        "updates.base_url = 'https://example.com/private-old'\nupdates.repo = 'org/private-old'",
+    );
+    let state = ConfigState::new(start, Origin::File, Rules::empty());
+    let next = "[updates]\nbase_url = 'file:///srv/private-new'\nrepo = 'org/private-new'";
+    let (outcome, applied) = run(&state, file(next));
+    let Outcome::Reloaded { changes } = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(applied, Some(parse(next)));
+    assert_eq!(*state.current(), parse(next));
+    assert!(!format!("{changes:?} {applied:?}").contains("private-"));
+    assert_eq!(changes.len(), 2);
+    for (change, key) in changes.iter().zip(["updates.repo", "updates.base_url"]) {
+        assert_eq!(change.key, key);
+        assert_eq!(
+            describe(change),
+            (
+                log::Level::Info,
+                format!("reload: {key} changed from {SECRET_VALUE} to {SECRET_VALUE}")
+            )
+        );
+    }
+    let (same, _) = run(&state, file(next));
+    assert_eq!(same, Outcome::Reloaded { changes: vec![] });
+
+    let error = Config::from_toml_str("updates = 'file:///srv/private-bad'").unwrap_err();
+    let (outcome, applied) = run(&state, Err(LoadError::Invalid(path(), error)));
+    let Outcome::Refused(why) = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert!(why.contains("key `updates`: expected a table"));
+    assert!(!why.contains("private-"));
+    assert_eq!(applied, None);
+    assert_eq!(*state.current(), parse(next));
+}
+
+#[test]
+fn refused_update_flag_never_logs_the_rejected_value() {
+    let state = ConfigState::new(Config::default(), Origin::File, Rules::empty());
+    let text = "[updates]\nenabled = \"file:///srv/private-mirror\"";
+    let error = LoadError::Invalid(path(), Config::from_toml_str(text).unwrap_err());
+    assert!(!format!("{error} {error:?}").contains("private-mirror"));
+    let (outcome, applied) = run(&state, Err(error));
+    assert_eq!(
+        outcome,
+        Outcome::Refused(format!(
+            "{}: line 2, key `updates.enabled`: expected a boolean",
+            path().display()
+        ))
+    );
+    assert_eq!(applied, None);
+    assert_eq!(*state.current(), Config::default());
+    assert_counts(&state, 0, 1, 1);
+}
+
+#[test]
 fn a_restart_only_key_is_reported_and_not_applied() {
     let state = ConfigState::new(Config::default(), Origin::File, Rules::empty());
     let (outcome, applied) = run(&state, file("[pipeline]\nqueue_capacity = 2048\n"));

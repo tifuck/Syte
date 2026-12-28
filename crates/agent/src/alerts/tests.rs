@@ -1052,6 +1052,7 @@ fn detached() -> (AlertPath, AlertClient, Receiver<Request>, AlertStats) {
         requests: requests.clone(),
         shared: Arc::clone(&shared),
         wake: None,
+        manual_guard: None,
     };
     let stats = AlertStats {
         shared: Arc::clone(&shared),
@@ -1228,6 +1229,14 @@ fn the_alerts_thread_keeps_its_reserve_of_the_shutdown_deadline() {
 /// Runs `request` on `worker` as the `alerts` thread would and returns the
 /// answer.
 fn ask(worker: &mut Worker, request: ClientRequest) -> ClientAnswer {
+    ask_with_guard(worker, request, None)
+}
+
+fn ask_with_guard(
+    worker: &mut Worker,
+    request: ClientRequest,
+    manual_guard: Option<Arc<File>>,
+) -> ClientAnswer {
     let (answer, receiver) = mpsc::sync_channel(1);
     let finish = match &request {
         ClientRequest::ManualFinish { seq, .. } => {
@@ -1240,6 +1249,7 @@ fn ask(worker: &mut Worker, request: ClientRequest) -> ClientAnswer {
         wake: None,
         queued_read: None,
         _finish: finish,
+        manual_guard,
     };
     worker.run(Request::Client(request, reply));
     receiver.try_recv().unwrap()

@@ -470,19 +470,26 @@ manual actions during an upgrade. The installer does not reconcile pending
 intents. Reinstall with independently trusted digests only within these
 boundaries:
 
-- `portable-v1` cannot prove store compatibility, so an update to
-  different agent bytes (even at the same version) keeps the stopped store
-  aside instead of trusting a migration: each existing `store.db`,
-  `-wal`, `-shm` and `-journal` is hard-linked into
-  `/var/lib/syte.portable-old/` (`0700`) and a verified copy
-  (`cp -p`, then `cmp`) replaces it, so the new agent never opens the
-  original inodes. After successful activation the installer discards
-  the backup. On failed activation it tries to restore the saved SQLite
-  files before restarting the old agent. A leftover backup directory
-  blocks the next install until it is recovered by hand. A retained
-  `store.db` or SQLite side file without a portable receipt still blocks
-  install, except for the verified first-start retry described below. Do
-  not remove the receipt or database to bypass this check.
+- Before stopping an installed agent, the installer takes a nonblocking
+  exclusive lock on the existing private state directory. If manual
+  response holds it, the upgrade stops. With no state directory there is
+  no store to back up. See [upgrade ordering](../docs/architecture/UPDATES.md#transactional-upgrade).
+- `portable-v1` cannot prove store compatibility. For a changed agent
+  (even at the same version) and existing SQLite files, the installer
+  stops the old unit, reserves `/var/lib/syte.portable-old/` (`0700`), then
+  marks `/var/lib/syte/.portable-transition`. The backup starts empty.
+  Only after the guarded executable is durable does the installer hard-link
+  the originals (`store.db`, `-wal`, `-shm` and `-journal`) into the backup
+  and switch to verified copies.
+- The transition marker blocks store open during the switch or restoration.
+  On rollback it stays until the SQLite originals and old executable are
+  durable. The separate backup stays until commit or restoration. It allows
+  store and health checks during activation but blocks guarded manual
+  response. Recover leftovers manually; never remove a marker just to retry.
+  Do not assume older agents honor these interlocks.
+- A retained `store.db` or SQLite side file without a portable receipt
+  still blocks install, except for the verified first-start retry described
+  below. Do not remove the receipt or database to bypass this check.
 - The installer accepts a missing, empty or default `agent.toml`, ASCII
   comments, the packaged section headers (unindented), `[updates]` settings
   and one optional `mode = "off"`, `mode = "audit"` or `mode = "protect"`
@@ -509,11 +516,12 @@ boundaries:
   `/var/lib/syte` must already be root-owned at `0700`; the installer
   refuses to have systemd change its ownership or permissions.
 
-After staging, the installer explicitly stops the old unit before replacing
-managed files. On a failed start or health check it tries to stop the
-replacement, undo enrollment changes, restore files, receipt, boot link
-and any saved SQLite originals, reload systemd and restart a previously
-active unit. Restoring the originals discards writes made to the copies.
+After staging, the installer stops the old unit before replacing managed
+files. On a failed start or health check it tries to stop the replacement,
+undo enrollment changes and restore any saved SQLite originals before the
+old executable, receipt and boot link. A failed store restore stops rollback.
+It reloads systemd and restarts a previously active unit only as recovery
+allows. Restoring the originals discards writes made to the copies.
 With unchanged agent bytes there is no SQLite backup. Recovery does not
 undo group creation, new directories, vault changes or host actions.
 Verify service and store state after failure; rollback can be incomplete.
@@ -549,26 +557,33 @@ not a forced overwrite.
 
 ## Release updates
 
-`syte-ctl update status` reads the installed version and last saved check
-locally, without root, network access or `agent.toml`. Desktop Settings
-uses the same command. A missing record means no recorded check. Check
-the timestamp and errors: a saved result can be stale, and `verified`
-refers to the manifest, not a successful installation.
+`syte-ctl update status` reads local records without root, network access
+or `agent.toml`. A missing status record means no recorded check. For a
+recorded installation failure, Settings shows **Last observed version**.
+In that case CLI text says `last observed` only without a complete receipt
+header. Check actual state separately: `verified` refers to the manifest.
 
 `syte-ctl update check` and `syte-ctl update apply` read `agent.toml`
-afresh. Run them as root for the default installation. They fetch
-`release-manifest.txt` and its `.minisig` from GitHub Releases or
-`updates.base_url` (an `https://` mirror or `file:///` directory), verify
-the signature before parsing, and refuse downgrades and other architectures
-or channels. They try to save `/var/lib/syte-update/status.json` (`0644`).
-Use credential-free URLs and paths only: diagnostics and this locally
-readable status can include the URL.
+afresh. Run them as root for the default installation. If installation
+is enabled, `apply` requires a valid portable receipt before checking,
+even on retry. Both commands fetch `release-manifest.txt` and its `.minisig`
+from GitHub Releases or `updates.base_url` (an `https://` mirror or `file:///`
+directory), verify the signature before parsing and refuse downgrades and
+other architectures or channels. They try to save
+`/var/lib/syte-update/status.json` (`0644`).
+Use credential-free URLs and paths only. The [fixed public
+reasons](../docs/architecture/UPDATES.md#public-update-status) do not sanitize old
+files or logs. The installer can repair restrictive permissions on upgrade
+only for a trusted, empty, single-link status file alone in its directory.
+The CLI replaces the record before considering wider directory access.
 
 For an eligible update, `apply` downloads the whole archive for the
 installed mode, checks its size, SHA-256 and internal `release.manifest`
 against the signed manifest, then runs the bundle's `install.sh` under
-the activation and rollback limits above. The CLI uses a Rust verifier,
-`/usr/bin/curl` and `/usr/bin/tar`, not the `minisign` binary.
+the activation and rollback limits above. A successful installer exit alone
+is insufficient: the CLI also requires a matching version and mode in the
+portable receipt. It uses a Rust verifier, `/usr/bin/curl` and `/usr/bin/tar`,
+not the `minisign` binary.
 
 `syte-update.timer` (daily, `RandomizedDelaySec=1h`,
 `Persistent=true`) starts `syte-update.service`, a oneshot of

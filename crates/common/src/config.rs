@@ -800,7 +800,7 @@ fn key_pos(table: &DeTable<'_>, path: &str) -> Option<usize> {
 /// An error at such a key, inside it or at a table that contains it names
 /// the key and never its value. Output sections (P5.2.x) add their keys
 /// here.
-const SECRET_KEYS: &[&str] = &[];
+const SECRET_KEYS: &[&str] = &["updates.base_url", "updates.repo"];
 
 /// Parses `text` into `T`: the size limit, then TOML, then `T`'s own
 /// rules. Returns the parsed document too, for checks across keys.
@@ -878,7 +878,15 @@ impl ConfigError {
         if let (Some(root), Some(pos)) = (root, pos) {
             locate(root, pos, &mut path);
         }
-        Self::at(text, &path, pos, error.message(), secrets)
+        // Without a parsed table even the parser's message can quote input,
+        // for example a duplicate key inside an inline table.
+        let message = match root {
+            None if error.message().starts_with("duplicate key") => "duplicate key",
+            None => "invalid TOML syntax",
+            Some(_) if path.is_empty() => "invalid configuration",
+            Some(_) => error.message(),
+        };
+        Self::at(text, &path, pos, message, secrets)
     }
 
     /// An error at `path` (empty: the whole document), at byte `pos` of
@@ -895,14 +903,50 @@ impl ConfigError {
             before.iter().filter(|&&b| b == b'\n').count() + 1
         });
         let key = (!path.is_empty()).then(|| render_path(path));
-        let message = (!is_secret(path, secrets)).then(|| bounded(message, MESSAGE_MAX_BYTES));
+        let message = (!is_secret(path, secrets)).then(|| value_message(path, message));
         Self { key, line, message }
     }
 }
 
+// Serde can quote a rejected mirror even when it was pasted into a flag.
+// Keep valid settings visible on reload, but never retain such input here.
+fn value_message(path: &[Segment], message: &str) -> Box<str> {
+    if let [Segment::Key(section), Segment::Key(field), rest @ ..] = path
+        && section == "updates"
+    {
+        match field.as_str() {
+            "enabled" | "auto_apply" => return "expected a boolean".into(),
+            "channel" => return "expected one of `stable`, `beta`".into(),
+            "public_keys" if !rest.is_empty() => {
+                return ValueError::InvalidPublicKey.to_string().into();
+            }
+            "public_keys" => {
+                let limit = ValueError::TooMany {
+                    max: PUBLIC_KEYS_MAX,
+                }
+                .to_string();
+                if message == limit {
+                    return limit.into();
+                }
+                return format!(
+                    "expected a list of at most {PUBLIC_KEYS_MAX} minisign public keys"
+                )
+                .into();
+            }
+            _ => {}
+        }
+    }
+    bounded(message, MESSAGE_MAX_BYTES)
+}
+
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let message = self.message().unwrap_or(REDACTED);
+        let message = self.message().unwrap_or(match self.key() {
+            Some("updates") => "expected a table",
+            Some("updates.base_url") => "not a URL: expected an HTTPS or local file mirror",
+            Some("updates.repo") => "not a repository name: expected owner/name",
+            _ => REDACTED,
+        });
         match (self.line, self.key()) {
             (Some(line), Some(key)) => write!(f, "line {line}, key `{key}`: {message}"),
             (Some(line), None) => write!(f, "line {line}: {message}"),
@@ -1202,8 +1246,14 @@ impl Default for RulesConfig {
 /// segments.
 ///
 /// Configuration form: a TOML string.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct RepoName(Cow<'static, str>);
+
+impl fmt::Debug for RepoName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(SECRET_VALUE)
+    }
+}
 
 impl RepoName {
     /// Checks and copies a repository name.
@@ -1244,8 +1294,14 @@ impl<'de> Deserialize<'de> for RepoName {
 /// whitespace or quote. A trailing `/` is dropped.
 ///
 /// Configuration form: a TOML string.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct BaseUrl(String);
+
+impl fmt::Debug for BaseUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(SECRET_VALUE)
+    }
+}
 
 impl BaseUrl {
     /// The most bytes.
@@ -2242,6 +2298,82 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
     }
 
     #[test]
+    fn update_source_errors_never_quote_the_location() {
+        for (text, key) in [
+            ("updates = 'file:///srv/mirror-x'", "updates"),
+            ("updates.base_url = 'file://mirror-x'", "updates.base_url"),
+            (
+                "[updates]\nbase_url = 'https://example.com/mirror-x?x'",
+                "updates.base_url",
+            ),
+            (
+                "updates = { base_url = ['file:///srv/mirror-x'] }",
+                "updates.base_url",
+            ),
+            ("updates.repo = 'mirror-x/a/b'", "updates.repo"),
+        ] {
+            let error = parse_err(text);
+            assert_eq!(error.key(), Some(key));
+            assert_eq!(error.message(), None);
+            assert!(!format!("{error} {error:?}").contains("mirror-x"));
+        }
+        for text in [
+            "[updates]\nbase_url = 'file:///srv/mirror-x",
+            "[updates]\nbase_url = { 'mirror-x' = 1, 'mirror-x' = 2 }",
+        ] {
+            let error = parse_err(text);
+            assert_eq!((error.key(), error.line()), (None, Some(2)));
+            assert!(!format!("{error} {error:?}").contains("mirror-x"));
+        }
+    }
+
+    #[test]
+    fn update_field_errors_keep_only_the_expected_type() {
+        let bad_key = ValueError::InvalidPublicKey.to_string();
+        for (text, key, line, reason) in [
+            (
+                "[updates]\nenabled = \"file:///srv/private-mirror\"",
+                "updates.enabled",
+                2,
+                "expected a boolean",
+            ),
+            (
+                "updates.auto_apply = '''file:///srv/private-mirror\nextra'''",
+                "updates.auto_apply",
+                1,
+                "expected a boolean",
+            ),
+            (
+                "updates = { channel = 'private-mirror' }",
+                "updates.channel",
+                1,
+                "expected one of `stable`, `beta`",
+            ),
+            (
+                "updates.public_keys = 'file:///srv/private-mirror'",
+                "updates.public_keys",
+                1,
+                "expected a list of at most 2 minisign public keys",
+            ),
+            (
+                "[updates]\npublic_keys = [\n'''private-mirror\nextra'''\n]",
+                "updates.public_keys[0]",
+                3,
+                bad_key.as_str(),
+            ),
+        ] {
+            let error = parse_err(text);
+            assert_eq!((error.key(), error.line()), (Some(key), Some(line)));
+            assert_eq!(error.message(), Some(reason));
+            assert!(!format!("{error} {error:?}").contains("private-mirror"));
+        }
+        let error = parse_err("[updates]\npublic_keys = ['''private-mirror\nextra");
+        assert!(error.line().is_some());
+        assert_eq!(error.message(), Some("invalid TOML syntax"));
+        assert!(!format!("{error} {error:?}").contains("private-mirror"));
+    }
+
+    #[test]
     fn error_text_is_bounded() {
         let long_key = "k".repeat(10_000);
         let e = parse_err(&format!("[agent]\n{long_key} = 1\n"));
@@ -2885,10 +3017,16 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
                 .unwrap();
             let (running, file) = single_change(section, line);
             let key = format!("{section}.{}", line.split(" = ").next().unwrap());
-            let changes = running.changes(&file);
+            // Compare the real values first, then check the public report.
+            let mut changes = running.changes_with(&file, &[]);
             assert_eq!(changes.len(), 1, "{line}: {changes:?}");
             assert_eq!(changes[0].key, key);
             assert_ne!(changes[0].old, changes[0].new);
+            if matches!(key.as_str(), "updates.base_url" | "updates.repo") {
+                changes[0].old = SECRET_VALUE.to_owned();
+                changes[0].new = SECRET_VALUE.to_owned();
+            }
+            assert_eq!(running.changes(&file), changes);
             let next = running.reloaded(&file).unwrap();
             match Config::reload_of(&key).unwrap() {
                 Reload::Applied => {

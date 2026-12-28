@@ -177,19 +177,20 @@ history or prove a user saw a notification.
   or replay. The [fileless guest case](../../tests/scenarios/README.md#lnx-c2-0003-t1071)
   is negative only. Require a benign live positive too; constructed events
   and rule metadata do not close this gate.
-- **Before widening response or releasing an upgrade**, resolve the
-  [rollback risk](../architecture/UPDATES.md#transactional-upgrade). Restoring
-  original SQLite files does not undo host effects. Test whether activation
-  can admit actions against the replacement store before rollback. Require
-  a verified interlock or equivalent proof that no effect loses its audit,
-  receipt or recovery claim across failure, interruption and restart. This
-  is a risk to verify, not a demonstrated lost receipt. Include partial vault
-  moves, failed finalization and actual rescan results in the [stock action
+- **Before widening response or releasing an upgrade**, verify the
+  [portable interlocks](../architecture/UPDATES.md#transactional-upgrade) in a live
+  upgrade, including failure, interruption and restart. Older agents may
+  lack these checks. Verify that no mixed SQLite file set opens and no
+  effect loses its audit, receipt or recovery claim on rollback. This is
+  a risk to verify, not a demonstrated loss. Include partial vault moves,
+  failed finalization and actual rescan results in the [stock action
   checks](#3-validate-guarded-response-and-operator-controls).
-- **Before release**, replace raw mirror URLs, paths and free-form errors in
-  locally public updater diagnostics with bounded safe reasons. Test CLI,
-  saved status, logs and Settings on fetch and activation failures. A saved
-  verification result must not imply a current successful installation.
+- **Before release**, verify [public update diagnostics](../architecture/UPDATES.md#public-update-status)
+  on installed clients. Check CLI output, saved status, logs and Settings
+  after fetch and activation failures. Require fixed reasons without
+  mirror URLs, paths or free-form errors. A saved signature check proves
+  neither installation nor current health. Older clients, pre-existing
+  records and logs may still expose details.
   Check [release prerequisites](../../scripts/README.md#optional-release).
   For the changed pack, bump the agent first, then align `#min_agent`,
   [bundle and installer pins](../../rules/README.md#pack-manifest) and the

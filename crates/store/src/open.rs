@@ -55,6 +55,7 @@ pub(crate) fn prepare(dir: &Path) -> Result<PathBuf> {
     check_access(dir, &meta, euid)?;
 
     let db = dir.join(DB_FILE);
+    check_transition(&db)?;
     match OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -75,6 +76,16 @@ pub(crate) fn prepare(dir: &Path) -> Result<PathBuf> {
         }
     }
     Ok(db)
+}
+
+// An interrupted portable switch can leave SQLite files from different
+// generations. Only confirmed absence permits creation or SQLite recovery.
+fn check_transition(db: &Path) -> Result<()> {
+    match fs::symlink_metadata(db.with_file_name(".portable-transition")) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(Error::PortableTransitionCheckFailed),
+        Ok(_) => Err(Error::PortableTransition),
+    }
 }
 
 /// Checks one database file: a regular file (not followed if a symlink),
@@ -138,6 +149,7 @@ pub(crate) fn connect(db: &Path) -> Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    check_transition(db)?;
     let conn = Connection::open_with_flags(db, flags)?;
     for (config, on) in [
         (DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true),
@@ -215,6 +227,69 @@ pub(crate) fn configure(conn: &Connection, fresh: bool) -> Result<()> {
 mod tests {
     use super::*;
     use crate::support::TempDir;
+
+    fn assert_transition_error(err: Error) {
+        assert!(matches!(err, Error::PortableTransition));
+        assert_eq!(err.to_string(), "store unavailable: portable transition");
+        assert_eq!(format!("{err:?}"), "PortableTransition");
+        assert!(std::error::Error::source(&err).is_none());
+    }
+
+    #[test]
+    fn portable_transition_blocks_creation_even_for_a_dangling_link() {
+        let tmp = TempDir::new();
+        let dir = tmp.path().join("state");
+        DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let marker = dir.join(".portable-transition");
+        std::os::unix::fs::symlink("missing", &marker).unwrap();
+        assert_transition_error(crate::Store::open(&dir).unwrap_err());
+        assert_eq!(fs::read_link(marker).unwrap(), Path::new("missing"));
+        assert!(!dir.join(DB_FILE).try_exists().unwrap());
+    }
+
+    #[test]
+    fn portable_transition_lookup_error_is_not_absence() {
+        let tmp = TempDir::new();
+        let file = prepare(&tmp.path().join("state")).unwrap();
+        let err = connect(&file.join(DB_FILE)).unwrap_err();
+        assert!(matches!(err, Error::PortableTransitionCheckFailed));
+        assert_eq!(err.to_string(), "portable transition marker check failed");
+        assert_eq!(format!("{err:?}"), "PortableTransitionCheckFailed");
+        assert!(std::error::Error::source(&err).is_none());
+    }
+
+    #[test]
+    fn portable_transition_preserves_the_database_and_side_files_until_cleared() {
+        let tmp = TempDir::new();
+        let dir = tmp.path().join("state");
+        let backup = tmp.path().join("state.portable-old");
+        let db = prepare(&dir).unwrap();
+        let marker = dir.join(".portable-transition");
+        DirBuilder::new().mode(0o700).create(&marker).unwrap();
+
+        // Copy a quiescent WAL store before its last connection checkpoints it.
+        let original = crate::Store::open(&backup).unwrap();
+        let files = [DB_FILE, "store.db-wal", "store.db-shm"];
+        for name in files {
+            fs::copy(backup.join(name), dir.join(name)).unwrap();
+        }
+        drop(original);
+        let evidence = || {
+            files.map(|name| {
+                let path = dir.join(name);
+                (fs::metadata(&path).unwrap().ino(), fs::read(path).unwrap())
+            })
+        };
+        let before = evidence();
+        // Both a marker appearing after preparation and a restart must block.
+        assert_transition_error(connect(&db).unwrap_err());
+        assert!(evidence() == before);
+        assert_transition_error(crate::Store::open(&dir).unwrap_err());
+        assert!(evidence() == before);
+        fs::remove_dir(marker).unwrap();
+        drop(crate::Store::open(&dir).unwrap());
+        assert!(backup.is_dir());
+    }
 
     #[test]
     fn connect_does_not_follow_a_symlink() {

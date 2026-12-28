@@ -23,24 +23,38 @@ See [ADR-0006](../decisions/0006-enforcement-off-by-default.md) and the
    initial PID and time namespaces. The agent also requires the initial
    user namespace, root privileges, the control socket and the alert store.
    Admin-group membership and desktop access do not authorize `respond`.
-2. Root selects an alert and action, never a PID, path or address. Without
+2. The [portable upgrade interlock](UPDATES.md#transactional-upgrade)
+   applies to each preview and apply, including recovery. Before reading
+   evidence or receipts, the worker takes a nonblocking shared `flock` on
+   the agent-owned `0700` state directory. Aliases of the same inode share
+   the lock. It then checks `/var/lib/syte.portable-old` without following
+   the final link. If locking fails, the directory is unsafe or the worker
+   cannot confirm the backup path is absent (even a dangling symlink
+   counts), it returns `unavailable` before audit or effect. A matching
+   apply token is consumed even then.
+3. Root selects an alert and action, never a PID, path or address. Without
    `--apply` the worker checks evidence and live state and audits the
    request without changing the target. Only `simulated` gives a usable
    preview. Review its entire summary, including every process in a tree.
-3. Repeat the same request with `--apply <agent-boot>/<preview-seq>`
+4. Repeat the same request with `--apply <agent-boot>/<preview-seq>`
    before 60 seconds elapse, **including system suspend** (`CLOCK_BOOTTIME`).
    The worker keeps at most 32 previews in memory, oldest evicted first.
    It consumes a matching token before rechecking arguments, configuration
    generation, forward alert revision and exact target. Restart, expiry,
    eviction or a changed selection requires a fresh review. A preview is
    not a reservation or a guarantee of success.
-4. The store owner rechecks forward revision, acknowledgement and
+5. The store owner rechecks forward revision, acknowledgement and
    exemptions when recording a preview and again before writing a
    `pending` intent. Without a confirmed intent the worker cannot proceed.
    It checks the client, generation, deadline and live target again. No
-   store lock spans the effect. A late
-   disconnect or policy change cannot recall an operation already underway.
-   The worker then asks the store to finalize that sequence.
+   SQLite transaction spans the effect. A late disconnect or policy change
+   cannot recall an operation already underway. The worker then asks the
+   store to finalize that sequence.
+
+Each request holds the directory lock separately; a preview does not reserve
+it for apply. Queued store requests share the lock even after a timeout.
+The store retains it for a pending manual intent through delayed finalization
+and reconciliation. Ordinary status reads do not take this lock.
 
 ## Forward eligibility
 

@@ -16,7 +16,7 @@ use serde_json::Value;
 use syte_common::limits::{
     ALERT_ATTACK_MAX, ALERT_EVENTS_MAX, LINE_MAX_BYTES, PAGE_MAX_ITEMS, STATUS_CAPABILITIES_MAX,
 };
-use syte_common::update::{Channel, Version};
+use syte_common::update::{Channel, Version, public_error};
 use syte_common::{
     BootId, Capability, ClientBufferBytes, Confidence, Cursor, Decoded, EventId, EventKey, HostId,
     List, LogLevel, Mode, MonoTime, ObservationSample, ProcessInfo, ProcessRef, QueueBytes,
@@ -232,6 +232,10 @@ impl Operation {
                     if !status.valid() {
                         return Err(PROTOCOL);
                     }
+                    // Older CLIs can return private mirror or installer details.
+                    if let Some(error) = status.error.as_deref() {
+                        row["error"] = Value::from(public_error(error));
+                    }
                 }
                 _ => return Err(PROTOCOL),
             }
@@ -311,8 +315,9 @@ impl UpdateStatus {
         let version = |v: &str| v.parse::<Version>().is_ok();
         version(&self.current_version)
             && self.latest_version.as_deref().is_none_or(version)
-            && (self.verified || self.latest_version.is_none())
-            && (!self.update_available || self.verified && self.checked_at.is_some())
+            && self.verified == self.latest_version.is_some()
+            && (!self.verified || self.checked_at.is_some())
+            && (!self.update_available || self.verified)
             && self.checked_at.as_deref().is_none_or(|t| {
                 t.len() == 20
                     && t.ends_with('Z')

@@ -1,5 +1,9 @@
+use std::os::unix::fs::{PermissionsExt, symlink};
+
 use super::*;
 use syte_common::WallTime;
+
+use crate::test_support::TempDir;
 
 fn key(seq: u64) -> EventKey {
     EventKey {
@@ -34,6 +38,139 @@ fn preview(now: Duration, seq: u64) -> Preview {
         binding: None,
         until: now + VALID_FOR,
     }
+}
+
+fn interlocked() -> Failure {
+    (
+        ErrorCode::Unavailable,
+        "manual response unavailable: portable update interlock".to_owned(),
+    )
+}
+
+fn private_state(path: &Path) {
+    fs::create_dir_all(path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn portable_lock_excludes_the_installer_in_both_directions() {
+    let tmp = TempDir::new("portable-lock");
+    let root = tmp.path();
+    let state = root.join("var/lib/syte");
+    let alias = root.join("alias");
+    private_state(&state);
+    symlink(&state, &alias).unwrap();
+    let public = File::open(root).unwrap();
+    public.try_lock().unwrap();
+    let installer = File::open(&state).unwrap();
+    let guard = portable_guard(root, &alias).unwrap();
+    assert!(portable_guard(root, &state).is_ok());
+    let attempt = installer.try_lock();
+    assert!(matches!(attempt, Err(fs::TryLockError::WouldBlock)));
+    drop(guard);
+    installer.try_lock().unwrap();
+    assert_eq!(portable_guard(root, &state).unwrap_err(), interlocked());
+    assert_eq!(portable_guard(root, &alias).unwrap_err(), interlocked());
+    let custom = root.join("custom");
+    private_state(&custom);
+    assert!(portable_guard(root, &custom).is_ok());
+    drop(installer);
+    assert!(portable_guard(root, &state).is_ok());
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(portable_guard(root, &state).unwrap_err(), interlocked());
+}
+
+#[test]
+fn portable_interlock_rejects_dangling_links_files_and_lookup_errors() {
+    let tmp = TempDir::new("portable-marker");
+    let root = tmp.path();
+    let state = root.join("custom");
+    private_state(&state);
+    let backup = root.join("var/lib/syte.portable-old");
+    let parent = root.join("var/lib");
+    private_state(&backup);
+    assert_eq!(portable_guard(root, &backup).unwrap_err(), interlocked());
+    let alias = root.join("backup-alias");
+    symlink(&backup, &alias).unwrap();
+    assert_eq!(portable_guard(root, &alias).unwrap_err(), interlocked());
+    fs::remove_dir(&backup).unwrap();
+    symlink("missing", &backup).unwrap();
+    assert_eq!(portable_guard(root, &state).unwrap_err(), interlocked());
+    fs::remove_file(&backup).unwrap();
+    fs::write(&backup, b"").unwrap();
+    assert_eq!(portable_guard(root, &state).unwrap_err(), interlocked());
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).unwrap();
+    let denied = portable_guard(root, &state);
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(denied.unwrap_err(), interlocked());
+    fs::remove_file(&backup).unwrap();
+    fs::remove_dir(&parent).unwrap();
+    fs::write(&parent, b"").unwrap();
+    assert_eq!(portable_guard(root, &state).unwrap_err(), interlocked());
+}
+
+#[test]
+fn portable_interlock_blocks_every_action_and_recovery_across_restart() {
+    use crate::alerts::{AlertService, KEEP_ALL};
+
+    let tmp = TempDir::new("portable-restart");
+    let root = tmp.path();
+    let state = root.join("var/lib/syte");
+    let backup = root.join("var/lib/syte.portable-old");
+    private_state(&state);
+    let blocked = |boot_id| {
+        let (service, _path) = AlertService::start(&state, KEEP_ALL).unwrap();
+        let mut worker = Worker {
+            alerts: service.client(None),
+            config: Arc::new(ConfigState::new(
+                syte_common::Config::default(),
+                syte_trusted_files::config_file::Origin::File,
+                crate::rules::Rules::empty(),
+            )),
+            boot_id,
+            state_dir: state.clone(),
+            scanner: None,
+            gate: Arc::new(Gate::default()),
+            policy: Policy::default(),
+            previews: Previews::default(),
+        };
+        for &action in ManualAction::ALL {
+            for apply in [None, Some(key(10))] {
+                if apply.is_some() {
+                    worker.previews.insert(preview(boottime(), 10));
+                }
+                let job = Job {
+                    params: RespondParams {
+                        action,
+                        apply,
+                        receipt: action.is_recovery().then_some(5),
+                        ..params()
+                    },
+                    uid: 0,
+                    pid: 42,
+                    operator: None,
+                    socket: None,
+                    deadline: Instant::now() + WAIT,
+                    answer: mpsc::sync_channel(1).0,
+                };
+                assert_eq!(worker.respond(&job, root).unwrap_err(), interlocked());
+                assert!(worker.previews.0.is_empty());
+            }
+        }
+        let actions = ClientRequest::Actions(None);
+        let history = ask(&worker.alerts, actions, Instant::now() + WAIT);
+        assert!(matches!(history, Some(ClientAnswer::Actions(Ok(rows))) if rows.is_empty()));
+        assert!(service.shutdown(Instant::now() + WAIT));
+    };
+    let installer = File::open(&state).unwrap();
+    installer.try_lock().unwrap();
+    blocked(key(7).boot_id);
+    // An interrupted activation releases the lock but leaves the backup.
+    fs::create_dir(&backup).unwrap();
+    drop(installer);
+    blocked(BootId::from_bytes([2; 16]));
+    fs::remove_dir(&backup).unwrap();
+    assert!(portable_guard(root, &state).is_ok());
 }
 
 #[test]

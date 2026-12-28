@@ -359,9 +359,10 @@ Linux-specific interfaces behind shared types.
 - The [portable test installer](../../packaging/README.md#portable-linux-test-bundle)
   stages before stopping the old service. It owns one boot link, not all
   links to the unit. When agent bytes change, it saves existing SQLite
-  originals and activates on copies. The [activation gate](UPDATES.md#transactional-upgrade)
-  checks selected startup signals. Rollback is best effort, not a
-  guarantee of continuous monitoring or recovery of host actions.
+  originals and activates on copies. The [upgrade interlocks](UPDATES.md#transactional-upgrade)
+  block store open during the file switch and manual response through
+  activation. The startup gate checks selected signals only. Rollback is
+  best effort and does not undo host actions.
 - `ctl`, the session helper and the desktop app are clients. Closing
   them does not stop monitoring. The [desktop list pager](../../crates/desktop/ui/README.md#list-pages)
   partitions the already loaded records in the window. Resize and page turns
@@ -1164,8 +1165,9 @@ least one line of the longest size (1 MiB).
 - **Errors:** an unknown key or section, a wrong type (a section that is not
   a table included), a value out of range and a duplicate key refuse the
   whole file. Errors identify the key and line where available. Never
-  put credentials in `agent.toml` or mirror URLs. Configuration changes
-  can appear in the journal, and update diagnostics in local status.
+  put credentials in `agent.toml` or mirror URLs. Configuration errors
+  hide the values of `updates.repo` and `updates.base_url`. See
+  [public update status](UPDATES.md#public-update-status).
 - **Values:** paths are absolute, at most 4095 bytes, with no `..`
   component and no control character; they must not overlap where owners
   differ (state directory, socket, packaged and local rules). Integers have
@@ -1198,9 +1200,9 @@ least one line of the longest size (1 MiB).
   (the text `--check-config` prints), and `ctl status` counts it
   (`config.reload_failures`, `config.last_reload_failed`). Once the rule
   generation also passes ("Loading detection content"), every reloadable
-  key takes the file's value at once, each change logged
-  with old and new value, and every restart-only key keeps its start-up
-  value with a warning that names it. The running configuration is always
+  key takes the file's value at once. Changes log old and new values
+  except that update source locations are redacted. Restart-only keys
+  keep their start-up values with a warning. The running configuration is always
   the last accepted file's reloadable keys plus the start-up values of the
   others. `ctl update check` and `apply` read the file independently;
   `ctl update status` reads only local installation and status records.

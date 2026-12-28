@@ -29,8 +29,9 @@
 //!
 //! One state directory has one owner per process: [`AlertService::start`]
 //! refuses a directory whose `alerts` thread has not ended, also one left
-//! running after a shutdown deadline passed. No lock is held across a
-//! database call. Manual requests carry data only, never executable work.
+//! running after a shutdown deadline passed. No claim mutex is held across
+//! a database call. Manual requests carry the state directory interlock,
+//! never executable work.
 //!
 //! # Bounds
 //!
@@ -282,6 +283,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::fs::File;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -1132,6 +1134,8 @@ struct Reply {
     wake: Option<Arc<Hub>>,
     queued_read: Option<Arc<Shared>>,
     _finish: Option<Arc<FinishSlot>>,
+    // A synchronous timeout does not cancel the queued store operation.
+    manual_guard: Option<Arc<File>>,
 }
 
 impl Drop for Reply {
@@ -2010,6 +2014,7 @@ pub struct AlertClient {
     requests: SyncSender<Request>,
     shared: Arc<Shared>,
     wake: Option<Arc<Hub>>,
+    manual_guard: Option<Arc<File>>,
 }
 
 impl fmt::Debug for AlertClient {
@@ -2019,6 +2024,14 @@ impl fmt::Debug for AlertClient {
 }
 
 impl AlertClient {
+    /// A per-operation handle. Its queued replies share the same flock.
+    pub(crate) fn with_manual_guard(&self, guard: File) -> Self {
+        Self {
+            manual_guard: Some(Arc::new(guard)),
+            ..self.clone()
+        }
+    }
+
     /// Submits `request` without waiting. On `Ok`, the answer arrives in
     /// the [`Pending`] and the hub's waker fires; on `Err` nothing was
     /// queued.
@@ -2068,6 +2081,7 @@ impl AlertClient {
             wake: self.wake.clone(),
             queued_read: finish.is_none().then(|| Arc::clone(shared)),
             _finish: finish,
+            manual_guard: self.manual_guard.clone(),
         };
         match self.requests.try_send(Request::Client(request, reply)) {
             Ok(()) => {
@@ -2256,11 +2270,12 @@ pub fn status_counters(stats: Option<&AlertStats>) -> Vec<Counter> {
 /// Only a delivered intent can be waiting for an executor. Once its
 /// outcome is known, only the identical audit update can be retried.
 enum ManualFlight {
-    Awaiting(u64),
+    Awaiting(u64, Option<Arc<File>>),
     Unresolved {
         seq: u64,
         outcome: syte_common::ActionOutcome,
         retry_at: Instant,
+        _guard: Option<Arc<File>>,
     },
 }
 
@@ -2411,7 +2426,7 @@ impl Worker {
             Request::Client(request, mut reply) => {
                 reply.dequeue();
                 let intent = request.manual_intent();
-                let answer = self.answer(request, reply.wake.as_ref());
+                let answer = self.answer(request, &reply);
                 let pending = match &answer {
                     ClientAnswer::ManualRecord(Ok(seq)) if intent => Some(*seq),
                     _ => None,
@@ -2519,7 +2534,7 @@ impl Worker {
         }
     }
 
-    fn answer(&mut self, request: ClientRequest, hub: Option<&Arc<Hub>>) -> ClientAnswer {
+    fn answer(&mut self, request: ClientRequest, reply: &Reply) -> ClientAnswer {
         match request {
             ClientRequest::List {
                 after,
@@ -2554,7 +2569,9 @@ impl Worker {
             ClientRequest::ManualReceipt(seq) => {
                 ClientAnswer::ManualReceipt(self.store.manual_receipt(seq))
             }
-            ClientRequest::ManualRecord { log, expected } => self.record_manual(&log, expected),
+            ClientRequest::ManualRecord { log, expected } => {
+                self.record_manual(&log, expected, reply.manual_guard.clone())
+            }
             ClientRequest::ManualFinish { seq, outcome } => {
                 ClientAnswer::ManualFinish(self.finish_manual(seq, &outcome))
             }
@@ -2579,7 +2596,9 @@ impl Worker {
                 }
                 Err(e) => ClientAnswer::Acknowledge(self.acknowledged(alert, Err(e))),
             },
-            ClientRequest::Subscribe(id) => ClientAnswer::Subscribe(self.subscribe(id, hub)),
+            ClientRequest::Subscribe(id) => {
+                ClientAnswer::Subscribe(self.subscribe(id, reply.wake.as_ref()))
+            }
             ClientRequest::Incidents { after, limit } => {
                 ClientAnswer::Incidents(self.store.list_incident_changes(after, limit))
             }
@@ -2709,14 +2728,14 @@ impl Worker {
         seq: u64,
         outcome: &syte_common::ActionOutcome,
     ) -> syte_store::Result<()> {
-        match self.manual {
-            Some(ManualFlight::Awaiting(owner)) if owner == seq => {}
+        let guard = match &self.manual {
+            Some(ManualFlight::Awaiting(owner, guard)) if *owner == seq => guard,
             None if !self.shared.stopping.load(Ordering::Acquire) => {
                 // Idle idempotent replay cannot create a new outstanding intent.
                 return retry_finish(|| self.store.finish_manual(seq, outcome));
             }
             _ => return Err(syte_store::Error::Malformed("action_audit.manual")),
-        }
+        };
         let result = retry_finish(|| self.store.finish_manual(seq, outcome));
         if let Err(e) = &result {
             self.shared.unresolved.store(true, Ordering::Release);
@@ -2724,6 +2743,7 @@ impl Worker {
                 seq,
                 outcome: outcome.clone(),
                 retry_at: Instant::now() + FINISH_RETRY,
+                _guard: guard.clone(),
             });
             log::error!("manual audit {seq}: finalization failed: {e}; further intents disabled");
         } else {
@@ -2738,6 +2758,7 @@ impl Worker {
             seq,
             outcome,
             retry_at,
+            ..
         }) = &mut self.manual
         else {
             return;
@@ -2757,6 +2778,7 @@ impl Worker {
         &mut self,
         log: &syte_store::ManualLog,
         expected: Option<u64>,
+        guard: Option<Arc<File>>,
     ) -> ClientAnswer {
         use syte_common::ManualAction;
 
@@ -2797,7 +2819,7 @@ impl Worker {
         let recorded = self.store.record_manual(log);
         if log.outcome.is_none() {
             let owner = recorded.as_ref().ok().copied();
-            self.manual = owner.map(ManualFlight::Awaiting);
+            self.manual = owner.map(|seq| ManualFlight::Awaiting(seq, guard));
             self.shared
                 .finish
                 .store(owner.unwrap_or(0), Ordering::Release);
@@ -3392,7 +3414,7 @@ fn serve(mut worker: Worker, requests: Receiver<Request>) {
         match requests.try_recv() {
             Ok(request) => worker.run(request),
             Err(TryRecvError::Empty) => {
-                let Some(ManualFlight::Awaiting(_)) = worker.manual else {
+                let Some(ManualFlight::Awaiting(..)) = worker.manual else {
                     break;
                 };
                 let Some(end) = deadline else {
@@ -3413,7 +3435,7 @@ fn serve(mut worker: Worker, requests: Receiver<Request>) {
         let _ = worker.sweep_preexec(Instant::now());
     }
     match worker.manual {
-        Some(ManualFlight::Awaiting(seq)) => {
+        Some(ManualFlight::Awaiting(seq, _)) => {
             log::error!("manual audit {seq}: no outcome received before shutdown");
         }
         Some(ManualFlight::Unresolved { seq, .. }) => {
@@ -3521,6 +3543,7 @@ impl AlertService {
             requests: self.requests.clone(),
             shared: Arc::clone(&self.shared),
             wake,
+            manual_guard: None,
         }
     }
 

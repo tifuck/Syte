@@ -6,9 +6,9 @@
 # nothing unless enabled = true; only a check (recorded in
 # /var/lib/syte-update/status.json) unless also auto_apply = true.
 # A release is installed only after its minisign signature, version,
-# architecture, size and SHA-256 are verified; the bundle's install.sh
-# then replaces the installation as one transaction and restores the old
-# binaries and store if the new agent does not come up healthy.
+# architecture, size and SHA-256 are verified. If activation fails,
+# the bundle's install.sh attempts rollback. Check the installed version,
+# service and store; recovery may be incomplete.
 
 [Unit]
 Description=Syte release update (verified check and install)

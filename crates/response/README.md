@@ -7,7 +7,9 @@ No rule or event handler invokes the manual executor. The agent's
 `control::manual` worker owns `Policy`, authenticates local root, checks
 revisions and exemptions with the store and manages one-use previews that
 expire after 60 seconds including system suspend. It requires a live Linux
-`SO_PEERPIDFD` on x86_64 or aarch64.
+`SO_PEERPIDFD` on x86_64 or aarch64. The agent, not `Policy`, enforces the
+[portable upgrade interlock](../../docs/architecture/UPDATES.md#transactional-upgrade)
+for preview, apply and receipt-based recovery.
 
 - `Policy::prepare` checks eligibility and resolves a bounded `Plan`
   without acting. The operator supplies no target. Forward apply requires

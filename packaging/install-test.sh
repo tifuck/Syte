@@ -156,6 +156,129 @@ RECORDER
 failed_upgrade() {
 	cat > "$work/upgrade-recorder" <<'RECORDER'
 was_active=active
+state_exclusive() {
+	[ -n "$root" ] && [ "$state" -ef /proc/self/fd/7 ] || exit 1
+	busy=0
+	flock -s -n -E 42 "$state/." true || busy=$?
+	[ "$busy" = 42 ] || exit 1
+}
+interlocked() {
+	state_exclusive
+	[ -n "$root" ] && [ "$(stat -c %a "$store_backup")" = 700 ] || exit 1
+	busy=0
+	flock -s -n -E 42 "$root/" true || busy=$?
+	[ "$busy" = 42 ] || exit 1
+}
+transition_live() {
+	interlocked
+	[ "$barrier" = on ] && [ "$transition" -ef /proc/self/fd/6 ] && [ "$(stat -c %a "$transition")" = 700 ] || exit 1
+}
+sync() {
+	command sync "$@" || return 1
+	case "$*" in
+		"$store_backup ${store_backup%/*}")
+			interlocked
+			absent "$store_backup/store.db" || exit 1
+			marker_synced=yes ;;
+		"$transition $state")
+			[ "$marker_synced" = yes ] || exit 1
+			barrier=on data_synced=
+			transition_live ;;
+		"$root/$agent $root/${agent%/*}")
+			transition_live
+			if [ "${restored-}" = yes ]; then
+				absent "$root/$agent.portable-old" && [ "$(hash "$root/$agent")" = "$prior_agent_hash" ] || exit 1
+				data_synced=yes
+			else
+				[ -f "$root/$agent.portable-old" ] && cmp "$agent" "$root/$agent" || exit 1
+				guard_synced=yes
+			fi ;;
+		"$store_backup")
+			transition_live
+			for item in $store_present; do [ "$state/$item" -ef "$store_backup/$item" ] || exit 1; done
+			links_synced=yes ;;
+		"$state")
+			if absent "$transition"; then
+				[ "$barrier" = removing ] || exit 1
+				barrier=off
+			else
+				transition_live
+				data_synced=yes
+				if [ "$fault" = swapped ]; then
+					command mv "$transition" "$state/held-transition"
+					mkdir -m 0700 "$transition"
+					stat -c %i "$transition" > "$record.foreign"
+				fi
+			fi ;;
+		"$state $store_backup")
+			transition_live
+			cmp "$agent" "$root/$agent" && [ "$(cat "$state/store.db")" = store ] && absent "$state/store.db-shm" || exit 1
+			restored=yes ;;
+	esac
+}
+ln() {
+	case ${3-} in
+		"$root/$agent.portable-old") transition_live ;;
+		"$store_backup"/*) transition_live; [ "$guard_synced" = yes ] || exit 1 ;;
+	esac
+	command ln "$@"
+}
+# Change an expected source between the full precheck and its use.
+rm() {
+	if [ "${2-}" = "$state/store.db.portable-new" ]; then
+		case $fault in
+			restore_missing|restore_replaced|restore_linked)
+				transition_live
+				command mv "$store_backup/store.db" "$state/withheld" || exit 1
+				case $fault in
+					restore_replaced) cp -p "$state/withheld" "$store_backup/store.db" || exit 1 ;;
+					restore_linked) command ln -s "$state/withheld" "$store_backup/store.db" || exit 1 ;;
+				esac
+				echo changed-after-precheck ;;
+		esac
+	fi
+	command rm "$@"
+}
+mv() {
+	case $2 in
+		"$state/store.db.portable-new")
+			transition_live
+			[ "$guard_synced:$links_synced" = yes:yes ] && [ "$state/store.db" -ef "$store_backup/store.db" ] || exit 1
+			command mv "$@" || return 1
+			case $fault in
+				signal) echo interrupting-transaction; kill -TERM $$ ;;
+				death) echo copied-before-death; kill -KILL $$ ;;
+			esac
+			return 0 ;;
+		"$store_backup/store.db")
+			transition_live
+			[ "$fault" != restore ] || return 1
+			if [ "$fault" = restore_death ]; then
+				command mv "$@" || return 1
+				echo restored-before-death
+				kill -KILL $$
+			fi ;;
+		"$root/$agent.portable-old") transition_live; [ "$restored" = yes ] || exit 1 ;;
+	esac
+	command mv "$@"
+}
+rmdir() {
+	if [ "$1" = "$transition" ]; then
+		transition_live
+		[ "$data_synced" = yes ] || exit 1
+		command rmdir "$@" || return 1
+		barrier=removing
+		return 0
+	fi
+	interlocked
+	[ "$barrier" = off ] && absent "$transition" && absent "$root/$agent.portable-old" || exit 1
+	case $fault in
+		commit) kill -TERM $$ ;;
+		cleanup) return 1 ;;
+	esac
+	command rmdir "$@" || return 1
+	state_exclusive
+}
 property() {
 	case $1 in
 		ActiveState) echo inactive ;;
@@ -170,13 +293,24 @@ system() {
 	if [ -e "$root/$agent.portable-old" ]; then generation=new; fi
 	echo "$1 $generation" >> "$record"
 	case $1:$generation in
+		stop:old) state_exclusive ;;
 		start:new)
+			interlocked
+			[ "$barrier" = off ] && absent "$transition" || exit 1
 			[ -d "$store_backup" ] && [ "$(cat "$state/store.db")" = store ] || exit 1
+			for item in $store_present; do
+				cmp "$state/$item" "$store_backup/$item" && [ ! "$state/$item" -ef "$store_backup/$item" ] || exit 1
+			done
 			echo migrated > "$state/store.db"
+			if [ -f "$state/store.db-wal" ]; then echo changed > "$state/store.db-wal"; fi
 			echo shm > "$state/store.db-shm"
+			case $fault in commit|cleanup) return 0 ;; esac
 			echo interrupting-transaction
 			return 1 ;;
+		stop:new) interlocked; [ "$fault" != blocked ] ;;
 		start:old)
+			state_exclusive
+			[ "$barrier" = off ] && absent "$transition" || exit 1
 			[ "$(cat "$state/store.db")" = store ] && absent "$state/store.db-shm" && absent "$store_backup" ;;
 	esac
 }
@@ -191,12 +325,112 @@ RECORDER
 	' "$repo/packaging/install.sh" > install.sh
 	manifest 0.0.2
 	record=$work/calls
-	export record
+	fault=activation
+	export record fault
 	: > "$record"
+	# A shared lock on the same inode must prevent even the initial stop.
+	(
+		exec 6<"$state/."
+		flock -s -n 6
+		unchanged 'cannot lock the state directory for upgrade' apply
+		[ ! -s "$record" ] && [ ! -e "$state.portable-old" ] || exit 1
+	)
 	interrupted apply
 	if grep -Fq 'rollback incomplete' "$work/out"; then exit 1; fi
 	printf '%s\n' 'stop old' 'start new' 'stop new' 'reset-failed new' 'daemon-reload old' 'start old' 'is-active old' > "$work/expected"
 	cmp "$work/expected" "$record"
+
+	# TERM after only the first copy must restore both original inodes.
+	fault=signal
+	: > "$record"
+	interrupted apply
+	printf '%s\n' 'stop old' 'daemon-reload old' 'start old' 'is-active old' > "$work/expected"
+	cmp "$work/expected" "$record"
+
+	# Each incomplete transaction gets its own stage. Never recover by
+	# deleting a marker or trusting a receipt from a partial switch.
+	cp install.sh "$work/upgrade-script"
+	cp "$agent" "$work/upgrade-agent"
+	for fault in death blocked restore restore_death restore_missing restore_replaced restore_linked swapped cleanup commit; do (
+		stage=$work/upgrade-$fault
+		state=$stage/var/lib/syte
+		transition=$state/.portable-transition
+		mkdir -p "$stage/usr/lib" "$state"
+		cp "$os" "$stage/usr/lib/os-release"
+		cp "$repo/packaging/install.sh" install.sh
+		cp "$work/agent" "$agent"
+		manifest 0.0.1
+		apply
+		echo store > "$state/store.db"
+		echo wal > "$state/store.db-wal"
+		echo original > "$state/store.db-shm"
+		original=$(stat -c %i "$state/store.db")
+		cp "$work/upgrade-script" install.sh
+		cp "$work/upgrade-agent" "$agent"
+		manifest 0.0.2
+		: > "$record"
+		if [ "$fault" = commit ]; then apply; else refuse apply; fi
+		cmp "$agent" "$stage/$agent"
+		flock -s -n "$stage/" true
+		flock -s -n "$state/" true
+		printf '%s\n' 'stop old' > "$work/expected"
+		case $fault in death|swapped) ;; *) echo 'start new' >> "$work/expected" ;; esac
+		case $fault in
+			death)
+				grep -Fxq copied-before-death "$work/out"
+				# The new DB is live at the path but both sidecars still alias originals.
+				for side in store.db-wal store.db-shm; do
+					[ "$state/$side" -ef "$state.portable-old/$side" ] || exit 1
+				done ;;
+			swapped)
+				grep -Fq 'rollback incomplete' "$work/out"
+				[ "$(stat -c %i "$transition")" = "$(cat "$record.foreign")" ] ;;
+			blocked) grep -Fq 'rollback blocked' "$work/out"; echo 'stop new' >> "$work/expected" ;;
+			restore|restore_*)
+				if [ "$fault" != restore_death ]; then
+					grep -Fq 'rollback incomplete' "$work/out"
+					if [ "$fault" != restore ]; then
+						grep -Fxq changed-after-precheck "$work/out"
+						[ "$(stat -c %i "$state/withheld")" = "$original" ]
+						[ "$(cat "$state/store.db-wal")" = changed ] && [ "$(cat "$state/store.db-shm")" = shm ] || exit 1
+					fi
+				else
+					grep -Fxq restored-before-death "$work/out"
+					[ "$(stat -c %i "$state/store.db")" = "$original" ]
+					[ "$(cat "$state/store.db")" = store ]
+					[ "$(cat "$state/store.db-wal")" = changed ] && [ "$(cat "$state/store.db-shm")" = shm ] || exit 1
+				fi
+				printf '%s\n' 'stop new' 'reset-failed new' >> "$work/expected" ;;
+			cleanup) grep -Fq 'could not finish store backup cleanup' "$work/out" ;;
+			commit) [ ! -e "$state.portable-old" ] ;;
+		esac
+		cmp "$work/expected" "$record"
+		case $fault in
+			death|restore|restore_*|swapped)
+				[ -d "$transition" ] && [ "$(stat -c %a "$transition")" = 700 ] || exit 1
+				[ -z "$(find "$transition" -mindepth 1 -print -quit)" ] ;;
+			*) [ ! -e "$transition" ] && [ ! -L "$transition" ] || exit 1 ;;
+		esac
+		case $fault in
+			death|blocked|restore|restore_*|swapped)
+				cmp "$work/agent" "$stage/$agent.portable-old"
+				[ "$(cat "$state.portable-old/store.db-wal")" = wal ]
+				[ "$(cat "$state.portable-old/store.db-shm")" = original ]
+				case $fault in
+					restore_death|restore_missing) [ ! -e "$state.portable-old/store.db" ] ;;
+					restore_linked) [ -L "$state.portable-old/store.db" ] ;;
+					*)
+						[ "$(cat "$state.portable-old/store.db")" = store ]
+						[ ! "$state/store.db" -ef "$state.portable-old/store.db" ] ;;
+				esac ;;
+			*) [ ! -e "$stage/$agent.portable-old" ] ;;
+		esac
+		case $fault in death|restore_death|swapped) ;; *) [ "$(cat "$state/store.db")" = migrated ] ;; esac
+		if [ "$fault" != commit ]; then
+			[ -d "$state.portable-old" ]
+			unchanged 'unfinished store backup' apply
+		fi
+	); done
 }
 
 admin_link() {
@@ -652,6 +886,7 @@ cmp "$unit" "$stage/$unit"
 [ "$(stat -c %a "$stage/$config")" = 600 ]
 [ "$(stat -c %a "$stage/$ctl")" = 755 ]
 [ ! -e "$stage/usr/bin/syte-desktop" ]
+[ ! -e "$state" ] && [ ! -L "$state" ] || exit 1
 mkdir -p "$stage/var/lib/syte"
 echo retained > "$stage/var/lib/syte/state"
 chmod 0750 "$stage/var/lib/syte"
@@ -755,6 +990,23 @@ printf 'wal\n' > "$state/store.db-wal"
 store_inode=$(stat -c %i "$state/store.db")
 printf 'new build' >> "$agent"
 manifest 0.0.1
+transition=$state/.portable-transition
+mkdir -m 0700 "$transition"
+marker_inode=$(stat -c %i "$transition")
+unchanged 'unfinished store transition' apply
+unchanged 'unfinished store transition' sh "$remove" --stage "$stage" --all
+[ "$(stat -c %i "$transition")" = "$marker_inode" ]
+rmdir "$transition"
+: > "$transition"
+unchanged 'unfinished store transition' apply
+rm "$transition"
+ln -s missing "$transition"
+unchanged 'unfinished store transition' apply
+rm "$transition"
+ln -s "$work/foreign" "$state/store.db.portable-new"
+unchanged 'unfinished store copy' apply
+[ ! -e "$work/foreign" ]
+rm "$state/store.db.portable-new"
 apply
 cmp "$agent" "$stage/$agent"
 [ "$(cat "$state/store.db")" = store ] && [ "$(cat "$state/store.db-wal")" = wal ] || exit 1
@@ -763,6 +1015,18 @@ cmp "$agent" "$stage/$agent"
 mkdir "$state.portable-old"
 unchanged 'unfinished store backup' apply
 rmdir "$state.portable-old"
+: > "$state.portable-old"
+unchanged 'unfinished store backup' apply
+rm "$state.portable-old"
+ln -s missing "$state.portable-old"
+unchanged 'unfinished store backup' apply
+unchanged 'unfinished store backup' sh "$remove" --stage "$stage" --all
+rm "$state.portable-old"
+(
+	exec 8<"$stage/"
+	flock -s -n 8
+	unchanged 'another operation is in progress' apply
+)
 cp "$work/agent" "$agent"
 manifest 0.0.1
 apply
@@ -851,6 +1115,29 @@ owns_pack() {
 	apply
 	[ "$(stat -c %a "$stage/var/lib/syte-update")" = 755 ] || exit 1
 	[ "$(stat -c %a "$stage/var/lib/syte-update/status.json")" = 644 ] || exit 1
+	# Neither a file nor its parent may expose legacy diagnostics. Leave
+	# linked files and additional directory entries alone as well.
+	dir=$stage/var/lib/syte-update
+	status=$dir/status.json
+	chmod 0700 "$dir"
+	echo 'private legacy diagnostics' > "$status"
+	for perms in 600 644; do
+		chmod "$perms" "$status"
+		apply
+		[ "$(stat -c %a "$dir")" = 700 ] && [ "$(stat -c %a "$status")" = "$perms" ] || exit 1
+		grep -Fxq 'private legacy diagnostics' "$status"
+	done
+	: > "$status"
+	chmod 0600 "$status"
+	ln "$status" "$work/linked-empty"
+	apply
+	[ "$(stat -c %a "$dir")" = 700 ] && [ "$(stat -c %a "$work/linked-empty")" = 600 ] || exit 1
+	rm "$work/linked-empty"
+	echo private > "$dir/foreign"
+	apply
+	[ "$(stat -c %a "$dir")" = 700 ] && [ "$(stat -c %a "$status")" = 600 ] || exit 1
+	grep -Fxq private "$dir/foreign"
+	rm "$dir/foreign"
 	grep -Fq "  $update_timer" "$stage/usr/lib/syte/portable.sha256"
 	cmp "$update_timer" "$stage/$update_timer"
 	cmp "$update_service" "$stage/$update_service"

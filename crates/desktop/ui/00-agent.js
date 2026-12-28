@@ -539,6 +539,7 @@ window.Agent = (() => {
   // The recorded result of the last `syte-ctl update check`, not a
   // live check: the page never fetches releases or installs anything.
   const semver = x => typeof x === 'string' && /^(0|[1-9]\d{0,18})\.(0|[1-9]\d{0,18})\.(0|[1-9]\d{0,18})$/.test(x);
+  const updateErrors = ['update download failed', 'update installation failed; check installed version and service state'];
   async function updateStatus() {
     const data = await read('update.status');
     const s = data[0];
@@ -546,9 +547,13 @@ window.Agent = (() => {
       (s.latest_version === null || semver(s.latest_version)) && typeof s.verified === 'boolean' &&
       typeof s.update_available === 'boolean' && ['stable', 'beta'].includes(s.channel) &&
       (s.checked_at === null || (typeof s.checked_at === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(s.checked_at))) &&
-      (s.error === null || (typeof s.error === 'string' && s.error.length > 0 && s.error.length <= 512)) &&
-      (s.verified || s.latest_version === null) && (!s.update_available || (s.verified && s.checked_at !== null)));
-    return s;
+      (s.error === null || (typeof s.error === 'string' && s.error.length > 0 && wireText(s.error, 512) &&
+        !/[\u0000-\u001f\u007f-\u009f]/.test(s.error))) &&
+      s.verified === (s.latest_version !== null) && (!s.verified || s.checked_at !== null) &&
+      (!s.update_available || s.verified));
+    if (s.error === null) return s;
+    const error = updateErrors.find(reason => reason === s.error) ?? 'update failed; details unavailable';
+    return { ...s, error };
   }
 
   // Acknowledgement (docs/architecture/DESKTOP-ACK.md). The page only asks;

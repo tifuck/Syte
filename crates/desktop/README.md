@@ -186,10 +186,14 @@ an empty environment and the system default socket:
 - `allowlist.list`, `{before?}`: `allowlist list --json`. One page of up
   to 8 stored entries, same cursor rules with entry ids. Stored entries are
   not the effective engine allowlist; read-only access redacts names/notes.
-- `update.status`, `{}`: `update status --json`. The recorded result of the
-  last `update check` (docs/architecture/UPDATES.md), never a live check or
-  an install. Exactly seven fields; an available update requires a verified
-  signature and a check time.
+- `update.status`, `{}`: `update status --json`. The [seven
+  fields](../../docs/architecture/UPDATES.md#public-update-status) separate
+  `current_version` from the recorded manifest. They do not say whether
+  the receipt confirmed the version. On any recorded installation failure,
+  Settings shows **Last observed version**. Availability requires
+  verification, a manifest version and a check time.
+  The bridge validates the record before replacing unrecognized error text
+  from older CLIs with a fixed reason.
 - `observations`, `{}`: `observations --json`. One sample of at most 512
   processes and 4096 socket holders with both gap groups, `eligible`,
   `offered`, `stale` and `age_ns`. A cut list, a missing counter or more

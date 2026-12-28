@@ -60,6 +60,12 @@ store and a root agent in the initial user, PID and time namespaces. It is
 disabled under `cfg(test)` and `test-hooks`. It checks operator namespaces
 and liveness and handles one request at a time with a 10-second budget.
 The control thread waits up to 15 seconds. A timeout is not cancellation.
+The [portable upgrade interlocks](../../docs/architecture/UPDATES.md#transactional-upgrade)
+serve different purposes. `.portable-transition` blocks opening the store.
+During activation the completed copies can open, but the private directory
+lock and `/var/lib/syte.portable-old` still exclude manual requests. The
+store retains a manual request's shared lock through any delayed audit
+reconciliation. Health and status reads do not take it.
 
 Only configured `protect` allows forward apply. Rules remain capped at
 `audit`. The worker caches up to 32 one-use previews, including process
@@ -325,8 +331,9 @@ leaves the running configuration intact. Check the error line
 (`config.reload_failures`, `config.last_reload_failed`). Once the rule generation
 also passes the checks below, reloadable keys apply at once
 (`agent.log_level`; `control.client_buffer_bytes` for subscribers that
-attach later; `response.*` and `rules.*`), each change logged with old
-and new value, and restart-only keys keep their values with a warning.
+attach later; `response.*` and `rules.*`). Reload logs changes but hides
+both old and new `updates.repo` and `updates.base_url` values. Restart-only
+keys keep their values with a warning.
 The agent disarms the [lab responder](../../docs/architecture/RESPONSE.md#arming-and-opt-out)
 before reload. Refusal preserves reporting without rearming. If disarm
 fails, group closure is unconfirmed. Sensors, queue,

@@ -1,6 +1,6 @@
 (() => {
   'use strict';
-  const { register, el, text, items, button, icon, go, refresh } = window.Desktop;
+  const { register, el, items, button, icon, go, refresh } = window.Desktop;
 
   function panel(title, symbol) {
     const box = el('section', 'panel');
@@ -128,26 +128,25 @@
       el('p', 'mono', 'sudo syte-ctl update check'), el('p', 'mono', 'sudo syte-ctl update apply'));
     (async () => {
       try {
-        if (typeof Desktop.updateStatus !== 'function') {
-          throw new Error('This client cannot read update status. Check the desktop and CLI versions.');
-        }
         const s = await Desktop.updateStatus();
         if (signal.aborted) return;
         const checked = s.checked_at !== null;
-        const latest = s.latest_version === null ? 'Unknown' : `${s.latest_version} (signature verified)`;
-        const available = !checked ? 'Not checked yet' : s.update_available ? 'Yes' : s.error ? 'Unknown' : 'No, up to date';
+        const available = !checked ? 'Not checked yet' : s.update_available ? 'Yes' : s.error || !s.verified ? 'Unknown' : 'No';
+        const installFailed = s.error === 'update installation failed; check installed version and service state';
         state.replaceWith(facts([
-          ['Installed version', s.current_version], ['Latest verified release', latest],
+          [installFailed ? 'Last observed version' : 'Installed version', s.current_version],
+          ['Recorded manifest', s.latest_version ?? 'Unknown'],
+          ['Manifest signature', s.verified ? 'Verified at last check' : 'Not verified'],
           ['Update available', available], ['Channel', s.channel],
-          ['Last check', checked ? new Date(s.checked_at).toLocaleString() : 'Never']
+          ['Last recorded check', checked ? new Date(s.checked_at).toLocaleString() : 'Never']
         ]));
-        if (s.error) box.append(el('p', 'settings-audit', `Last check or install failed: ${text(s.error)}`));
-        box.append(commands);
-      } catch (error) {
+        if (s.error) box.append(el('p', 'settings-audit', s.error));
+        box.append(el('p', 'muted', 'A saved signature check does not confirm installation or current service health.'));
+      } catch {
         if (signal.aborted) return;
-        state.textContent = `${error.title || 'Update status unavailable'}. ${error.message}`;
-        box.append(commands);
+        state.textContent = 'Update status unavailable. Check the desktop and CLI versions.';
       }
+      box.append(commands);
     })();
     return box;
   }

@@ -29,12 +29,19 @@ Schema: [SCHEMA.md](SCHEMA.md). Coverage: [status](../../docs/status/README.md).
 
 ## Opening
 
-`Store::open(dir)` uses `<dir>/store.db`; the agent passes its state
-directory (`/var/lib/<name>/`). It creates `dir` (mode `0700`, only the
-last path component) and `store.db` (mode `0600`) if missing. The file is
-created with `O_EXCL` and its mode is set through the open descriptor, so
-no umask can widen it. SQLite gives the `-wal` and `-shm` files the mode of
-the database file, so they are `0600` too (tested).
+`Store::open(dir)` uses `<dir>/store.db`; the agent passes its state directory.
+The store creates `dir` if missing (mode `0700`, only the last component).
+The store checks that `<dir>/.portable-transition` is absent before creating
+`store.db` and again before opening the SQLite connection. Any entry, even
+a dangling symlink, gives `store unavailable: portable transition`. Lookup errors
+other than absence give `portable transition marker check failed`. Both block
+opening the store even after restart. The store never clears the marker.
+The separate [portable backup](../../docs/architecture/UPDATES.md#transactional-upgrade)
+blocks manual response, not opening the completed copies.
+
+A missing `store.db` is created with `O_EXCL` and its mode set to `0600`
+through the open descriptor, so no umask can widen it. SQLite gives the
+`-wal` and `-shm` files the database file's mode, `0600` (tested).
 
 The open is refused, with nothing repaired, when the directory, the
 database file or an existing `-wal`, `-shm` or `-journal` file is not owned

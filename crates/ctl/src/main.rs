@@ -263,16 +263,21 @@ commands:
                                   record the result in
                                   /var/lib/syte-update/status.json;
                                   run as root (agent.toml is root-only)
-  update status [--json]          the recorded result of the last check
-                                  (never checked before one); any user
+  update status [--json]          show the installed version and last
+                                  recorded check (any user). After a failed
+                                  install without a complete receipt, the
+                                  last observed version may be stale.
+                                  Verification covers the manifest signature,
+                                  not installation or service health
   update apply [--auto] [--config <path>] [--json]
                                   check, then download the bundle of this
                                   installation (cli or desktop), verify its
                                   size and SHA-256, unpack it privately and
-                                  run its install.sh, which restores the old
-                                  version and store if the new agent does
-                                  not come up healthy (root only); --auto
-                                  (the daily syte-update.timer) does
+                                  run its install.sh (root only). If
+                                  activation fails, the installer attempts
+                                  rollback. Check the installed version,
+                                  service state and store after failure.
+                                  --auto (the daily syte-update.timer) does
                                   nothing unless updates.enabled, and only
                                   checks unless updates.auto_apply
                                   update options for tests and staging:

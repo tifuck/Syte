@@ -171,10 +171,12 @@ usable. No background polling, command execution or mutations in screens.
   Both views show `Matches`, `Differs` or `Unknown` for the dpkg checksum.
   An absent comparison means unknown, not a mismatch. A large executable
   may take several samples to check.
-- `await Desktop.updateStatus()` returns the recorded result of the last
-  `syte-ctl update check` (seven fields; `checked_at` null when never
-  checked). Not an agent read: a failure does not mark the view. Settings
-  shows it with the root commands that check and install; the page never
+- `await Desktop.updateStatus()` reads [local update status](../../../docs/architecture/UPDATES.md#public-update-status),
+  not the agent. Settings labels `current_version` **Last observed version**
+  for every installation failure and **Installed version** otherwise.
+  The recorded manifest and check time are separate. Only fixed download
+  and installation reasons or a generic failure appear. Invalid or failed
+  reads hide the fields, not the administrator commands. The page never
   checks for or installs a release.
 - `Desktop.ackSupport()` resolves `available`, `missing`, `busy` or `absent`
   (no native channel). `Desktop.acknowledge(id, cursor, onState)` starts one

@@ -78,7 +78,9 @@ The types describe the wire format, not which events a sensor produces:
   with one of at most two trusted keys before any field is parsed; strict
   `#syte-release-manifest 1` parser (archive names, digests, sizes);
   `Manifest::assess` refuses downgrades, other architectures and channels
-  and too old installations (docs/architecture/UPDATES.md).
+  and too old installations. `update::public_error` returns only exact
+  [public reasons](../../docs/architecture/UPDATES.md#public-update-status) or a
+  fixed fallback. Validate the record before mapping its error.
 - `config.rs`: the agent configuration (`agent.toml`). `Config` with
   one section per component, `Config::from_toml_str` (size limit, TOML,
   unknown keys and sections refused, every value validated, checks across
@@ -87,7 +89,8 @@ The types describe the wire format, not which events a sensor produces:
   `GroupName`, `QueueCapacity`, `QueueBytes`, `ClientBufferBytes`,
   `LogLevel`, and for `[updates]` `RepoName`, `BaseUrl`, `PublicKeys`. `RELOAD` says per key whether a change applies on reload
   or needs a restart; `Config::reloaded` and `Config::changes` compute a
-  reload's result and its differences (secret values hidden). `NAME`
+  reload's result and its differences. Diagnostics and reload changes
+  hide the values of `updates.base_url` and `updates.repo`. `NAME`
   is the product name in one place; `CONFIG_PATH` the file and
   `SOCKET_PATH` the default control socket, both derived from it. The module
   docs give the conventions for new keys and what a reader of the file

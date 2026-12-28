@@ -13,6 +13,62 @@ document.addEventListener('DOMContentLoaded', () => {
     boot_id: scenario === 'rules-stale' ? restarted : boot,
     generation: '9007199254740993', configured_mode: off ? 'off' : 'protect'
   };
+  if (scenario?.startsWith('update-')) {
+    const variant = scenario.slice('update-'.length);
+    const download = 'update download failed';
+    const install = 'update installation failed; check installed version and service state';
+    const legacy = `${download}: https://example.com/mirror /srv/example <detail>`;
+    const reply = window.agentReply;
+    window.agentReply = response => {
+      const s = response.data?.[0];
+      if (s?.current_version) {
+        if (variant === 'fetch') Object.assign(s, { latest_version: null, verified: false, update_available: false, error: download });
+        if (variant === 'activation') s.error = install;
+        if (variant === 'legacy') s.error = legacy;
+        if (variant === 'invalid') s.error = { title: legacy, message: legacy };
+        if (variant === 'no-manifest') Object.assign(s, { update_available: false, latest_version: null });
+        if (variant === 'no-time') Object.assign(s, { update_available: false, checked_at: null });
+        if (variant === 'read-failure') return reply({ id: response.id, ok: false, data: [], error: legacy });
+        if (variant === 'success') Object.assign(s, { current_version: '0.2.0', update_available: false });
+        if (variant === 'never') Object.assign(s, { latest_version: null, verified: false, update_available: false, checked_at: null });
+      }
+      reply(response);
+    };
+    window.checkUpdateStatus = async () => {
+      const assert = (ok, message) => { if (!ok) throw new Error(message); };
+      const box = [...document.querySelectorAll('.settings-view section')].find(node => node.querySelector('h3')?.textContent === 'Updates');
+      assert(box?.querySelector('details') && box.scrollWidth <= box.clientWidth + 1, 'Open Settings and wait for Updates');
+      assert(!/example\.com|\/srv\/|<detail>|up to date/.test(box.textContent) && !box.querySelector('detail'), 'Unsafe update output');
+      const status = await Agent.updateStatus().catch(error => error);
+      if (['invalid', 'no-manifest', 'no-time', 'read-failure'].includes(variant)) {
+        const title = variant === 'read-failure' ? 'Read unavailable' : 'Invalid response';
+        assert(status.title === title && !box.querySelector('dl') && box.children.length === 3 &&
+          box.querySelector('[role="status"]')?.textContent === 'Update status unavailable. Check the desktop and CLI versions.',
+          'Accepted invalid update data or exposed a read error');
+        const commands = box.querySelector('details');
+        assert(commands.querySelector('summary')?.textContent === 'Administrator commands' &&
+          commands.textContent.includes('sudo syte-ctl update check') && commands.textContent.includes('sudo syte-ctl update apply'),
+          'Missing administrator commands');
+        return true;
+      }
+      const expected = { fetch: download, activation: install, legacy: 'update failed; details unavailable', success: null, never: null };
+      assert(Object.keys(status).length === 7 && status.error === expected[variant] &&
+        (box.querySelector('.settings-audit')?.textContent ?? null) === expected[variant], 'Wrong public update reason');
+      const facts = new Map([...box.querySelectorAll('dt')].map(dt => [dt.textContent, dt.nextElementSibling.textContent]));
+      const verified = variant !== 'fetch' && variant !== 'never';
+      const activation = variant === 'activation';
+      assert(!facts.has(activation ? 'Installed version' : 'Last observed version'), 'Misleading version label');
+      assert(facts.get(activation ? 'Last observed version' : 'Installed version') === (variant === 'success' ? '0.2.0' : '0.1.0') &&
+        facts.get('Recorded manifest') === (verified ? '0.2.0' : 'Unknown') &&
+        facts.get('Manifest signature') === (verified ? 'Verified at last check' : 'Not verified') &&
+        box.textContent.includes('does not confirm installation or current service health'), 'Manifest confused with activation');
+      const available = variant === 'never' ? 'Not checked yet' : variant === 'fetch' ? 'Unknown' : variant === 'success' ? 'No' : 'Yes';
+      assert(facts.get('Update available') === available && facts.get('Channel') === 'stable' &&
+        facts.get('Last recorded check') === (variant === 'never' ? 'Never' : new Date('2026-12-17T08:30:00Z').toLocaleString()),
+        'Lost update history');
+      return true;
+    };
+  }
   if (scenario?.startsWith('rules-preexec-')) {
     const reply = window.agentReply;
     const variant = scenario.slice('rules-preexec-'.length);

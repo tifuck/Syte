@@ -27,6 +27,10 @@ pub enum Error {
         /// The cause.
         source: io::Error,
     },
+    /// A portable transition marker blocks database access.
+    PortableTransition,
+    /// The store could not determine whether a transition marker exists.
+    PortableTransitionCheckFailed,
     /// The state directory path exists but is not a directory.
     NotADirectory(PathBuf),
     /// A database file (or its `-wal`, `-shm` or `-journal` side file) is
@@ -122,6 +126,10 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
+            Self::PortableTransition => f.write_str("store unavailable: portable transition"),
+            Self::PortableTransitionCheckFailed => {
+                f.write_str("portable transition marker check failed")
+            }
             Self::NotADirectory(path) => write!(f, "{}: not a directory", path.display()),
             Self::NotAFile(path) => write!(f, "{}: not a regular file", path.display()),
             Self::Permissions { path, mode } => write!(

@@ -100,9 +100,10 @@ a mirror signed with another key; it is never tried next to them. A
 malformed key (not a 56-character `RW...` line) or more than two keys
 refuse the file, as for every other key.
 
-Use credential-free mirror URLs and paths. `updates.base_url` is not a
-secret field: it can appear in command arguments, reload diagnostics and
-the locally readable update status. Never put credentials in `agent.toml`.
+Use credential-free mirror URLs and paths. Configuration errors and
+reload changes hide the values of `updates.base_url` and `updates.repo`,
+but the URL still reaches curl's arguments. Never put credentials in
+`agent.toml`.
 
 ## Flow
 
@@ -115,61 +116,133 @@ the locally readable update status. Never put credentials in `agent.toml`.
    `--max-filesize` bounds; `ctl` also stops oversized downloads.
 3. Verify the signature with each configured key (at most two), or with
    the built-in release key when none is configured.
-4. Parse the manifest; compare with the installed version (the first
-   field of `/usr/lib/syte/portable.sha256`, or the CLI build version
-   if the receipt is absent):
+4. Parse the manifest. Compare against the first field of
+   `/usr/lib/syte/portable.sha256`. If the receipt is missing, use the CLI
+   build version as the comparison baseline, not proof of installation:
    - other `arch` or `channel`: refused;
    - `version` equal: up to date;
    - `version` older: downgrade refused;
-   - installed older than `min_agent`: refused (upgrade by hand);
+   - comparison version older than `min_agent`: refused (upgrade by hand);
    - otherwise: update available.
-5. Try to save `/var/lib/syte-update/status.json` (`0644`, written to a
-   temporary file and renamed; the system directory must be root's and
-   closed to other writers, and is set to `0755`). Early errors or a
-   failed save can leave a previous result in place.
+5. Try to save `/var/lib/syte-update/status.json`. Its directory must be
+   root-owned and closed to other writers. Sync and rename the new `0644`
+   file first. The CLI can widen directory permissions to `0755` only if
+   the new file is single-linked and alone there. Other entries, even stale
+   temporary files, can leave status private. A failed save may leave an
+   earlier record.
 
-`update apply` (root) runs the check, then:
+Before any release check, `update apply` (root) and an install-enabled
+`apply --auto` require a complete portable receipt header. If that initial
+header is missing or invalid, even a retry stops before fetching or replacing
+the saved result. `update check` and check-only timer runs can still use the
+CLI version when the receipt is absent.
 
-1. Pick the bundle of the installed mode (receipt: `cli`, or `desktop`
-   with the user from `/usr/lib/syte/desktop-user`).
+For an eligible release with installation enabled:
+
+1. Reread the receipt and require the same comparison version. Select
+   the CLI or desktop bundle from its mode (`desktop-userns` also selects
+   desktop).
 2. Download it; refuse it unless size and SHA-256 equal the signed values.
 3. Unpack with `/usr/bin/tar` into the private directory; require exactly
    the bundle's directory, then require its `release.manifest` to name the
-   signed version, architecture and exec-sensor digest.
+   signed version, architecture and exec-sensor digest. Only then, for a
+   desktop install, read the enrolled user from `/usr/lib/syte/desktop-user`.
+   By this point the new check may already have replaced the saved result.
 4. Run the bundle's `install.sh` with `--cli` or `--desktop --user <user>`
    and `--sha256 <digest of release.manifest>`; the signed archive digest
    authenticates that file transitively.
+5. Require both installer success and a portable receipt matching the
+   target version and installation mode. The CLI build version is not a
+   substitute for a missing receipt here.
 
-`update status` is an unprivileged local read, not a check. It reads the
-installed version and the saved record (or reports no check), clearing
-availability if the recorded release is no longer newer. It reads no
-configuration and contacts neither the agent nor the release source.
-`verified` describes the last recorded manifest, not successful activation
-or current health. Desktop Settings uses this same command (`update.status`);
-it never checks or installs.
+## Public update status
+
+`update status` is a local, unprivileged read. It needs no configuration,
+agent or network access. Its seven JSON fields are `current_version`,
+`latest_version`, `update_available`, `verified`, `channel`, `checked_at`
+and `error`. A missing status record gives no check time. Normally the CLI
+refreshes `current_version` from the receipt, falling back to its own build
+version if the receipt is missing. It clears availability if the recorded
+release is no longer newer.
+
+**Installation failure:** `apply` rereads the receipt even on failure.
+When the installation error below is recorded, `status` refreshes the
+version only from a complete receipt header. Without one it keeps the
+saved version and availability. CLI text then says `last observed` with
+`(no current receipt confirmation)` instead of `current version`.
+
+A complete receipt can show the target version even when the mode was
+wrong. JSON has no receipt-confirmation field. Settings therefore shows
+**Last observed version** for every recorded installation failure. Neither
+the version nor a verified manifest proves installation, rollback or health.
+
+The updater does not forward curl, tar or installer output. `error` is
+null or a fixed reason. Fetch failure gives `update download failed`;
+installer failure gives `update installation failed; check installed version and service state`.
+The CLI and desktop bridge validate records before mapping unrecognized
+error text, even a known reason with extra detail, to
+`update failed; details unavailable`. Settings shows only the two specific
+reasons above or the fallback. It never checks or installs a release.
+
+Reading a legacy record does not rewrite it. Older clients, existing files
+and past logs can still expose details. Treat them as sensitive.
 
 ## Transactional upgrade
 
 `install.sh` stages files and attempts rollback on activation failure.
-This is not an atomic snapshot of the host.
+This is not an atomic snapshot of the host. The installation-root lock
+(fd 9) serializes installers only.
 
-1. Stop the old agent (the timer stops with it).
-2. If the agent bytes change and SQLite files exist, hard-link those files
-   (`store.db`, `-wal`, `-shm`, `-journal`) into `/var/lib/syte.portable-old/`
-   (`0700`). Put verified copies (`cp -p`, compared with `cmp`) in their
-   place. An unchanged agent uses the existing store directly.
-3. Replace files and start the agent. Check the executable and main PID,
+1. On upgrade, take a separate nonblocking exclusive `flock` (fd 7) on
+   the existing, trusted `0700` state directory `/var/lib/syte` before
+   stopping the old agent. Hold it through commit or rollback. A conflict
+   stops the upgrade before service shutdown. An absent directory has no
+   store to restore; the installer does not create it for locking.
+2. Stop the old agent (the timer stops with it). If agent bytes change,
+   recheck the locked state directory and record the SQLite file identities.
+   For existing files, create the empty `0700` backup directory
+   `/var/lib/syte.portable-old` and sync it and its parent. Then create and
+   pin the empty `0700` marker directory `/var/lib/syte/.portable-transition`
+   and sync it and its parent.
+3. Replace the managed files. Sync the guarded executable and its directory,
+   then confirm marker ownership. **Only now** hard-link each existing
+   SQLite file (`store.db`, `-wal`, `-shm` and `-journal`) into the backup.
+   Sync the linked files and backup directory before substituting verified,
+   synced copies (`cp -p`, `cmp`). Sync the state directory, remove the
+   transition marker and sync its parent before startup. Unchanged agent
+   bytes require no store copies.
+4. Start the replacement. Check the executable and main PID,
    active service and one `ctl status` sample with the expected version,
    default pack version, no pack refusal, a positive rule count, built-in
    process sensor, attached exec/fork/exit hooks and `alerts.store_available`
    set. Desktop installs also check the socket ACL and unprivileged reads.
    This does not test alert writes, end-to-end detection, network or file
    coverage, or future service health.
-4. After the gate passes, discard backups. On failure before that point,
-   attempt to stop the replacement, restore managed files and any saved
-   SQLite originals, and restart the old agent only if previously active.
-   A blocked stop, incomplete rollback or abrupt interruption can require
-   manual recovery. Check the actual service and store after a failure.
+5. On success, discard backups. On rollback, confirm the replacement has
+   stopped. Re-establish the transition marker and sync it and its parent.
+   Check original identities and link counts before restoration and again
+   at use. An interrupted link pass can leave originals only in place;
+   once copying starts, each original needs its backup link. Restore and
+   sync the SQLite originals before restoring the old executable. Verify
+   its original digest and sync it and its directory before removing the
+   transition marker. Sync the state directory before releasing the backup.
+   A failed stop or store restore blocks rollback.
+   Restart the old agent only if previously active.
+
+The two markers have different lifetimes:
+
+- While `.portable-transition` exists, [store open](../../crates/store/README.md#opening)
+  fails before SQLite access, including on restart. An unexpected entry or
+  failed check blocks the switch. The installer removes only its own marker.
+- `/var/lib/syte.portable-old` stays through activation until commit or
+  restoration. The replacement can open the completed copies and serve
+  health checks. The private directory lock and the backup each block
+  [manual response](RESPONSE.md#request-and-confirmation), not ordinary
+  status reads. The backup still blocks guarded requests if
+  the installer dies and its lock is released.
+
+Older releases may lack these checks. Inspect service and store state after
+interruption; do not remove either marker to bypass recovery.
 
 Restoring SQLite originals discards changes made to the copies. It does
 not reverse host actions or restore vault contents. Before upgrading,

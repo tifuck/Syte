@@ -400,7 +400,9 @@ not stock monitoring.
 Stock builds include [`syte-ctl respond`](../../crates/ctl/README.md#manual-response)
 for local root only. Even preview requires `SO_PEERPIDFD` (Linux 6.5+ or a
 working backport) on x86_64 or aarch64.
-Preview is audited and takes no action. Forward actions require an open
+The [portable upgrade interlock](../architecture/UPDATES.md#transactional-upgrade)
+can make preview, apply and recovery unavailable. A successful preview is
+audited and takes no action. Forward actions require an open
 behavior or malware alert from this agent run, less than five minutes old,
 with high or critical severity, at least medium confidence and triggering
 events. Manual scan results alone do not qualify. Apply requires configured
@@ -456,9 +458,27 @@ and restore, kills and firewall actions [remain unverified live](REMAINING.md#3-
   (P0.1.14, P0.1.15, P0.2.12, P5.3.5, P5.3.8, P10.3.4, P10.3.5)
 - `syte-ctl update check|status|apply` handles signed **whole-bundle**
   releases, not independent packs. Scheduled checks and automatic updates
-  are opt-in. The [release helper](../../scripts/README.md#optional-release)
+  are opt-in. [Update status](../architecture/UPDATES.md#public-update-status)
+  separates the reported version from the recorded manifest. After an
+  installation failure without a usable receipt the version can be stale.
+  Success requires a matching receipt. An interrupted store
+  switch can block store open even after restart. New diagnostics use fixed
+  reasons; reads do not sanitize old files. The [release helper](../../scripts/README.md#optional-release)
   can merge a version-only PR or prepare a tagged draft. Signing and
   publication remain separate maintainer steps. (P6.2.1)
+- **Portable update checks.** Unprivileged worker and store tests confirmed
+  that the response lock survived delayed audit finalization and failed
+  reconciliation. Staged installer checks covered lock contention, missing
+  backups and interruptions during copy and rollback using placeholder
+  DB, WAL and SHM files. A separate store-open guard unit test used a real
+  SQLite database and its WAL and SHM files.
+  A local signed mirror exercised download failures, simulated installer
+  failures, receipt mismatches, legacy records and the timer’s `--auto`
+  CLI output. All nine [Settings fixtures](../../tests/desktop-ui/rules-settings/README.md#saved-update-status)
+  passed at both browser widths. These checks did not activate a system
+  service, perform live response actions on a host or guest, or verify the
+  installed journal or native Settings. The [release gates](REMAINING.md#safety-and-release-gates)
+  remain open.
 - The unprivileged GTK 3 / WebKitGTK 4.1 app has ten read-only screens for
   overview, alerts, processes, network, files, quarantine, allowlist, response
   log, rules and settings. Overview and Settings share the CLI's health

@@ -285,6 +285,11 @@ backport) on x86_64 or aarch64. The CLI and agent must both be in the
 initial PID and time namespaces. Admin-group read access is not enough.
 See [live coverage](../../docs/status/README.md#experimental-manual-response).
 
+A [portable upgrade](../../docs/architecture/UPDATES.md#transactional-upgrade) can make
+`respond` unavailable, even for preview or recovery. Check the installation
+and any unfinished backup before requesting a fresh preview. Do not reuse
+an apply token.
+
 Copy the complete `<boot-uuid>/<event-id>` from `alerts list` and inspect it with
 `alerts show`. Do not supply a PID, path or address. A forward action
 requires an unacknowledged behavior or malware alert from this agent boot,
@@ -787,9 +792,9 @@ strings.
 
 ## Updates
 
-`update check`, `update status` and `update apply` fetch, verify and install
-minisign-signed releases of the portable bundles; the whole flow, threat
-model and key rotation are in
+`update check` verifies a signed release, `update apply` can install it,
+and `update status` reads local records only. The flow, threat model and
+key rotation are in
 [docs/architecture/UPDATES.md](../../docs/architecture/UPDATES.md). The
 agent never connects out; `ctl` runs `/usr/bin/curl` (posix_spawn, no
 HTTP or TLS code linked, HTTPS only, or `file://` for a configured local
@@ -797,26 +802,38 @@ mirror) and `/usr/bin/tar`, then the bundle's own `install.sh`.
 
 - `check` reads `[updates]` from `agent.toml` (root-only: run as root, or
   `--config` with an own file), verifies the manifest's signature before
-  reading it, compares versions and writes
-  `/var/lib/syte-update/status.json` (`0644`, so `update status`
-  and the desktop read it unprivileged). Exit 1 when the release is
-  refused or cannot be fetched; the status records why.
-- `status` prints that record (`checked_at: null` and "never" before a
-  check); no network, any user.
-- `apply` (root) checks, then downloads the bundle of the installed mode
-  (receipt `/usr/lib/syte/portable.sha256`: `cli` or `desktop`,
-  with the enrolled user), verifies its size and SHA-256 and its own
-  `release.manifest` against the signed manifest, unpacks it in a private
-  directory and runs `install.sh`, which rolls back binaries and store on a
-  failed start. `--auto` (the daily `syte-update.timer`) does
-  nothing unless `updates.enabled`, only checks unless also
-  `updates.auto_apply`, and prints nothing when up to date.
+  reading it, compares versions and tries to save the result in
+  `/var/lib/syte-update/status.json` (`0644`). A refused release or failed
+  fetch exits 1. Early errors or a failed save can leave stale status.
+- `status` reads local records without privilege. A missing status record
+  gives `checked_at: null` (text: “never”); an older one may be unreadable.
+  A missing receipt normally gives the CLI version. Only a recorded
+  installation failure **without** a complete receipt header changes the
+  text label from `current version` to `last observed`. In that case the CLI
+  keeps the saved `current_version` rather than substituting its own version.
+- `apply` (root) requires a valid `/usr/lib/syte/portable.sha256` header
+  before checking, including on retries and install-enabled timer runs.
+  A missing or invalid initial receipt header causes exit 1 without replacing
+  the saved result. For an eligible release, `apply` rechecks the receipt
+  version, selects the bundle, verifies size and SHA-256 before unpacking,
+  then checks `release.manifest` against the signed manifest. It reads desktop
+  enrollment only then, before running `install.sh`. The new check may already
+  have replaced the saved result.
+  For an installation to succeed the installer must
+  exit successfully and the portable receipt must match the target version
+  and mode. The CLI's own version cannot replace that receipt. Rollback is
+  best effort. On failure check the installed version and service separately.
+  `--auto` (the daily timer) does nothing unless `updates.enabled`, only
+  checks unless also `updates.auto_apply`, and prints nothing when up to date.
 - `--root <dir>` and `--status-file <path>` exist for staged tests
   (`install.sh --stage`).
 
 Output (`--json`): `current_version`, `latest_version` (verified only),
 `update_available`, `verified`, `channel`, `checked_at` (RFC 3339 UTC,
-seconds), `error`.
+seconds), `error` (null or a [fixed reason](../../docs/architecture/UPDATES.md#public-update-status)).
+`verified` refers to the recorded manifest, even if installation failed.
+A successful status read does not confirm service health or rewrite a
+legacy record.
 
 ## Exit codes
 

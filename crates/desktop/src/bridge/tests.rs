@@ -247,10 +247,18 @@ fn update_status_is_a_fixed_read_of_an_honest_record() {
         ("checked_at", json!(null)),
         ("error", json!("line\nbreak")),
         ("error", json!("")),
+        ("error", json!("x".repeat(513))),
+        ("error", json!({"message": "update download failed"})),
         ("extra", json!(1)),
     ] {
         let mut invalid = available.clone();
         invalid[key] = bad;
+        assert_eq!(one(&op, &invalid), Err(PROTOCOL), "{key}");
+    }
+    for key in ["latest_version", "checked_at"] {
+        let mut invalid = available.clone();
+        invalid["update_available"] = json!(false);
+        invalid[key] = Value::Null;
         assert_eq!(one(&op, &invalid), Err(PROTOCOL), "{key}");
     }
     // An unverified record never announces an update.
@@ -258,6 +266,27 @@ fn update_status_is_a_fixed_read_of_an_honest_record() {
     unverified["update_available"] = json!(true);
     unverified["checked_at"] = json!("2026-12-17T08:30:00Z");
     assert_eq!(one(&op, &unverified), Err(PROTOCOL));
+}
+
+#[test]
+fn update_status_redacts_legacy_errors_without_changing_the_record() {
+    let op = Operation::UpdateStatus {};
+    let download = "update download failed";
+    let install = "update installation failed; check installed version and service state";
+    let legacy = "update download failed: https://example.com/mirror /srv/example <detail>";
+    for (message, expected) in [
+        (download, download),
+        (install, install),
+        (legacy, "update failed; details unavailable"),
+    ] {
+        let mut status = json!({
+            "current_version":"0.1.0","latest_version":"0.2.0","update_available":true,
+            "verified":true,"channel":"stable","checked_at":"2026-12-17T08:30:00Z","error":message
+        });
+        let rows = one(&op, &status).unwrap();
+        status["error"] = json!(expected);
+        assert_eq!(rows, [status]);
+    }
 }
 
 #[test]
