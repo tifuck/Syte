@@ -1,18 +1,22 @@
-//! Optional, host-only packet observations. No process attribution, delivery
-//! inference or connection to the event pipeline beyond status counters.
+//! Optional, host-only packet observations. Legacy packets have no process
+//! attribution. Separately gated DNS evidence can use verified UDP sends.
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use syte_common::{CheckHistory, CheckScope, CheckTimes, Counter, Ident, UdpObservation};
+use syte_common::{CheckHistory, CheckScope, CheckTimes, Counter, Ident, MonoTime, UdpObservation};
 
 use crate::pipeline::CounterSource;
 
+use self::dns::Scope;
+use self::packet::Packet;
+
+pub(crate) mod dns;
 mod filter;
 mod host;
 mod packet;
@@ -45,7 +49,26 @@ pub(crate) struct Datagrams {
     queries: AtomicU64,
     history: CheckHistory,
     stop: AtomicBool,
-    queue: Mutex<VecDeque<UdpObservation>>,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    // Startup ceiling, never raised on reload. No socket opens without the
+    // daemon's UDP opt-in and start() also requires the DNS question opt-in.
+    scope: Scope,
+    queue: VecDeque<UdpObservation>,
+    dns: dns::Tracker,
+}
+
+impl State {
+    fn expire(&mut self, now: u64) {
+        for p in &mut self.queue {
+            if now.saturating_sub(p.at.as_nanos()) >= dns::RETENTION {
+                p.query = None;
+            }
+        }
+    }
 }
 
 impl fmt::Debug for Datagrams {
@@ -56,6 +79,8 @@ impl fmt::Debug for Datagrams {
 
 impl CounterSource for Datagrams {
     fn counters(&self, out: &mut Vec<Counter>) {
+        let state = self.state();
+        let dns = &state.dns.counts;
         let active = self.active.load(Ordering::Acquire);
         let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
         // Derive the total from the same samples even across a worker update.
@@ -76,6 +101,19 @@ impl CounterSource for Datagrams {
             ("network.udp.invalid", load(&self.invalid)),
             ("network.dns.enabled", load(&self.enabled)),
             ("network.dns.queries", load(&self.queries)),
+            (
+                "network.dns.answer_tracking",
+                u64::from(state.dns.epoch().is_some()),
+            ),
+            ("network.dns.matched", dns.matched),
+            ("network.dns.unsupported", dns.unsupported),
+            ("network.dns.unmatched", dns.unmatched),
+            ("network.dns.ambiguous", dns.ambiguous),
+            ("network.dns.timeouts", dns.timeout),
+            ("network.dns.unattributed", dns.unattributed),
+            ("network.dns.expired", dns.expired),
+            ("network.dns.dropped", dns.dropped),
+            ("network.dns.gaps", dns.gaps),
         ] {
             if let Ok(name) = Ident::new(name) {
                 out.push(Counter { name, value });
@@ -112,20 +150,48 @@ fn record_checks(
 }
 
 impl Datagrams {
-    pub(crate) fn recent(&self) -> Vec<UdpObservation> {
-        let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        queue.iter().cloned().collect()
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn record(&self, observation: Option<UdpObservation>) -> bool {
-        let Some(packet) = observation else {
+    pub(crate) fn recent(&self) -> Vec<UdpObservation> {
+        let mut state = self.state();
+        state.expire(crate::alerts::boot_ns());
+        state.queue.iter().cloned().collect()
+    }
+
+    /// Only reduce scope. Discard queued evidence before the locked socket
+    /// is replaced. Restoring collection requires a fresh worker on restart.
+    pub(crate) fn restrict(&self, udp_monitor: bool, dns_queries: bool, answers: bool) {
+        if !udp_monitor {
+            self.clear();
+            return;
+        }
+        let scope = if !dns_queries {
+            Scope::Off
+        } else if answers {
+            Scope::Answers
+        } else {
+            Scope::Questions
+        };
+        let mut state = self.state();
+        if state.scope > scope {
+            state.scope = scope;
+            self.pause_locked(&mut state);
+        }
+    }
+
+    fn record(&self, state: &mut State, observation: Option<Packet>) -> bool {
+        let Some(Packet {
+            observation: packet,
+            dns,
+        }) = observation
+        else {
             self.invalid.fetch_add(1, Ordering::Relaxed);
             return false;
         };
-        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.stop.load(Ordering::Relaxed) {
-            return false;
-        }
+        state.dns.record(&packet, dns);
+        let queue = &mut state.queue;
         let count = if packet.outbound {
             &self.sent
         } else {
@@ -143,27 +209,45 @@ impl Datagrams {
         question
     }
 
-    fn publish(&self, packets: impl Iterator<Item = Option<UdpObservation>>, drops: u64) -> bool {
+    fn publish(
+        &self,
+        packets: impl Iterator<Item = Option<Packet>>,
+        drops: u64,
+        scope: Scope,
+        checked: u64,
+    ) -> bool {
         add(&self.kernel_dropped, drops);
+        let mut state = self.state();
+        if self.stop.load(Ordering::Relaxed) || state.scope != scope {
+            add(&self.other_discarded, packets.count() as u64);
+            return false;
+        }
+        if drops != 0 {
+            state.dns.gap(checked);
+        }
         let mut question = false;
         for packet in packets {
-            question |= self.record(packet);
+            question |= self.record(&mut state, packet);
         }
+        state.dns.checked(checked);
+        state.expire(checked);
         question
     }
 
     fn pause(&self) {
+        self.pause_locked(&mut self.state());
+    }
+
+    fn pause_locked(&self, state: &mut State) {
         self.enabled.store(0, Ordering::Relaxed);
         self.active.store(0, Ordering::Release);
-        self.queue
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        state.queue.clear();
+        state.dns.reset(None, 0);
     }
 
     fn failed(
         &self,
-        pending: &mut Vec<Option<UdpObservation>>,
+        pending: &mut Vec<Option<Packet>>,
         failure: Failure,
         kernel_drops: io::Result<u64>,
         retry: Duration,
@@ -210,6 +294,56 @@ impl Datagrams {
     }
 }
 
+// The live network worker, not an observations client, owns this stream.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "crate-local integration hooks for the optional network worker"
+    )
+)]
+impl Datagrams {
+    /// Construct only under a separate, affirmative network monitoring opt-in.
+    /// start() still enforces the legacy DNS flag before opening a socket.
+    pub(crate) fn with_dns_answers() -> Self {
+        Self {
+            state: Mutex::new(State {
+                scope: Scope::Answers,
+                ..State::default()
+            }),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn observe_dns_send(&self, send: dns::DnsSend) {
+        self.state().dns.send(send);
+    }
+
+    /// Call on lost or incomplete send metadata before consuming more rows.
+    pub(crate) fn dns_gap(&self) {
+        self.state().dns.gap(crate::alerts::boot_ns());
+    }
+
+    pub(crate) fn dns_epoch(&self) -> Option<u64> {
+        self.state().dns.epoch()
+    }
+
+    /// Single consumer. Pass the CLOCK_BOOTTIME watermark through which all
+    /// send metadata is accounted for, not the latest timestamp seen. None
+    /// emits rows without caller attribution. Invalidate cached rows on epoch
+    /// mismatch (including None), policy change or row expiry.
+    pub(crate) fn drain_dns(
+        &self,
+        sends_through: Option<MonoTime>,
+    ) -> Option<(u64, Vec<dns::DnsEvidence>)> {
+        let mut state = self.state();
+        Some((
+            state.dns.epoch()?,
+            state.dns.drain(crate::alerts::boot_ns(), sends_through),
+        ))
+    }
+}
+
 pub(super) struct Worker {
     stats: Arc<Datagrams>,
     thread: JoinHandle<()>,
@@ -238,9 +372,10 @@ pub(super) fn start(stats: Arc<Datagrams>, dns_queries: bool) -> io::Result<Work
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    stats.restrict(true, dns_queries, true);
     let shared = Arc::clone(&stats);
     let thread = thread::Builder::new().name("udp".into()).spawn(move || {
-        let result = std::panic::catch_unwind(|| monitor(&shared, dns_queries));
+        let result = std::panic::catch_unwind(|| monitor(&shared));
         shared.clear();
         if result.is_err() {
             log::error!("UDP monitoring stopped unexpectedly");
@@ -251,21 +386,31 @@ pub(super) fn start(stats: Arc<Datagrams>, dns_queries: bool) -> io::Result<Work
 
 // A locked filter must never outlive its address snapshot. Discard the
 // uncertain batch, old history and socket before retrying from scratch.
-fn monitor(stats: &Datagrams, dns: bool) {
+fn monitor(stats: &Datagrams) {
     let mut retry = FIRST_RETRY;
     let mut pending = Vec::with_capacity(BATCH);
     while !stats.stop.load(Ordering::Relaxed) {
-        let (error, failure, drops) = match socket::Capture::open(dns) {
+        let scope = stats.state().scope;
+        let (error, failure, drops) = match socket::Capture::open(scope) {
             Err(error) => (error, Failure::Capture, Ok(0)),
             Ok(socket) => {
-                if stats.stop.load(Ordering::Relaxed) {
-                    return;
+                let mut state = stats.state();
+                if stats.stop.load(Ordering::Relaxed) || state.scope != scope {
+                    continue;
                 }
                 let started = Instant::now();
-                stats.enabled.store(u64::from(dns), Ordering::Relaxed);
+                state.dns.reset(socket.netns, crate::alerts::boot_ns());
+                stats
+                    .enabled
+                    .store(u64::from(scope != Scope::Off), Ordering::Relaxed);
                 stats.active.store(1, Ordering::Release);
-                let Err((error, failure)) = collect(stats, &socket, dns, &mut pending) else {
-                    return;
+                drop(state);
+                let Err((error, failure)) = collect(stats, &socket, scope, &mut pending) else {
+                    match socket.drops() {
+                        Ok(n) => add(&stats.kernel_dropped, n),
+                        Err(_) => add(&stats.stats_failed, 1),
+                    }
+                    continue;
                 };
                 if started.elapsed() >= MAX_RETRY {
                     retry = FIRST_RETRY;
@@ -285,22 +430,38 @@ fn monitor(stats: &Datagrams, dns: bool) {
 fn collect(
     stats: &Datagrams,
     socket: &socket::Capture,
-    dns_queries: bool,
-    pending: &mut Vec<Option<UdpObservation>>,
+    scope: Scope,
+    pending: &mut Vec<Option<Packet>>,
 ) -> Result<(), (io::Error, Failure)> {
     let mut checked = Instant::now();
-    while !stats.stop.load(Ordering::Relaxed) {
+    let mut last_empty = crate::alerts::boot_ns();
+    while !stats.stop.load(Ordering::Relaxed) && stats.state().scope == scope {
         let start = Instant::now();
+        let batch_start = crate::alerts::boot_ns();
         // Nonblocking reads, including invalid packets, share the same budget.
         // The bounded socket queue sheds excess traffic; PACKET_STATISTICS
         // returns and resets its drop count, not a cumulative total.
+        let mut empty = false;
         for _ in 0..BATCH {
-            match socket.receive(dns_queries) {
+            match socket.receive() {
                 Ok(packet) => pending.push(packet),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    empty = true;
+                    break;
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err((e, Failure::Capture)),
             }
+        }
+        // Timestamps are read times. Without a recent empty queue we cannot
+        // bound packet delay or rule out a still-queued conflicting reply.
+        if scope == Scope::Answers
+            && (!empty || crate::alerts::boot_ns().saturating_sub(last_empty) > dns::SEND_SKEW)
+        {
+            stats.dns_gap();
+        }
+        if empty {
+            last_empty = batch_start;
         }
         let recheck = !pending.is_empty() || checked.elapsed() >= Duration::from_secs(1);
         if recheck {
@@ -308,7 +469,7 @@ fn collect(
             checked = Instant::now();
         }
         let drops = socket.drops().map_err(|e| (e, Failure::Statistics))?;
-        let question = stats.publish(pending.drain(..), drops);
+        let question = stats.publish(pending.drain(..), drops, scope, batch_start);
         record_checks(recheck, question, crate::alerts::boot_ns, |scope, now| {
             stats.history.record(scope, now);
         });
