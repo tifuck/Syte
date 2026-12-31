@@ -1,0 +1,925 @@
+//! Network history and detection on the alert path: synthetic facts through
+//! the real network worker, no socket and no sensor.
+
+use sha2::Digest;
+use syte_common::{
+    Connection, Direction, DnsEvidence, NetActor, NetPhase, NetworkCoverage, NetworkFact,
+    NetworkPage, NetworkParams, NetworkRecord, Protocol, SocketKey,
+};
+use syte_engine::ioc::network::{Approval, NetworkIndicators};
+use syte_store::NetworkAppend;
+
+use super::*;
+use crate::alerts::network::{Indicators, Source};
+use crate::network::{Hooks, Network, Worker as NetworkWorker};
+use crate::network_sources::{Scope, SourceError};
+
+const ALL: &str = "[agent]\nnetwork_monitor = true\nnetwork_accounting = true\nnetwork_detection = true\nudp_monitor = true\ndns_queries = true\n[store]\nnetwork_history_ms = 60000";
+const HISTORY: &str = "[agent]\nnetwork_monitor = true\n[store]\nnetwork_history_ms = 60000";
+const DETECT: &str = "[agent]\nnetwork_monitor = true\nnetwork_detection = true";
+const NO_DETECTION: &str = "[agent]\nnetwork_monitor = true";
+const LISTED: &str = "192.0.2.55:443";
+const OFF: &str = "format: 1\noverride: LNX-C2-0001\nmode: off\n";
+
+fn config(text: &str) -> Config {
+    Config::from_toml_str(text).unwrap()
+}
+
+fn approved(kind: &str, entry: &str, lifetime: u64) -> NetworkIndicators {
+    let now = health_clock().1;
+    let published = now.to_string();
+    let day = published.split_once('T').unwrap().0;
+    let list = format!(
+        "#ioc-list 1\n#type: {kind}\n#id: local-{kind}\n#source: in-house\n\
+         #license: MIT OR Apache-2.0\n#date: {day}\n{entry}\n"
+    );
+    let approval = Approval {
+        sha256: Sha256::from_bytes(sha2::Sha256::digest(&list).into()),
+        published: now,
+        expires: WallTime::from_unix_nanos(now.as_unix_nanos() + lifetime),
+    };
+    NetworkIndicators::load(&[(list.as_bytes(), approval)], Some(now)).unwrap()
+}
+
+struct Fixed(NetworkIndicators);
+
+impl Indicators for Fixed {
+    fn current(
+        &mut self,
+        now: Option<WallTime>,
+    ) -> Result<Option<&NetworkIndicators>, SourceError> {
+        now.ok_or(SourceError::Clock)?;
+        Ok(Some(&self.0))
+    }
+}
+
+fn no_lists(_: Scope, _: Option<WallTime>) -> (Result<usize, SourceError>, Source) {
+    (Ok(0), None)
+}
+
+fn peers(scope: Scope, now: Option<WallTime>) -> (Result<usize, SourceError>, Source) {
+    assert!(scope.indicators && !scope.context && now.is_some());
+    (
+        Ok(1),
+        Some(Box::new(Fixed(approved(
+            "ip",
+            "192.0.2.55\n2001:db8:5::/48",
+            3600 * SEC,
+        )))),
+    )
+}
+
+fn names(scope: Scope, _: Option<WallTime>) -> (Result<usize, SourceError>, Source) {
+    assert!(scope.dns);
+    (
+        Ok(1),
+        Some(Box::new(Fixed(approved(
+            "domain",
+            "*.example.com",
+            3600 * SEC,
+        )))),
+    )
+}
+
+/// Approved when loaded, expired at the first lookup.
+fn expired(_: Scope, _: Option<WallTime>) -> (Result<usize, SourceError>, Source) {
+    (
+        Ok(1),
+        Some(Box::new(Fixed(approved("ip", "192.0.2.55", 1)))),
+    )
+}
+
+type Load = fn(Scope, Option<WallTime>) -> (Result<usize, SourceError>, Source);
+
+fn connect(
+    path: &mut AlertPath,
+    text: &str,
+    load: Load,
+) -> (Network, NetworkWorker, NetworkControl) {
+    let config = config(text);
+    let (hooks, mut link) = path.connect_network(BOOT, &config).unwrap();
+    link.load = load;
+    let (net, worker) = Network::start(BOOT, &config, hooks).unwrap();
+    let control = link.connect(net.clone());
+    let lists = control.reload(&config);
+    assert!(lists.is_ok());
+    (net, worker, control)
+}
+
+/// The live consumer over a started service, without its `/proc` worker.
+struct Rig {
+    service: AlertService,
+    live: LiveRules,
+    net: Network,
+    worker: NetworkWorker,
+    control: NetworkControl,
+    flags: HealthFlags,
+    ids: EventStamper,
+    tree: ProcessTree,
+    tmp: TempDir,
+}
+
+impl Rig {
+    fn new(label: &str, text: &str, local: &str, load: Load) -> Self {
+        Self::with_ordinary(label, text, local, load, false)
+    }
+
+    /// With `ordinary`, the operator's own old list in `rules.d` has
+    /// [`LISTED`].
+    fn with_ordinary(label: &str, text: &str, local: &str, load: Load, ordinary: bool) -> Self {
+        use crate::reload::{Outcome, reload};
+
+        let fx = Fixture::new(label);
+        let rules = live_config(&fx.tmp, local);
+        if ordinary {
+            let root = fx.tmp.path();
+            let list = root.join("rules.d/blocked.ioc.txt");
+            fs::write(
+                &list,
+                "#ioc-list 1\n#type: ip\n#id: local-blocked\n#source: in-house\n\
+                 #license: MIT OR Apache-2.0\n#date: 2020-01-01\n192.0.2.55\n",
+            )
+            .unwrap();
+            fs::set_permissions(&list, Permissions::from_mode(0o600)).unwrap();
+            let outcome = reload(
+                &rules,
+                &root.join("agent.toml"),
+                Ok(((*rules.current()).clone(), Origin::File)),
+                |next, running| crate::rules::load(next, Some(running), &root.join("passwd")),
+                |_| {},
+            );
+            assert!(matches!(outcome, Outcome::Reloaded { .. }));
+            assert_eq!(rules.rules().ioc().ip_len(), 1);
+        }
+        let mut path = fx.path;
+        let (net, worker, control) = connect(&mut path, text, load);
+        let (mut live, _) = LiveRules::new(rules, Some(path), Arc::default());
+        live.exec = ExecIoc::channels(Arc::default()).0;
+        Self {
+            service: fx.service,
+            live,
+            net,
+            worker,
+            control,
+            flags: HealthFlags::default(),
+            ids: stamper(),
+            tree: ProcessTree::new(8, 1 << 20),
+            tmp: fx.tmp,
+        }
+    }
+
+    fn counter(&self, name: &str) -> u64 {
+        counter(&self.service.stats(), name)
+    }
+
+    fn event(&mut self, sensor: SensorEvent) -> Event {
+        let event = self.ids.stamp(sensor).unwrap();
+        self.tree.observe(&event);
+        self.live
+            .consume_stamped(event.clone(), Some(&self.tree), &self.flags, &mut self.ids);
+        event
+    }
+
+    /// Polls as the stage does until `done` observations are in.
+    fn observe(&mut self, done: u64) {
+        let deadline = Instant::now() + WAIT;
+        while self.counter("alerts.network_observed") < done {
+            assert!(Instant::now() < deadline, "live evidence not observed");
+            self.live.idle();
+            let wait = self.live.health(&self.flags, &mut self.ids);
+            assert!(wait.is_some_and(|w| w <= Duration::from_millis(100)));
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The documented order: consumer, alerts, network worker.
+    fn finish(self) -> Vec<StoredAlert> {
+        self.finish_with(|_| ()).0
+    }
+
+    /// Also reads the state directory before it is removed.
+    fn finish_with<T>(mut self, read: impl FnOnce(&Path) -> T) -> (Vec<StoredAlert>, T) {
+        self.live.finish(&self.flags, &mut self.ids);
+        let deadline = Instant::now() + WAIT;
+        assert!(self.service.shutdown(deadline));
+        assert!(self.worker.shutdown(deadline));
+        let state = self.tmp.path().join("state");
+        (reopened(&state), read(&state))
+    }
+}
+
+fn fact(lifetime: u64, peer: &str) -> NetworkFact {
+    let (at, wall) = health_clock();
+    NetworkFact {
+        at,
+        wall,
+        phase: NetPhase::Attempt,
+        socket: Some(SocketKey { netns: 5, lifetime }),
+        connection: Connection {
+            protocol: Protocol::Tcp,
+            direction: Some(Direction::Outbound),
+            local: Some("192.0.2.1:40000".parse().unwrap()),
+            remote: Some(peer.parse().unwrap()),
+        },
+        process: Some(ProcessKey::new(42, 1)),
+        actor: NetActor::Caller,
+        cgroup: None,
+        ifindex: None,
+        started: None,
+        errno: None,
+        traffic: None,
+    }
+}
+
+/// The stamped side of the same connection.
+fn connected(fact: &NetworkFact) -> SensorEvent {
+    SensorEvent {
+        ts_mono_ns: fact.at,
+        ts_wall: fact.wall,
+        proc: fact.process.map(ProcessRef::new),
+        payload: EventPayload::NetConnect(Connection {
+            local: None,
+            ..fact.connection.clone()
+        }),
+    }
+}
+
+fn executed(path: &str) -> SensorEvent {
+    let mut event = bash(42, None, "unit");
+    (event.ts_mono_ns, event.ts_wall) = health_clock();
+    event.proc = Some(ProcessRef::with_snapshot(
+        ProcessKey::new(42, 1),
+        Arc::new(ProcessSnapshot {
+            exe: Some(path.into()),
+            exe_id: Some(FileId::new(1, 7)),
+            ..ProcessSnapshot::default()
+        }),
+    ));
+    event
+}
+
+fn ids(alerts: &[StoredAlert]) -> Vec<String> {
+    let mut ids: Vec<_> = alerts
+        .iter()
+        .map(|a| String::from_utf8(rule_of(a)).unwrap())
+        .collect();
+    ids.sort();
+    ids
+}
+
+fn title(alert: &StoredAlert) -> String {
+    alert.alert().unwrap().title.to_string()
+}
+
+fn rows(state: &Path) -> Vec<NetworkRecord> {
+    let scope = NetworkCoverage::from(&config(ALL));
+    let store = Store::open(state).unwrap();
+    let mut rows = Vec::new();
+    let mut params = NetworkParams::default();
+    loop {
+        let page = store
+            .list_network(&params, &scope, health_clock().1)
+            .unwrap();
+        rows.extend_from_slice(page.records.items());
+        params.before = page.next_before;
+        if params.before.is_none() {
+            return rows;
+        }
+    }
+}
+
+fn kept(state: &Path) {
+    let fact = fact(1, LISTED);
+    let record = NetworkRecord {
+        boot_id: BootId::from_bytes([3; 16]),
+        seq: 1,
+        fact,
+        event: None,
+        executable: None,
+    };
+    let stored = Store::open(state)
+        .unwrap()
+        .append_network(
+            &[record],
+            &NetworkCoverage::from(&config(ALL)),
+            health_clock().1,
+            u64::MAX,
+        )
+        .unwrap();
+    assert_eq!(stored, NetworkAppend::Stored { removed: 0 });
+}
+
+fn history(net: &Network, params: NetworkParams) -> Option<NetworkPage> {
+    let hub = feed_hub(1 << 10);
+    let pending = net.history(params, &hub).unwrap().unwrap();
+    let page = pending.answer.recv_timeout(WAIT).ok()?;
+    net.snapshot(params, Some((pending.generation, page)))
+        .map(|(page, _)| page)
+}
+
+#[test]
+fn network_disabled_has_no_hooks_work_counters_or_rows() {
+    for text in ["", "[agent]\nnetwork_monitor = true"] {
+        let tmp = TempDir::new("network-off");
+        let state = tmp.path().join("state");
+        kept(&state);
+        let mut fx = Fixture::start(tmp);
+        let (hooks, _link) = fx.path.connect_network(BOOT, &config(text)).unwrap();
+        let Hooks {
+            detection,
+            store,
+            history,
+        } = &hooks;
+        assert!(detection.is_none() && store.is_none() && history.is_none());
+        assert!(fx.path.network.is_none());
+        assert_eq!(
+            fx.path.connect_network(BOOT, &config(ALL)).err(),
+            Some(Refused::Busy)
+        );
+        let names = fx.stats().counters();
+        assert!(names.iter().all(|c| !c.name.as_str().contains("network")));
+        fx.health_at(AgentAlert::QueueLoss, 1);
+        assert_eq!(fx.alerts().len(), 1);
+        let rules = Arc::new(ConfigState::new(
+            Config::default(),
+            Origin::File,
+            Rules::empty(),
+        ));
+        let (mut live, _) = LiveRules::new(rules, Some(fx.path), Arc::default());
+        assert_eq!(live.health(&fx.flags, &mut fx.stamper), None);
+        assert!(fx.service.shutdown(Instant::now() + WAIT));
+        assert!(rows(&state).is_empty(), "an earlier run's rows are cleared");
+    }
+}
+
+#[test]
+fn history_stores_batches_serves_only_the_current_scope_and_clears_on_opt_out() {
+    let mut fx = Fixture::new("network-history");
+    let stats = fx.stats();
+    let (net, worker, control) = connect(&mut fx.path, HISTORY, no_lists);
+    for id in 1..=70 {
+        assert!(net.try_send(fact(id, LISTED)));
+    }
+    test_support::wait_until("every record is stored", || {
+        counter(&stats, "alerts.network_stored") == 70
+    });
+    let params = NetworkParams::default();
+    let first = history(&net, params).unwrap();
+    assert_eq!(first.records.items().len(), 64);
+    assert_eq!(first.records.items()[0].seq, 70);
+    assert_eq!(first.gaps.store, None);
+    let next = NetworkParams {
+        before: first.next_before,
+        ..params
+    };
+    let last = history(&net, next).unwrap();
+    assert!(last.continues(&first, &next) && last.next_before.is_none());
+    assert_eq!(last.records.items().len(), 6);
+
+    // Hidden for the rest of the run, without hiding newer records.
+    assert_eq!(control.pause(true), Ok(0));
+    assert_eq!(control.pause(false), Ok(0));
+    let resumed = history(&net, params).unwrap();
+    assert!(resumed.records.items().is_empty() && !resumed.gaps.cursor_lost);
+    assert!(history(&net, next).unwrap().gaps.cursor_lost);
+    assert!(net.try_send(fact(71, LISTED)));
+    test_support::wait_until("the new record is stored", || {
+        counter(&stats, "alerts.network_stored") == 71
+    });
+    for limit in [1, 64] {
+        let page = history(&net, NetworkParams { limit, ..params }).unwrap();
+        assert_eq!(page.records.items().len(), 1);
+        assert_eq!(page.records.items()[0].seq, 71);
+        assert_eq!(page.next_before, None);
+    }
+
+    assert_eq!(
+        control.reload(&config("[agent]\nnetwork_monitor = true")),
+        Ok(0)
+    );
+    assert!(net.try_send(fact(72, LISTED)));
+    assert_eq!(counter(&stats, "alerts.network_store_lost"), 0);
+    let (_tmp, state) = fx.shutdown();
+    assert!(worker.shutdown(Instant::now() + WAIT));
+    assert!(rows(&state).is_empty());
+}
+
+#[test]
+fn records_without_room_are_reported_and_alerts_take_their_space() {
+    let tmp = TempDir::new("network-full");
+    let (mut path, _client, requests, stats) = detached();
+    let (mut worker, _forgotten) = worker_with(&tmp, Arc::clone(&path.shared));
+    let (net, thread, _control) = connect(&mut path, HISTORY, no_lists);
+    worker.run(requests.try_recv().unwrap());
+    let send = |id| {
+        assert!(net.try_send(fact(id, LISTED)));
+        test_support::wait_until("the worker recorded it", || {
+            net.page(NetworkParams::default())
+                .is_some_and(|p| p.records.items().first().is_some_and(|r| r.seq == id))
+        });
+    };
+    send(1);
+    worker.maintain_network();
+    worker.turn_network();
+    assert_eq!(counter(&stats, "alerts.network_stored"), 1);
+
+    // Space for the alert only once the retained record is gone.
+    let mut tries = 0;
+    let done = write_first(
+        &mut worker.store,
+        worker.network.as_deref_mut(),
+        health_clock,
+        |_| {
+            tries += 1;
+            if tries == 1 {
+                Err(syte_store::Error::Capacity)
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert!(done.is_ok());
+    let losses = || {
+        (
+            counter(&stats, "alerts.network_store_lost"),
+            counter(&stats, "alerts.network_cleared"),
+        )
+    };
+    assert_eq!(losses(), (1, 1));
+    let again = write_first(
+        &mut worker.store,
+        worker.network.as_deref_mut(),
+        health_clock,
+        |_| Err::<(), _>(syte_store::Error::Capacity),
+    );
+    assert!(matches!(again, Err(syte_store::Error::Capacity)));
+
+    // Still the same episode: counted, not announced again.
+    let turn = |worker: &mut Worker| {
+        worker.maintain_network();
+        thread::sleep(Duration::from_millis(250));
+        worker.turn_network();
+        worker.maintain_network();
+    };
+    let full = syte_store::NETWORK_HEADROOM_BYTES;
+    worker.retention.max_bytes = full;
+    send(2);
+    turn(&mut worker);
+    assert_eq!(losses(), (2, 1));
+    // A stored record ends it. Then the next refusal clears that one too.
+    worker.retention.max_bytes = u64::MAX;
+    send(3);
+    turn(&mut worker);
+    assert_eq!(counter(&stats, "alerts.network_stored"), 2);
+    assert_eq!(losses(), (2, 1));
+    worker.retention.max_bytes = full;
+    send(4);
+    turn(&mut worker);
+    assert_eq!(losses(), (4, 2));
+    assert_eq!(counter(&stats, "alerts.network_stored"), 2);
+    let gaps = net.page(NetworkParams::default()).unwrap().gaps;
+    assert_eq!(gaps.store, Some(4), "reported to the client too");
+    // `status` holds 256 counters and other sources leave room for these.
+    let network = |c: &Counter| c.name.as_str().starts_with("alerts.network_");
+    assert_eq!(stats.counters().iter().filter(|c| network(c)).count(), 5);
+    assert_eq!(stats.delivery(), DeliveryHealth::default());
+    assert!(thread.shutdown(Instant::now() + WAIT));
+}
+
+#[test]
+fn a_changed_scope_withdraws_queued_records_without_calling_them_lost() {
+    let tmp = TempDir::new("network-stale");
+    let (mut path, _client, requests, stats) = detached();
+    let (mut worker, _forgotten) = worker_with(&tmp, Arc::clone(&path.shared));
+    let (net, thread, control) = connect(&mut path, HISTORY, no_lists);
+    worker.run(requests.try_recv().unwrap());
+    for id in 1..=3 {
+        assert!(net.try_send(fact(id, LISTED)));
+    }
+    test_support::wait_until("the worker queued them", || {
+        net.page(NetworkParams::default())
+            .is_some_and(|p| p.records.items().len() == 3)
+    });
+    assert_eq!(control.pause(true), Ok(0));
+    worker.maintain_network();
+    worker.turn_network();
+    assert!(worker.network.is_some(), "paused, not off");
+    assert_eq!(counter(&stats, "alerts.network_stored"), 0);
+    assert_eq!(counter(&stats, "alerts.network_store_lost"), 0);
+    assert_eq!(control.reload(&Config::default()), Ok(0));
+    worker.maintain_network();
+    assert!(worker.network.is_none(), "off for the rest of the run");
+    drop(worker);
+    assert!(rows(&tmp.path().join("state")).is_empty());
+    assert!(thread.shutdown(Instant::now() + WAIT));
+}
+
+/// Fills the record queue beyond its end while the `alerts` thread is held.
+fn saturate(net: &Network) -> u64 {
+    let sent = 300;
+    for id in 1..=sent {
+        while !net.try_send(fact(id, LISTED)) {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    test_support::wait_until("the queue is full", || {
+        net.page(NetworkParams::default())
+            .is_some_and(|p| p.records.items().first().is_some_and(|r| r.seq == sent))
+    });
+    // The inbox may have been full on the way, which says nothing here.
+    let gaps = net.page(NetworkParams::default()).unwrap().gaps;
+    assert_eq!(gaps.store, Some(sent - 256));
+    256
+}
+
+#[test]
+fn a_saturated_record_queue_costs_alerts_nothing_and_drains_after_them() {
+    let tmp = TempDir::new("network-saturated");
+    let (mut path, client, requests, stats) = detached();
+    let (mut worker, _forgotten) = worker_with(&tmp, Arc::clone(&path.shared));
+    let (net, thread, _control) = connect(&mut path, HISTORY, no_lists);
+    worker.run(requests.try_recv().unwrap());
+    let queued = saturate(&net);
+    let flags = HealthFlags::default();
+    let mut ids = stamper();
+    for n in 0..WRITES_MAX as u64 {
+        flags.raise(AgentAlert::QueueLoss);
+        path.poll_health(&flags, at(n * 700), |e| ids.stamp(e));
+    }
+    let reads: Vec<_> = (0..READS_MAX)
+        .map(|_| client.request(ClientRequest::Get(key(0))).unwrap())
+        .collect();
+    assert_eq!(counter(&stats, "alerts.store_refused"), 0);
+    assert_eq!(counter(&stats, "alerts.read_refused"), 0);
+    // A request always goes first, even with a full record queue.
+    let mut taken = 0;
+    for request in requests.try_iter() {
+        worker.maintain_network();
+        worker.run(request);
+        taken += 1;
+        assert_eq!(counter(&stats, "alerts.network_stored"), 0);
+    }
+    assert_eq!(taken, WRITES_MAX + READS_MAX);
+    assert_eq!(counter(&stats, "alerts.stored"), WRITES_MAX as u64);
+    drop(reads);
+
+    path.requests.try_send(Request::Stop).ok().unwrap();
+    path.shared
+        .shutdown_deadline
+        .set(Instant::now() + SHUTDOWN_RESERVE)
+        .unwrap();
+    path.shared.stopping.store(true, Ordering::Release);
+    test_support::within("serve", move || serve(worker, requests));
+    assert_eq!(counter(&stats, "alerts.network_stored"), queued);
+    assert_eq!(counter(&stats, "alerts.network_store_lost"), 0);
+    assert_eq!(rows(&tmp.path().join("state")).len(), 256);
+    assert!(!stats.delivery().degraded);
+    assert!(thread.shutdown(Instant::now() + WAIT));
+}
+
+#[test]
+fn shutdown_without_time_left_stores_the_alerts_and_counts_the_records() {
+    let tmp = TempDir::new("network-late");
+    let (mut path, _client, requests, stats) = detached();
+    let (mut worker, _forgotten) = worker_with(&tmp, Arc::clone(&path.shared));
+    let (net, thread, _control) = connect(&mut path, HISTORY, no_lists);
+    worker.run(requests.try_recv().unwrap());
+    let queued = saturate(&net);
+    let flags = HealthFlags::default();
+    flags.raise(AgentAlert::QueueLoss);
+    let mut ids = stamper();
+    path.poll_health(&flags, at(1), |e| ids.stamp(e));
+    path.shared.shutdown_deadline.set(Instant::now()).unwrap();
+    path.shared.stopping.store(true, Ordering::Release);
+    test_support::within("serve", move || serve(worker, requests));
+    assert_eq!(counter(&stats, "alerts.stored"), 1);
+    assert_eq!(counter(&stats, "alerts.network_stored"), 0);
+    assert_eq!(counter(&stats, "alerts.network_store_lost"), queued);
+    assert!(thread.shutdown(Instant::now() + WAIT));
+}
+
+#[test]
+fn one_live_fact_raises_one_alert_that_admits_it_has_no_event_and_history_none() {
+    let mut rig = Rig::new("network-live", ALL, "", peers);
+    let live = fact(1, LISTED);
+    assert!(rig.net.try_send(live.clone()));
+    rig.observe(1);
+    test_support::wait_until("the record is stored", || {
+        rig.counter("alerts.network_stored") == 1
+    });
+    // Neither a page, a durable page nor a repeated delivery is live input.
+    assert_eq!(
+        history(&rig.net, NetworkParams::default())
+            .unwrap()
+            .records
+            .items()
+            .len(),
+        1
+    );
+    assert!(rig.net.page(NetworkParams::default()).is_some());
+    assert!(rig.net.try_send(live.clone()));
+    rig.live.health(&rig.flags, &mut rig.ids);
+    let alerts = rig.finish();
+    assert_eq!(ids(&alerts), ["network:listed-peer"]);
+    assert_eq!(count_of(&alerts[0]), 1);
+    assert!(
+        title(&alerts[0]).ends_with("; no original event, cites the live socket record"),
+        "{}",
+        title(&alerts[0])
+    );
+    let alert = alerts[0].alert().unwrap();
+    assert_eq!(alert.severity, Severity::Medium);
+    assert!(alert.evidence.events.items().is_empty());
+    assert_eq!(alert.evidence.connections.items(), [live.connection]);
+}
+
+#[test]
+fn a_linked_start_is_reported_once_and_other_rules_do_not_need_the_direct_one() {
+    for (local, expected) in [
+        ("", vec!["LNX-C2-0001", "LNX-C2-0002"]),
+        (OFF, vec!["LNX-C2-0002", "network:listed-peer"]),
+    ] {
+        for fact_first in [true, false] {
+            let mut rig = Rig::new("network-linked", DETECT, local, peers);
+            let exec = rig.event(executed("/dev/shm/example"));
+            let live = fact(1, LISTED);
+            if fact_first {
+                assert!(rig.net.try_send(live.clone()));
+                test_support::wait_until("the fact is live", || {
+                    rig.net
+                        .page(NetworkParams::default())
+                        .is_some_and(|p| !p.records.items().is_empty())
+                });
+                rig.live.health(&rig.flags, &mut rig.ids);
+            }
+            let start = rig.event(connected(&live));
+            if !fact_first {
+                assert!(rig.net.try_send(live));
+            }
+            rig.observe(1);
+            let (alerts, cited) = rig.finish_with(|state| {
+                let store = Store::open(state).unwrap();
+                let cited = |alert: &StoredAlert| {
+                    let detail = store.get_alert(alert.event.key()).unwrap().unwrap();
+                    detail.events.iter().map(Event::key).collect::<Vec<_>>()
+                };
+                reopened(state).iter().map(cited).collect::<Vec<_>>()
+            });
+            let network: Vec<_> = ids(&alerts)
+                .into_iter()
+                .filter(|id| id.starts_with("LNX-C2") || id.starts_with("network:"))
+                .collect();
+            assert_eq!(network, expected);
+            for (alert, cited) in alerts.iter().zip(cited) {
+                match rule_of(alert).as_slice() {
+                    b"LNX-C2-0001" => assert_eq!(cited, [start.key()]),
+                    b"LNX-C2-0002" | b"network:listed-peer" => {
+                        assert_eq!(cited, [exec.key(), start.key()]);
+                        assert!(!title(alert).contains("no original event"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_approval_adds_to_the_ordinary_list_and_never_takes_from_it() {
+    const DIRECT: &str = "LNX-C2-0001";
+    const SEQUENCE: &str = "LNX-C2-0002";
+    const FACT: &str = "network:listed-peer";
+    // The rule's own title, as without detection, or the lists it names.
+    const PLAIN: &str = "Network connection with an IP address on an indicator list";
+    const APPROVED: &str = "; approved list local-ip (192.0.2.55/32, published ";
+    const ALSO: &str = "; also on ordinary local list local-blocked";
+    type Case = (
+        &'static str,
+        &'static str,
+        bool,
+        Load,
+        &'static [&'static str],
+        &'static [&'static str],
+        &'static [&'static str],
+    );
+    // (case, override, on the ordinary list, approval, rules without
+    //  detection, rules with it, what the direct alert's title adds)
+    let cases: [Case; 9] = [
+        (
+            "ordinary only",
+            "",
+            true,
+            no_lists,
+            &[DIRECT],
+            &[DIRECT],
+            &[],
+        ),
+        (
+            "approved only",
+            "",
+            false,
+            peers,
+            &[SEQUENCE],
+            &[DIRECT, SEQUENCE],
+            &[APPROVED],
+        ),
+        (
+            "both",
+            "",
+            true,
+            peers,
+            &[DIRECT],
+            &[DIRECT],
+            &[APPROVED, ALSO],
+        ),
+        (
+            "neither",
+            "",
+            false,
+            no_lists,
+            &[SEQUENCE],
+            &[SEQUENCE],
+            &[],
+        ),
+        (
+            "expired, ordinary",
+            "",
+            true,
+            expired,
+            &[DIRECT],
+            &[DIRECT],
+            &[],
+        ),
+        (
+            "expired only",
+            "",
+            false,
+            expired,
+            &[SEQUENCE],
+            &[SEQUENCE],
+            &[],
+        ),
+        (
+            "disabled, ordinary",
+            OFF,
+            true,
+            no_lists,
+            &[SEQUENCE],
+            &[SEQUENCE],
+            &[],
+        ),
+        (
+            "disabled, approved",
+            OFF,
+            false,
+            peers,
+            &[SEQUENCE],
+            &[SEQUENCE, FACT],
+            &[],
+        ),
+        (
+            "disabled, both",
+            OFF,
+            true,
+            peers,
+            &[SEQUENCE],
+            &[SEQUENCE, FACT],
+            &[],
+        ),
+    ];
+    let check = |(case, local, ordinary, load, without, with, adds): Case| {
+        let mut seen = Vec::new();
+        for (text, expected) in [(NO_DETECTION, without), (DETECT, with)] {
+            let mut rig = Rig::with_ordinary("network-table", text, local, load, ordinary);
+            rig.event(executed("/dev/shm/example"));
+            let live = fact(1, LISTED);
+            rig.event(connected(&live));
+            if text == DETECT {
+                assert!(rig.net.try_send(live));
+                rig.observe(1);
+            }
+            let mut alerts = rig.finish();
+            alerts.retain(|a| !rule_of(a).starts_with(b"LNX-EXEC-"));
+            alerts.sort_by_key(rule_of);
+            assert_eq!(ids(&alerts), expected, "{case}");
+            if let Some(direct) = alerts.iter().find(|a| rule_of(a) == DIRECT.as_bytes()) {
+                let title = title(direct);
+                let rest = title.strip_prefix(PLAIN).unwrap();
+                let adds = if text == DETECT { adds } else { &[] };
+                assert!(
+                    adds.iter().all(|part| rest.contains(part)),
+                    "{case}: {title}"
+                );
+                assert_eq!(rest.is_empty(), adds.is_empty(), "{case}: {title}");
+                assert_eq!(rest.contains(ALSO), adds.contains(&ALSO), "{case}: {title}");
+            }
+            seen.push(alerts);
+        }
+        // Whatever an alert says without detection, it says with it.
+        for before in &seen[0] {
+            let after = seen[1].iter().find(|a| rule_of(a) == rule_of(before));
+            let (before, after) = (before.alert().unwrap(), after.unwrap().alert().unwrap());
+            assert_eq!(before.severity, after.severity, "{case}");
+            assert_eq!(before.confidence, after.confidence, "{case}");
+            assert_eq!(before.category, after.category, "{case}");
+            assert_eq!(before.count, after.count, "{case}");
+            assert_eq!(before.evidence.events, after.evidence.events, "{case}");
+        }
+    };
+    // Each case loads the whole pack twice.
+    thread::scope(|scope| {
+        for case in cases {
+            scope.spawn(move || check(case));
+        }
+    });
+}
+
+#[test]
+fn new_peers_are_counted_and_never_alert() {
+    let mut rig = Rig::new("network-novel", DETECT, "", no_lists);
+    for id in 1..=20 {
+        assert!(rig.net.try_send(fact(id, &format!("198.51.100.{id}:443"))));
+    }
+    rig.observe(20);
+    assert_eq!(rig.counter("alerts.network_lost"), 0);
+    assert_eq!(rig.counter("alerts.raised"), 0);
+    assert!(rig.finish().is_empty());
+}
+
+#[test]
+fn a_pause_withdraws_live_evidence_and_indicators() {
+    let mut rig = Rig::new("network-paused", DETECT, "", peers);
+    assert!(rig.net.try_send(fact(1, LISTED)));
+    test_support::wait_until("the fact is live", || {
+        rig.net
+            .page(NetworkParams::default())
+            .is_some_and(|p| !p.records.items().is_empty())
+    });
+    // Held for its event when the pause comes.
+    rig.live.health(&rig.flags, &mut rig.ids);
+    assert_eq!(rig.control.pause(true), Ok(0));
+    assert!(!rig.net.try_send(fact(2, LISTED)));
+    let wait = rig.live.health(&rig.flags, &mut rig.ids);
+    assert_eq!(wait, Some(HEALTH_INTERVAL));
+    rig.event(connected(&fact(3, LISTED)));
+    assert_eq!(rig.counter("alerts.network_observed"), 0);
+    assert_eq!(rig.control.pause(false), Ok(1));
+    assert!(rig.net.try_send(fact(4, LISTED)));
+    rig.observe(1);
+    assert_eq!(rig.counter("alerts.network_lost"), 0);
+    assert_eq!(rig.control.reload(&Config::default()), Ok(0));
+    assert_eq!(rig.live.health(&rig.flags, &mut rig.ids), None);
+    let alerts = rig.finish();
+    assert_eq!(ids(&alerts), ["network:listed-peer"]);
+}
+
+#[test]
+fn a_busy_writer_defers_network_evidence_and_keeps_room_for_live_alerts() {
+    let mut rig = Rig::new("network-pacing", DETECT, "", peers);
+    let shared = Arc::clone(&rig.live.output.as_ref().ok().unwrap().shared);
+    for id in 1..=3 {
+        assert!(rig.net.try_send(fact(id, LISTED)));
+    }
+    thread::sleep(Duration::from_millis(600));
+    shared
+        .writes_queued
+        .fetch_add(WRITES_MAX / 4, Ordering::AcqRel);
+    assert_eq!(
+        rig.live.health(&rig.flags, &mut rig.ids),
+        Some(SCAN_POLL),
+        "asks for another look instead of taking a slot"
+    );
+    assert_eq!(rig.counter("alerts.network_observed"), 0);
+    assert_eq!(rig.counter("alerts.raised"), 0);
+    release(&shared.writes_queued, WRITES_MAX / 4);
+    rig.observe(3);
+    assert_eq!(rig.counter("alerts.store_refused"), 0);
+    assert_eq!(count_of(&rig.finish()[0]), 3);
+}
+
+#[test]
+fn a_listed_question_cites_no_event_and_stores_no_name() {
+    let mut rig = Rig::new("network-dns", ALL, "", names);
+    assert!(rig.net.set_udp_verified(true));
+    // The new generation reaches the consumer before the question does.
+    rig.live.health(&rig.flags, &mut rig.ids);
+    assert!(rig.net.try_dns(DnsEvidence {
+        at: health_clock().0,
+        local: "192.0.2.1:40000".parse().unwrap(),
+        remote: "192.0.2.2:53".parse().unwrap(),
+        netns: Some(5),
+        question: NameText::from("host.example.com"),
+        qtype: 1,
+        answer: None,
+        ttl_s: None,
+        expires: None,
+        requester: Some(ProcessKey::new(42, 1)),
+    }));
+    rig.observe(1);
+    let (alerts, retained) = rig.finish_with(rows);
+    assert_eq!(ids(&alerts), ["network:listed-domain"]);
+    assert!(title(&alerts[0]).ends_with("; no original event, cites the live DNS question"));
+    let text = format!("{:?}", alerts[0]);
+    assert!(!text.contains("example"));
+    assert!(retained.is_empty(), "questions are never retained");
+}

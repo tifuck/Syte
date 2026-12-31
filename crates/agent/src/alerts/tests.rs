@@ -22,6 +22,7 @@ mod delivery;
 mod exec_ioc;
 mod first_seen;
 mod manual;
+mod network;
 #[cfg(feature = "preexec-lab")]
 mod preexec;
 mod sequences;
@@ -933,6 +934,7 @@ fn worker_with(tmp: &TempDir, shared: Arc<Shared>) -> (Worker, Receiver<EventKey
         prune_at: None,
         prune_failing: false,
         capping: false,
+        network: None,
     };
     (worker, forgotten)
 }
