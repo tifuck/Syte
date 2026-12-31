@@ -54,7 +54,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -217,6 +217,23 @@ impl Inbox {
     /// Findings refused since startup, including other producers sharing this inbox.
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Take at most one FIFO entry, only with writer headroom. The second
+    /// value requests a later poll, including when the producer holds the
+    /// lock. Deferred work stays in this same bounded inbox.
+    pub(crate) fn try_take(&self, ready: bool) -> (Option<Finding>, bool) {
+        let mut pending = match self.pending.try_lock() {
+            Ok(pending) => pending,
+            Err(TryLockError::Poisoned(err)) => err.into_inner(),
+            Err(TryLockError::WouldBlock) => return (None, true),
+        };
+        let next = if ready {
+            pending.findings.pop_front()
+        } else {
+            None
+        };
+        (next, !pending.findings.is_empty())
     }
 
     /// Takes every finding waiting.

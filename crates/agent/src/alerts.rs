@@ -250,6 +250,12 @@
 //! the triggering event. `alerts.exec_ioc_*` counts the executable checks
 //! and, by reason, the execs that were not checked.
 //!
+//! Manual scans share the writer but not the live event queue. Each wake
+//! services live work first, then at most half of [`WRITES_MAX`] findings
+//! in FIFO order while both the slot and byte counts are below half. The
+//! rest stay in the original bounded inbox. An idle consumer polls again
+//! after [`SCAN_POLL`]; it does not need another event or producer wake.
+//!
 //! # Live sequences
 //!
 //! [`LiveRules`] correlates each original event once. Partial sequences and
@@ -345,6 +351,9 @@ const RETRY_MAX: usize = 2;
 const RETRY_BYTES_MAX: usize = 2 << 20;
 const RETRY_AGE: Duration = Duration::from_secs(1);
 const RETRY_DELAY: Duration = Duration::from_millis(10);
+
+/// How long an idle consumer waits to check for scan write capacity.
+const SCAN_POLL: Duration = Duration::from_millis(5);
 
 /// Ordinary client requests at once, excluding the reserved manual finish.
 /// Each holds one channel place until the `alerts` thread takes it, and one answer
@@ -910,6 +919,16 @@ impl Delivery {
         }
     }
 
+    fn abandon_scans(&self) {
+        if let Some(inbox) = self.scans.get() {
+            inbox.close();
+            let abandoned = inbox.drain().len();
+            if abandoned != 0 {
+                self.failure(abandoned as u64);
+            }
+        }
+    }
+
     // Logging may block on the journal. Only the daemon and store owner
     // call this, never a producer or a status reader.
     fn report(&self) {
@@ -1457,8 +1476,7 @@ impl AlertPath {
 
     /// Stores and raises the first-seen paths still on their way, for at
     /// most [`first_seen::FINISH_GRACE`]; the rest is counted.
-    fn finish_first_seen(&mut self, stamper: &mut EventStamper) {
-        let deadline = Instant::now() + first_seen::FINISH_GRACE;
+    fn finish_first_seen(&mut self, stamper: &mut EventStamper, deadline: Instant) {
         self.poll_first_seen(stamper, true);
         while self.first_seen.wait().is_some() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
@@ -1641,24 +1659,46 @@ impl LiveRules {
 }
 
 impl LiveRules {
-    /// Raises the scan matches waiting; without a store they are only
-    /// counted with the rule matches.
-    fn raise_scans(&mut self, stamper: &mut EventStamper) {
-        let findings = self.scans.drain();
-        match &mut self.output {
-            Ok(path) => {
-                path.shared.delivery.observe_scans();
-                for finding in &findings {
-                    path.scan_finding(finding, |alert| stamper.stamp(alert));
+    fn delivery(&self) -> &Delivery {
+        match &self.output {
+            Ok(path) => &path.shared.delivery,
+            Err(local) => &local.stats.shared.delivery,
+        }
+    }
+
+    /// Bound work per turn even if the writer keeps up or every finding
+    /// is suppressed. Never take a dedupe ticket for deferred work.
+    fn raise_scans(&mut self, stamper: &mut EventStamper, last: bool) -> Option<Duration> {
+        self.delivery().observe_scans();
+        // Only after the last live and health writes may scans use all slots.
+        let divisor = if last { 1 } else { 2 };
+        let limit = WRITES_MAX / divisor;
+        for _ in 0..limit {
+            let ready = match &self.output {
+                Ok(path) => {
+                    let shared = &path.shared;
+                    // A failed writer can never return its outstanding slots.
+                    // Let submit count refusals rather than polling forever.
+                    shared.failed.load(Ordering::Acquire)
+                        || (shared.writes_queued.load(Ordering::Acquire) < limit
+                            && shared.write_bytes.load(Ordering::Acquire)
+                                < path.write_bytes_max / divisor)
                 }
+                Err(_) => true,
+            };
+            let (next, more) = self.scans.try_take(ready);
+            let Some(finding) = next else {
+                return more.then_some(SCAN_POLL);
+            };
+            match &mut self.output {
+                Ok(path) => path.scan_finding(&finding, |alert| stamper.stamp(alert)),
+                Err(local) => local.missed(1),
             }
-            Err(local) => {
-                local.stats.shared.delivery.observe_scans();
-                if !findings.is_empty() {
-                    local.missed(findings.len() as u64);
-                }
+            if !more {
+                return None;
             }
         }
+        Some(SCAN_POLL)
     }
 
     /// Signal a work or state budget loss once per event. Capacity evictions
@@ -1959,7 +1999,6 @@ impl Consumer for LiveRules {
     }
 
     fn health(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) -> Option<Duration> {
-        self.raise_scans(stamper);
         let items = self.live.drain();
         self.raise_live(items, stamper);
         let checks = self.exec.drain();
@@ -1971,27 +2010,45 @@ impl Consumer for LiveRules {
             }
             Err(_) => (None, None),
         };
+        let scans = self.raise_scans(stamper, false);
         let sequences = self.sequence_wait();
-        [gate, seen, sequences, self.exec.wait(), self.live.wait()]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            gate,
+            seen,
+            scans,
+            sequences,
+            self.exec.wait(),
+            self.live.wait(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn finish(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) {
         // Seal admission before the last drain. A producer still finishing
         // a file must report a dropped finding, not a queued one.
         self.scans.close();
-        self.raise_scans(stamper);
         let checks = self.exec.finish();
         let items = self.live.drain();
         self.raise_live(items, stamper);
         self.raise_execs(checks, stamper);
         let items = self.live.finish();
         self.raise_live(items, stamper);
+        // Share the existing final first-seen grace. Only shutdown can
+        // wait for the writer; account once for anything still pending.
+        let deadline = Instant::now() + first_seen::FINISH_GRACE;
         if let Ok(path) = &mut self.output {
-            path.finish_first_seen(stamper);
+            path.finish_first_seen(stamper, deadline);
             path.finish(flags, stamper);
+        }
+        while let Some(wait) = self.raise_scans(stamper, true) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                self.delivery().abandon_scans();
+                break;
+            }
+            thread::sleep(wait.min(left));
         }
     }
 }
@@ -2130,14 +2187,7 @@ impl AlertStats {
     /// A timed-out consumer may still drain concurrently. Only findings
     /// this drain takes were abandoned; refusals are counted separately.
     pub(crate) fn abandon_scans(&self) {
-        let delivery = &self.shared.delivery;
-        if let Some(inbox) = delivery.scans.get() {
-            inbox.close();
-            let abandoned = inbox.drain().len();
-            if abandoned != 0 {
-                delivery.failure(abandoned as u64);
-            }
-        }
+        self.shared.delivery.abandon_scans();
     }
 
     pub(crate) fn report_delivery(&self) {

@@ -553,7 +553,7 @@ fn inbox_overflow_counts_each_refusal_once_even_before_drain() {
     assert_eq!(stats.delivery().losses, 1);
     assert!(!inbox.push(finding()));
     let mut ids = stamper();
-    rules.raise_scans(&mut ids);
+    assert_eq!(rules.raise_scans(&mut ids, false), Some(SCAN_POLL));
     rules.finish(&HealthFlags::default(), &mut ids);
     let health = stats.delivery();
     assert!(health.degraded);
@@ -601,21 +601,10 @@ fn failed_consumer_counts_only_findings_left_in_the_sealed_inbox() {
     }
 }
 
-#[test]
-fn final_drain_stores_accepted_findings_and_refuses_late_ones() {
+fn scan_findings() -> impl Fn(u64) -> Finding {
     use syte_engine::ioc::{IocSetBuilder, parse_list};
     use syte_engine::rules::Source;
 
-    let tmp = TempDir::new("delivery-scan-stop");
-    let (path, _client, requests, stats) = detached();
-    let (mut worker, _feedback) = worker_with(&tmp, Arc::clone(&path.shared));
-    let config = Arc::new(ConfigState::new(
-        Config::default(),
-        Origin::File,
-        Rules::empty(),
-    ));
-    let inbox = Arc::new(Inbox::default());
-    let (mut rules, _local) = LiveRules::new(config, Some(path), Arc::clone(&inbox));
     let digest = Sha256::from_bytes([7; 32]);
     let text = format!(
         "#ioc-list 1\n#type: sha256\n#id: local-scan\n#source: in-house\n\
@@ -624,14 +613,140 @@ fn final_drain_stores_accepted_findings_and_refuses_late_ones() {
     let mut builder = IocSetBuilder::new();
     builder.add(parse_list(Source::Local, "scan.ioc.txt", text.as_bytes()));
     let set = Arc::new(builder.finish().into_set());
-    let finding = || Finding {
-        path: syte_common::PathText::from("/fixture"),
-        file_id: FileId::new(1, 2),
+    move |id| Finding {
+        path: syte_common::PathText::from(format!("/fixture/{id}").as_str()),
+        file_id: FileId::from_dev_inode(1, id),
         digest,
         matched: Matched::Ioc(Arc::clone(&set)),
         at: (mono(1), wall(1)),
+    }
+}
+
+fn scan_rules(path: AlertPath) -> (LiveRules, Arc<Inbox>) {
+    let config = Arc::new(ConfigState::new(
+        Config::default(),
+        Origin::File,
+        Rules::empty(),
+    ));
+    let inbox = Arc::new(Inbox::default());
+    let (rules, _) = LiveRules::new(config, Some(path), Arc::clone(&inbox));
+    (rules, inbox)
+}
+
+#[test]
+fn deferred_scans_leave_room_for_live_inserts_updates_and_incident_links() {
+    let tmp = TempDir::new("delivery-scan-live");
+    let (path, _client, requests, stats) = detached();
+    let (mut worker, _feedback) = worker_with(&tmp, Arc::clone(&path.shared));
+    let (mut rules, inbox) = scan_rules(path);
+    let finding = scan_findings();
+    for id in 1..=WRITES_MAX as u64 {
+        assert!(inbox.push(finding(id)));
+    }
+    assert!(inbox.push(finding(1)), "a repeat across batches");
+    let flags = HealthFlags::default();
+    let mut ids = stamper();
+    let half = WRITES_MAX / 2;
+    let shared = &stats.shared;
+    shared
+        .write_bytes
+        .store(WRITE_BYTES_MAX / 2, Ordering::Release);
+    assert_eq!(rules.health(&flags, &mut ids), Some(SCAN_POLL));
+    assert_eq!(counter(&stats, "alerts.raised"), 0);
+    release(&shared.write_bytes, WRITE_BYTES_MAX / 2);
+    for _ in 0..2 {
+        assert_eq!(rules.health(&flags, &mut ids), Some(SCAN_POLL));
+        assert_eq!(shared.writes_queued.load(Ordering::Acquire), half);
+    }
+    // While the writer is stalled the live path can still use every
+    // remaining slot. The first live match opens an incident; the others
+    // update the same alert without adding links.
+    let path = rules.output.as_mut().ok().unwrap();
+    for id in 0..half {
+        let outcome = write_match(path.alerter(), 1000 + id as u64);
+        path.handle(outcome, Vec::new(), |event| ids.stamp(event));
+    }
+    assert_eq!(shared.writes_queued.load(Ordering::Acquire), WRITES_MAX);
+    let drain = |worker: &mut Worker| {
+        for request in requests.try_iter() {
+            worker.run(request);
+        }
     };
-    assert!(inbox.push(finding()));
+    drain(&mut worker);
+    assert_eq!(rules.health(&flags, &mut ids), Some(SCAN_POLL));
+    drain(&mut worker);
+    assert_eq!(rules.health(&flags, &mut ids), None);
+    drain(&mut worker);
+    rules.finish(&flags, &mut ids);
+
+    let mut rows = worker.store.list_alerts(&AlertQuery::default()).unwrap();
+    rows.reverse();
+    assert_eq!(rows.len(), WRITES_MAX + 1);
+    let live = rows.remove(half);
+    assert_eq!(rule_of(&live), b"LOCAL-WRITE");
+    assert_eq!(count_of(&live), u32::try_from(half).unwrap());
+    // Each of the first 32 writes also changes its incident on the same cursor.
+    assert_eq!(live.changed.get(), (2 * WRITES_MAX - 1) as u64);
+    assert_eq!(
+        incident(&worker, live.event.key()).alerts,
+        [live.event.key()]
+    );
+    for (i, row) in rows.iter().enumerate() {
+        let file = &row.alert().unwrap().evidence.files.items()[0];
+        assert_eq!(file.id, Some(FileId::from_dev_inode(1, i as u64 + 1)));
+        assert_eq!(count_of(row), if i == 0 { 2 } else { 1 });
+        assert_eq!(incident(&worker, row.event.key()).alerts, [row.event.key()]);
+    }
+    assert_eq!(rows[0].changed.get(), (2 * (WRITES_MAX + half) + 1) as u64);
+    assert_eq!(counter(&stats, "alerts.store_refused"), 0);
+    assert_eq!(counter(&stats, "alerts.update_refused"), 0);
+    assert_eq!(stats.delivery().losses, 0);
+}
+
+#[test]
+fn a_failed_writer_cannot_leave_the_consumer_polling_for_leaked_slots() {
+    let (path, _client, requests, stats) = detached();
+    let (mut rules, inbox) = scan_rules(path);
+    let finding = scan_findings();
+    assert!(inbox.push(finding(1)));
+    drop(requests);
+    stats
+        .shared
+        .writes_queued
+        .store(WRITES_MAX, Ordering::Release);
+    stats.shared.failed.store(true, Ordering::Release);
+    let mut ids = stamper();
+    let flags = HealthFlags::default();
+    assert_eq!(rules.health(&flags, &mut ids), None);
+    assert_eq!(counter(&stats, "alerts.store_refused"), 1);
+    rules.finish(&flags, &mut ids);
+    assert_eq!(stats.delivery().losses, 1);
+}
+
+#[test]
+fn shutdown_counts_only_the_scans_still_deferred_after_the_grace() {
+    let (path, _client, requests, stats) = detached();
+    let (mut rules, inbox) = scan_rules(path);
+    let finding = scan_findings();
+    for id in 1..=INBOX_MAX as u64 {
+        assert!(inbox.push(finding(id)));
+    }
+    rules.finish(&HealthFlags::default(), &mut stamper());
+    stats.abandon_scans();
+    assert_eq!(requests.try_iter().count(), WRITES_MAX);
+    assert_eq!(stats.delivery().losses, (INBOX_MAX - WRITES_MAX) as u64);
+    assert_eq!(inbox.dropped(), 0, "abandonment is not inbox overflow");
+    assert!(inbox.drain().is_empty());
+}
+
+#[test]
+fn final_drain_stores_accepted_findings_and_refuses_late_ones() {
+    let tmp = TempDir::new("delivery-scan-stop");
+    let (path, _client, requests, stats) = detached();
+    let (mut worker, _feedback) = worker_with(&tmp, Arc::clone(&path.shared));
+    let (mut rules, inbox) = scan_rules(path);
+    let finding = scan_findings();
+    assert!(inbox.push(finding(2)));
     rules.finish(&HealthFlags::default(), &mut stamper());
     stats.abandon_scans();
     assert_eq!(stats.delivery(), DeliveryHealth::default(), "consumer won");
@@ -639,7 +754,7 @@ fn final_drain_stores_accepted_findings_and_refuses_late_ones() {
     assert_eq!(counter(&stats, "alerts.stored"), 1);
     assert_eq!(stats.delivery().losses, 0);
     assert!(
-        !inbox.push(finding()),
+        !inbox.push(finding(2)),
         "a late producer cannot claim queued"
     );
     assert!(inbox.drain().is_empty());
