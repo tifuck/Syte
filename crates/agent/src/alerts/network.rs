@@ -1,0 +1,374 @@
+//! Opt-in network evidence behind the alert path: retained history on the
+//! `alerts` thread ([`history`]) and audit detection on the consumer thread
+//! ([`detect`]). Neither has a thread, a store connection or a queue place
+//! of its own.
+//!
+//! # Startup
+//!
+//! Call these on the main thread, in this order, before the pipeline starts
+//! and also when every network opt-in is off, since a run without history
+//! must clear what an earlier run kept:
+//!
+//! 1. [`AlertPath::connect_network`] on the path the live consumer will own,
+//!    before it takes it. It returns the [`Hooks`] and a [`NetworkLink`].
+//!    Hooks of disabled outputs are `None`. Without a store there is no path:
+//!    use `Hooks::default()`, which reports the detector and the history as
+//!    unavailable.
+//! 2. `Network::start` with those hooks, only if monitoring is on.
+//! 3. [`NetworkLink::connect`] with the started `Network`, then
+//!    [`NetworkControl::reload`] with the startup configuration to load the
+//!    approved indicators.
+//!
+//! # Scope changes
+//!
+//! Make them through [`NetworkControl`], **instead of** `Network::restrict`
+//! and `Network::pause`: it changes the worker's scope and the policy of both
+//! consumers in one step. [`NetworkControl::reload`] takes the configuration
+//! of the accepted file, also when nothing in it changed, since a reload is
+//! how the operator replaces indicators. It reads files for up to a second;
+//! never call it from a sensor, the consumer or the control thread. A refused
+//! reload changes nothing. `Network::set_udp_verified` stays with its owner:
+//! consumers notice the new generation themselves.
+//!
+//! # Shutdown
+//!
+//! 1. Stop the producers that are not pipeline sensors.
+//! 2. Shut the pipeline down: the consumer finishes detection first.
+//! 3. [`AlertService::shutdown`]: retained history uses what the alerts left
+//!    of the reserve.
+//! 4. `network::Worker::shutdown`, last, because it revokes every ticket
+//!    that is still queued. Stopping it earlier is safe and loses only those.
+//!
+//! # Priority
+//!
+//! The history has its own bounded queues. The `alerts` thread serves them
+//! only when no request is waiting, one batch at a time, never waits for
+//! another writer and gives its rows up before an alert is refused for
+//! space. Detection takes evidence only while fewer than a quarter of
+//! [`WRITES_MAX`] writes are queued, so process and file alerts, then scans,
+//! keep their room. What is left behind is counted, never waited for.
+
+use std::fmt;
+use std::sync::MutexGuard;
+
+use syte_common::{BootId, Config, NetworkCoverage, NetworkGaps};
+use syte_engine::ioc::network::NetworkIndicators;
+use syte_engine::network::NetworkLosses;
+
+use super::*;
+use crate::network::{HistoryRead, Hooks, Live, Network, Ticket};
+use crate::network_sources::{NetworkSources, Scope, SourceError};
+
+pub(super) mod detect;
+pub(super) mod history;
+
+/// Live facts and questions between two polls of the consumer.
+const LIVE_MAX: usize = 512;
+/// Records between two polls of the `alerts` thread: four store batches.
+const RECORDS_MAX: usize = 256;
+/// History reads at once; the control loop answers `busy` beyond them.
+const HISTORY_READS_MAX: usize = 4;
+
+/// The lookup side of an approved publication, replaced in tests.
+pub(super) trait Indicators: Send {
+    fn current(&mut self, now: Option<WallTime>)
+    -> Result<Option<&NetworkIndicators>, SourceError>;
+}
+
+impl Indicators for NetworkSources {
+    fn current(
+        &mut self,
+        now: Option<WallTime>,
+    ) -> Result<Option<&NetworkIndicators>, SourceError> {
+        self.indicators(now)
+    }
+}
+
+pub(super) type Source = Option<Box<dyn Indicators>>;
+type Load = fn(Scope, Option<WallTime>) -> (Result<usize, SourceError>, Source);
+
+fn load(scope: Scope, now: Option<WallTime>) -> (Result<usize, SourceError>, Source) {
+    let mut sources = NetworkSources::default();
+    let lists = sources.reload(scope, now).indicators;
+    let source = matches!(lists, Ok(1..)).then(|| Box::new(sources) as Box<dyn Indicators>);
+    (lists, source)
+}
+
+/// What both consumers may do now, always read together with the generation
+/// it belongs to.
+struct Policy {
+    /// The opt-ins, without the host checks that `Network` adds.
+    scope: NetworkCoverage,
+    /// Rejects indicators loaded for an earlier policy.
+    epoch: u64,
+    /// Indicators the consumer has not taken yet; `Some(None)` revokes.
+    offer: Option<Source>,
+}
+
+/// Shared by the control handle, the consumer and the `alerts` thread.
+pub(super) struct Link {
+    /// History or detection was on at startup. Neither can be added later.
+    configured: bool,
+    net: OnceLock<Network>,
+    policy: Mutex<Policy>,
+    /// Newest UTC reading of any user of the indicators.
+    utc: Mutex<u64>,
+    stats: Stats,
+}
+
+impl fmt::Debug for Link {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Link")
+            .field("configured", &self.configured)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct Stats {
+    stored: AtomicU64,
+    store_lost: AtomicU64,
+    removed: AtomicU64,
+    store_failed: AtomicU64,
+    observed: AtomicU64,
+    informational: AtomicU64,
+    missed: AtomicU64,
+    lookup_gaps: AtomicU64,
+    invalid: AtomicU64,
+    stale: AtomicU64,
+    evicted: AtomicU64,
+    saturated: AtomicU64,
+    accounting: AtomicU64,
+    refused: AtomicU64,
+}
+
+fn add(counter: &AtomicU64, n: usize) {
+    counter.fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
+}
+
+impl Link {
+    fn policy(&self) -> MutexGuard<'_, Policy> {
+        self.policy.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The policy and the worker's generation, which only change together.
+    /// 0 until the worker is connected, when no ticket exists.
+    fn scope(&self) -> (NetworkCoverage, u64) {
+        let policy = self.policy();
+        let generation = self.net.get().map_or(0, Network::generation);
+        (policy.scope.clone(), generation)
+    }
+
+    /// A UTC reading, or `None` if the clock went back since the last one:
+    /// an expired approval must not become valid again.
+    fn utc(&self) -> Option<WallTime> {
+        let mut latest = self.utc.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = health_clock().1;
+        if now.as_unix_nanos() == 0 || now.as_unix_nanos() < *latest {
+            return None;
+        }
+        *latest = now.as_unix_nanos();
+        Some(now)
+    }
+
+    /// Losses of the current scope, for the gaps of `network.list` pages.
+    fn gaps(&self, delta: NetworkGaps) {
+        if let Some(net) = self.net.get() {
+            net.gaps(delta);
+        }
+    }
+
+    fn store_lost(&self, n: usize) {
+        if n != 0 {
+            add(&self.stats.store_lost, n);
+            self.gaps(NetworkGaps {
+                store: u64::try_from(n).ok(),
+                ..NetworkGaps::default()
+            });
+        }
+    }
+
+    fn missed(&self, n: usize) {
+        if n != 0 {
+            add(&self.stats.missed, n);
+            self.gaps(NetworkGaps {
+                queue: u64::try_from(n).ok(),
+                ..NetworkGaps::default()
+            });
+        }
+    }
+
+    fn publish(&self, losses: NetworkLosses) {
+        let NetworkLosses {
+            invalid,
+            stale,
+            evicted,
+            saturated,
+            accounting,
+            refused,
+        } = losses;
+        let s = &self.stats;
+        for (counter, value) in [
+            (&s.invalid, invalid),
+            (&s.stale, stale),
+            (&s.evicted, evicted),
+            (&s.saturated, saturated),
+            (&s.accounting, accounting),
+            (&s.refused, refused),
+        ] {
+            counter.store(value, Ordering::Relaxed);
+        }
+    }
+
+    /// The `alerts.network_*` counters; none unless history or detection was
+    /// on at startup.
+    pub(super) fn counters(&self) -> impl Iterator<Item = (&'static str, u64)> + use<> {
+        let s = &self.stats;
+        let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        let counters = [
+            ("alerts.network_stored", load(&s.stored)),
+            ("alerts.network_store_lost", load(&s.store_lost)),
+            ("alerts.network_removed", load(&s.removed)),
+            ("alerts.network_store_failed", load(&s.store_failed)),
+            ("alerts.network_observed", load(&s.observed)),
+            ("alerts.network_informational", load(&s.informational)),
+            ("alerts.network_missed", load(&s.missed)),
+            ("alerts.network_lookup_gaps", load(&s.lookup_gaps)),
+            ("alerts.network_invalid", load(&s.invalid)),
+            ("alerts.network_stale", load(&s.stale)),
+            ("alerts.network_evicted", load(&s.evicted)),
+            ("alerts.network_saturated", load(&s.saturated)),
+            ("alerts.network_accounting", load(&s.accounting)),
+            ("alerts.network_refused", load(&s.refused)),
+        ];
+        self.configured.then_some(counters).into_iter().flatten()
+    }
+}
+
+/// The step between [`AlertPath::connect_network`] and the started worker.
+pub struct NetworkLink {
+    link: Arc<Link>,
+    pub(super) load: Load,
+}
+
+impl NetworkLink {
+    /// Connects the worker started with the hooks of the same call.
+    pub fn connect(self, net: Network) -> NetworkControl {
+        let _ = self.link.net.set(net.clone());
+        NetworkControl {
+            net,
+            link: self.link,
+            load: self.load,
+        }
+    }
+}
+
+/// The main thread's handle for scope changes (module docs).
+pub struct NetworkControl {
+    net: Network,
+    link: Arc<Link>,
+    load: Load,
+}
+
+impl NetworkControl {
+    /// Narrows both consumers and the worker to `file`, the configuration of
+    /// the accepted file, and loads its indicators again. Returns how many
+    /// lists are in force: 0 with detection off, paused or nothing approved.
+    /// On an error there are none; the scope change stands.
+    pub fn reload(&self, file: &Config) -> Result<usize, SourceError> {
+        self.change(|scope| {
+            self.net.restrict(file);
+            scope.restrict(file);
+        })
+    }
+
+    /// Pauses or resumes. Queued evidence, detector state and indicators
+    /// are gone at once; a resume loads the indicators again, with the result
+    /// of [`Self::reload`]. The history stays hidden for the rest of the run.
+    pub fn pause(&self, paused: bool) -> Result<usize, SourceError> {
+        self.change(|scope| {
+            self.net.pause(paused);
+            scope.paused = paused;
+        })
+    }
+
+    fn change(&self, update: impl FnOnce(&mut NetworkCoverage)) -> Result<usize, SourceError> {
+        let (allowed, epoch) = {
+            let mut policy = self.link.policy();
+            update(&mut policy.scope);
+            policy.epoch = policy.epoch.wrapping_add(1);
+            policy.offer = Some(None);
+            let scope = &policy.scope;
+            let indicators = scope.detection && !scope.paused;
+            let allowed = Scope {
+                context: false,
+                indicators,
+                dns: indicators && scope.dns,
+            };
+            (allowed, policy.epoch)
+        };
+        if !allowed.indicators {
+            return Ok(0);
+        }
+        let (lists, source) = (self.load)(allowed, self.link.utc());
+        let mut policy = self.link.policy();
+        if source.is_some() && policy.epoch == epoch {
+            policy.offer = Some(source);
+        }
+        lists
+    }
+}
+
+impl AlertPath {
+    /// Connects the network outputs `config` turns on to this path and to the
+    /// `alerts` thread (module docs). With history off it clears what an
+    /// earlier run kept and does nothing else. `boot` is the event stamper's
+    /// boot id. Works once; a second call or a stopped service is refused.
+    pub fn connect_network(
+        &mut self,
+        boot: BootId,
+        config: &Config,
+    ) -> Result<(Hooks, NetworkLink), Refused> {
+        if self.shared.stopping.load(Ordering::Acquire) {
+            return Err(Refused::Stopped);
+        }
+        let scope = NetworkCoverage::from(config);
+        let keep = scope.history_ms != 0;
+        let detect = scope.detection;
+        let link = Arc::new(Link {
+            configured: keep || detect,
+            net: OnceLock::new(),
+            policy: Mutex::new(Policy {
+                scope,
+                epoch: 0,
+                offer: None,
+            }),
+            utc: Mutex::new(0),
+            stats: Stats::default(),
+        });
+        if self.shared.network.set(Arc::clone(&link)).is_err() {
+            return Err(Refused::Busy);
+        }
+        let (records, stored) = mpsc::sync_channel(RECORDS_MAX);
+        let (reads, asked) = mpsc::sync_channel(HISTORY_READS_MAX);
+        let history = history::History::new(Arc::clone(&link), stored, asked);
+        self.requests
+            .try_send(Request::Network(Box::new(history)))
+            .map_err(|e| match e {
+                TrySendError::Full(_) => Refused::Busy,
+                TrySendError::Disconnected(_) => Refused::Stopped,
+            })?;
+        let (live, observed) = mpsc::sync_channel(LIVE_MAX);
+        if detect {
+            self.network = detect::Detection::new(Arc::clone(&link), observed, boot).map(Box::new);
+        }
+        Ok((
+            Hooks {
+                detection: self.network.is_some().then_some(live),
+                store: keep.then_some(records),
+                history: keep.then_some(reads),
+            },
+            NetworkLink { link, load },
+        ))
+    }
+}
