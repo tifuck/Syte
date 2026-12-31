@@ -41,6 +41,7 @@
 mod flows;
 mod records;
 pub mod tcp;
+pub mod udp;
 
 pub use records::{ConnectSnapshot, HookSnapshot, LifecycleSnapshot};
 
@@ -114,6 +115,7 @@ pub struct ExecCounters {
     connect: records::ConnectCounters,
     flows: flows::Counters,
     tcp: tcp::Counters,
+    udp: udp::Counters,
     history: CheckHistory,
 }
 
@@ -255,6 +257,9 @@ enum Hook {
 
 /// The kernel side as the reader sees it: one ring, independent hooks.
 trait Source {
+    fn udp_object(&mut self) -> Option<&mut Ebpf> {
+        None
+    }
     fn attach(&mut self, hook: Hook) -> Result<(), SensorError>;
     /// Copies the next record into `out`; `false` when the ring is empty.
     fn next(&mut self, out: &mut Vec<u8>) -> bool;
@@ -364,6 +369,10 @@ fn sum(map: &PerCpuArray<MapData, u64>, index: u32) -> Option<u64> {
 }
 
 impl Source for Kernel {
+    fn udp_object(&mut self) -> Option<&mut Ebpf> {
+        Some(&mut self.ebpf)
+    }
+
     fn attach(&mut self, hook: Hook) -> Result<(), SensorError> {
         let (name, counts) = match hook {
             Hook::Exec => (EXEC, None),
@@ -523,6 +532,7 @@ pub struct ExecSensor {
     counters: Arc<ExecCounters>,
     on_attach: Option<Box<dyn Fn(ProcessAttachment) + Send>>,
     tcp: Option<tcp::Outlet>,
+    udp: Option<udp::Sink>,
 }
 
 impl ExecSensor {
@@ -536,6 +546,7 @@ impl ExecSensor {
             counters: Arc::default(),
             on_attach: None,
             tcp: None,
+            udp: None,
         })
     }
 
@@ -652,7 +663,7 @@ struct Reader {
 }
 
 /// Clear coverage before detach, including when the sensor unwinds.
-struct Ready<'a>(&'a ExecCounters);
+struct Ready<'a>(&'a ExecCounters, Option<udp::Reader<'a>>);
 
 impl Drop for Ready<'_> {
     fn drop(&mut self) {
@@ -690,8 +701,12 @@ impl ExecSensor {
             .flows
             .set_available(report.connect.is_ok() && source.has_flows());
         self.start_tcp(source);
+        let udp = self
+            .udp
+            .as_ref()
+            .and_then(|sink| udp::Reader::enable(source.udp_object(), sink, &self.counters.udp));
         self.counters.attached.store(1, Ordering::Release);
-        let ready = Ready(&self.counters);
+        let ready = Ready(&self.counters, udp);
         if let Some(notify) = &self.on_attach {
             notify(report);
         }
@@ -707,7 +722,7 @@ impl ExecSensor {
         source: &mut dyn Source,
         mut shutdown_max: usize,
     ) -> Result<(), SensorError> {
-        let ready = self.attach(source)?;
+        let mut ready = self.attach(source)?;
         let mut outcome = Ok(());
         let mut reader = Reader::default();
         let mut pending = Vec::new();
@@ -732,6 +747,9 @@ impl ExecSensor {
             let now = Instant::now();
             if now >= next_drops {
                 self.store_drops(source);
+                if let Some(udp) = &ready.1 {
+                    udp.sample();
+                }
                 next_drops = now + DROPS_EVERY;
             }
             // Never wait on the optional ring. Give the process ring first
@@ -741,7 +759,8 @@ impl ExecSensor {
                 .drain(source, &self.counters.flows, flows::BATCH);
             self.counters.record(&[flow]);
             let more_tcp = self.drain_tcp(source, tcp::BATCH);
-            if !full && pending.is_empty() && !more_flows && !more_tcp {
+            let more_udp = udp::Reader::drain(&mut ready.1);
+            if !full && pending.is_empty() && !more_flows && !more_tcp && !more_udp {
                 let timeout = STOP_POLL.min(next_drops.saturating_duration_since(now));
                 if let Err(reason) = source.wait(timeout) {
                     outcome = Err(failed(&reason));
@@ -1478,6 +1497,24 @@ mod tests {
         assert!(!full && idle.is_none());
         assert_eq!(stats.flow_counts(), [0, 0, 2, 2, 0, 0, 0]);
         assert!(stats.recent_flows()[0].established.is_none());
+    }
+
+    #[test]
+    fn udp_requires_opt_in_and_an_older_object_still_delivers_exec() {
+        for scope in [None, Some(false), Some(true)] {
+            let s = match scope {
+                Some(enabled) => sensor().with_udp(move || enabled, |_| panic!("no UDP object")),
+                None => sensor(),
+            };
+            let (sink, stop) = (Sink::default(), StopSignal::new());
+            let mut script = Script::new([record(70)]);
+            script.stop_on_wait = Some(&stop);
+            run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+            assert_eq!(sink.kinds(), [EventKind::ProcessExec]);
+            let stats = s.counters.udp();
+            assert_eq!(stats.attached, 0);
+            assert_eq!(stats.failed != 0, scope == Some(true));
+        }
     }
 
     #[test]

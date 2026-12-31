@@ -1,0 +1,296 @@
+//! Metadata for successful UDP socket operations, not packets. The socket
+//! cookie comes from the kernel, never an address. `RELEASE` is the start
+//! of final protocol release, not a successful close(2) by the current task.
+
+use core::mem::{offset_of, size_of};
+
+use crate::connect::{AF_INET, AF_INET6};
+
+pub const UDP_ABI: u32 = (4 << 16) | 1;
+pub const UDP_RECORD_SIZE: usize = 96;
+pub const OPEN: u16 = 1;
+pub const BIND: u16 = 2;
+pub const SEND: u16 = 3;
+pub const RECEIVE: u16 = 4;
+pub const RELEASE: u16 = 5;
+
+/// Indexes of the per-CPU UDP_COUNTS map. Failed operations and non-UDP
+/// sockets are not losses. Runs skipped by the kernel cannot be counted.
+pub mod counts {
+    pub const OUTPUT: u32 = 0;
+    pub const UNREADABLE: u32 = 1;
+    pub const WORKER: u32 = 2;
+    pub const EXCLUDED: u32 = 3;
+    pub const LEN: u32 = 4;
+}
+
+/// Host byte order except addresses. The local endpoint is a socket
+/// snapshot, possibly a wildcard, not a routed source or destination.
+/// Only a name explicitly supplied or returned with this operation can
+/// populate the remote endpoint; a zero family denotes no such name.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UdpRecord {
+    pub abi: u32,
+    pub operation: u16,
+    pub family: u16,
+    pub at_ns: u64,
+    pub cookie: u64,
+    pub start_boottime_ns: u64,
+    pub cgroup: u64,
+    pub netns: u32,
+    pub tgid: u32,
+    pub bytes: u32,
+    pub remote_scope: u32,
+    pub local_port: u16,
+    pub remote_port: u16,
+    pub remote_family: u16,
+    pub reserved: u16,
+    pub local: [u8; 16],
+    pub remote: [u8; 16],
+}
+
+const _: () = assert!(size_of::<UdpRecord>() == UDP_RECORD_SIZE);
+
+/// Count only bytes returned by a successful socket operation. Exclude
+/// peek, ancillary errors, probes, OOB and truncated reads. Neither corking
+/// nor segmentation permits inferring any packet count from a return.
+#[inline(always)]
+pub fn transfer_bytes(result: i32, size: u64, flags: u32) -> Option<u32> {
+    const OMIT: u32 = 0x01 | 0x02 | 0x10 | 0x20 | 0x2000;
+    let bytes = u32::try_from(result).ok()?;
+    (flags & OMIT == 0 && u64::from(bytes) <= size).then_some(bytes)
+}
+
+/// Validate the common sockaddr prefix before reading an address. IPv6
+/// requires at least the original 24-byte form; scope starts at offset 24.
+#[inline(always)]
+pub fn peer_header(head: [u8; 4], len: i32) -> Option<(u16, u16)> {
+    let family = u16::from_ne_bytes([head[0], head[1]]);
+    let port = u16::from_be_bytes([head[2], head[3]]);
+    match (family, len) {
+        (AF_INET, 16..=128) | (AF_INET6, 24..=128) => Some((family, port)),
+        _ => None,
+    }
+}
+
+impl UdpRecord {
+    /// Reject inconsistent identities, padding, and evidence belonging
+    /// to another operation. No references into the ring survive a read.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let b: &[u8; UDP_RECORD_SIZE] = bytes.try_into().ok()?;
+        macro_rules! get {
+            ($field:ident, $t:ty) => {{
+                let at = offset_of!(Self, $field);
+                <$t>::from_ne_bytes(b[at..at + size_of::<$t>()].try_into().ok()?)
+            }};
+        }
+        let r = Self {
+            abi: get!(abi, u32),
+            operation: get!(operation, u16),
+            family: get!(family, u16),
+            at_ns: get!(at_ns, u64),
+            cookie: get!(cookie, u64),
+            start_boottime_ns: get!(start_boottime_ns, u64),
+            cgroup: get!(cgroup, u64),
+            netns: get!(netns, u32),
+            tgid: get!(tgid, u32),
+            bytes: get!(bytes, u32),
+            remote_scope: get!(remote_scope, u32),
+            local_port: get!(local_port, u16),
+            remote_port: get!(remote_port, u16),
+            remote_family: get!(remote_family, u16),
+            reserved: get!(reserved, u16),
+            local: b[offset_of!(Self, local)..offset_of!(Self, remote)]
+                .try_into()
+                .ok()?,
+            remote: b[offset_of!(Self, remote)..].try_into().ok()?,
+        };
+        if r.abi != UDP_ABI
+            || r.reserved != 0
+            || r.at_ns == 0
+            || r.cookie == 0
+            || r.netns == 0
+            || r.start_boottime_ns > r.at_ns
+            || !matches!(r.family, AF_INET | AF_INET6)
+            || (r.family == AF_INET && r.local[4..] != [0; 12])
+        {
+            return None;
+        }
+        if r.operation == RELEASE {
+            if r.tgid != 0 || r.start_boottime_ns != 0 || r.cgroup != 0 {
+                return None;
+            }
+        } else if r.tgid == 0 || r.start_boottime_ns == 0 {
+            return None;
+        }
+        match r.operation {
+            SEND | RECEIVE if r.bytes <= i32::MAX as u32 => {}
+            OPEN | BIND | RELEASE if r.bytes == 0 && r.remote_family == 0 => {}
+            _ => return None,
+        }
+        match r.remote_family {
+            0 if r.remote_port == 0 && r.remote_scope == 0 && r.remote == [0; 16] => {}
+            AF_INET if r.remote_scope == 0 && r.remote[4..] == [0; 12] => {}
+            AF_INET6 if r.family == AF_INET6 => {}
+            _ => return None,
+        }
+        Some(r)
+    }
+
+    /// The inverse of the decoder for constructing ABI fixtures.
+    pub fn to_bytes(&self) -> [u8; UDP_RECORD_SIZE] {
+        let mut b = [0; UDP_RECORD_SIZE];
+        macro_rules! put {
+            ($($field:ident),+) => {$(
+                let at = offset_of!(Self, $field);
+                let value = self.$field.to_ne_bytes();
+                b[at..at + value.len()].copy_from_slice(&value);
+            )+};
+        }
+        put!(
+            abi,
+            operation,
+            family,
+            at_ns,
+            cookie,
+            start_boottime_ns,
+            cgroup,
+            netns,
+            tgid,
+            bytes,
+            remote_scope,
+            local_port,
+            remote_port,
+            remote_family,
+            reserved
+        );
+        b[offset_of!(Self, local)..offset_of!(Self, remote)].copy_from_slice(&self.local);
+        b[offset_of!(Self, remote)..].copy_from_slice(&self.remote);
+        b
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn send() -> UdpRecord {
+        let mut remote = [0; 16];
+        remote[..4].copy_from_slice(&[192, 0, 2, 4]);
+        UdpRecord {
+            abi: UDP_ABI,
+            operation: SEND,
+            family: AF_INET,
+            remote_family: AF_INET,
+            remote_port: 7,
+            local_port: 40123,
+            cookie: u64::MAX,
+            netns: 2,
+            tgid: 3,
+            start_boottime_ns: 12_345_678,
+            at_ns: 15_000_000,
+            bytes: 40,
+            cgroup: 81,
+            remote,
+            ..UdpRecord::default()
+        }
+    }
+
+    #[test]
+    fn only_normal_successes_count_even_for_empty_datagrams() {
+        assert_eq!(transfer_bytes(0, 0, 0), Some(0));
+        assert_eq!(transfer_bytes(10, 100, 0x40), Some(10));
+        assert_eq!(transfer_bytes(-1, 100, 0), None);
+        assert_eq!(transfer_bytes(101, 100, 0), None);
+        for flag in [1, 2, 0x10, 0x20, 0x2000] {
+            assert_eq!(transfer_bytes(10, 100, flag), None);
+        }
+    }
+
+    #[test]
+    fn sockaddr_needs_its_own_minimum_size_and_network_order_port() {
+        for (family, size) in [(AF_INET, 16), (AF_INET6, 24)] {
+            let [a, b] = family.to_ne_bytes();
+            let head = [a, b, 0x12, 0x34];
+            assert_eq!(peer_header(head, size), Some((family, 0x1234)));
+            for invalid in [-1, 0, size - 1, 129, i32::MAX] {
+                assert!(peer_header(head, invalid).is_none());
+            }
+        }
+        assert!(peer_header([0; 4], 16).is_none());
+    }
+
+    #[test]
+    fn exact_native_layout_only() {
+        let record = send();
+        let bytes = record.to_bytes();
+        assert_eq!(UdpRecord::decode(&bytes), Some(record));
+        for n in 0..UDP_RECORD_SIZE {
+            assert!(UdpRecord::decode(&bytes[..n]).is_none());
+        }
+        assert!(UdpRecord::decode(&[0; UDP_RECORD_SIZE + 1]).is_none());
+        for invalid in [
+            UdpRecord {
+                abi: UDP_ABI + 1,
+                ..record
+            },
+            UdpRecord {
+                cookie: 0,
+                ..record
+            },
+            UdpRecord { netns: 0, ..record },
+            UdpRecord {
+                reserved: 1,
+                ..record
+            },
+            UdpRecord {
+                family: 1,
+                ..record
+            },
+            UdpRecord {
+                remote_family: AF_INET6,
+                ..record
+            },
+            UdpRecord {
+                remote_family: 0,
+                ..record
+            },
+            UdpRecord {
+                remote_scope: 1,
+                ..record
+            },
+            UdpRecord {
+                local: [1; 16],
+                ..record
+            },
+            UdpRecord {
+                remote: [1; 16],
+                ..record
+            },
+            UdpRecord {
+                bytes: u32::MAX,
+                ..record
+            },
+            UdpRecord { tgid: 0, ..record },
+            UdpRecord {
+                start_boottime_ns: record.at_ns + 1,
+                ..record
+            },
+            UdpRecord {
+                operation: BIND,
+                ..record
+            },
+            UdpRecord {
+                operation: RELEASE,
+                ..record
+            },
+            UdpRecord {
+                operation: 99,
+                ..record
+            },
+        ] {
+            assert!(UdpRecord::decode(&invalid.to_bytes()).is_none());
+        }
+    }
+}
