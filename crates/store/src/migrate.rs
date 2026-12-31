@@ -39,6 +39,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0003_allowlist_rule.sql"),
     include_str!("../migrations/0004_incidents.sql"),
     include_str!("../migrations/0005_alert_ack_change.sql"),
+    include_str!("../migrations/0006_network.sql"),
 ];
 
 /// The schema version of the database. Refuses a file that is not a store
@@ -300,7 +301,7 @@ mod tests {
             let dir = tmp.path().join("state");
             version_1(&dir);
             let mut store = Store::open(&dir).unwrap();
-            assert_eq!(pragma(&dir, "user_version"), 5);
+            assert_eq!(pragma(&dir, "user_version"), 6);
             assert_eq!(counter(&dir), 3, "above the deleted alert's seq");
 
             let listed = store.list_alert_changes(None, 10).unwrap();
@@ -349,7 +350,7 @@ mod tests {
 
             // Reopening applies nothing.
             drop(Store::open(&dir).unwrap());
-            assert_eq!(pragma(&dir, "user_version"), 5);
+            assert_eq!(pragma(&dir, "user_version"), 6);
             assert_eq!(counter(&dir), 6);
         }
 
@@ -368,7 +369,27 @@ mod tests {
         }
 
         #[test]
-        fn a_version_6_database_is_refused_and_not_modified() {
+        fn a_version_5_store_gains_empty_history_without_losing_alerts() {
+            let tmp = TempDir::new();
+            let dir = tmp.path().join("state");
+            let mut old = Store::open_with(&dir, &MIGRATIONS[..5]).unwrap();
+            old.store_alert(&alert(1), &[]).unwrap();
+            let pages = change_pages(&old);
+            drop(old);
+            assert_eq!(pragma(&dir, "user_version"), 5);
+            assert!(!tables(&dir).iter().any(|name| name == "network_history"));
+
+            let store = Store::open(&dir).unwrap();
+            assert_eq!(pragma(&dir, "user_version"), 6);
+            assert_eq!(change_pages(&store), pages);
+            let count: i64 = raw(&dir)
+                .query_row("SELECT count(*) FROM network_history", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+
+        #[test]
+        fn a_version_7_database_is_refused_and_not_modified() {
             let tmp = TempDir::new();
             let dir = tmp.path().join("state");
             let future = [
@@ -377,12 +398,13 @@ mod tests {
                 MIGRATIONS[2],
                 MIGRATIONS[3],
                 MIGRATIONS[4],
-                "CREATE TABLE t6 (x INTEGER) STRICT;",
+                MIGRATIONS[5],
+                "CREATE TABLE t7 (x INTEGER) STRICT;",
             ];
             drop(Store::open_with(&dir, &future).unwrap());
             let before = fs::read(dir.join("store.db")).unwrap();
             let err = Store::open(&dir).unwrap_err();
-            assert!(matches!(err, Error::TooNew { found: 6, known: 5 }), "{err}");
+            assert!(matches!(err, Error::TooNew { found: 7, known: 6 }), "{err}");
             assert_eq!(fs::read(dir.join("store.db")).unwrap(), before);
         }
 
@@ -394,7 +416,7 @@ mod tests {
             old.store_alert(&alert(1), &[]).unwrap();
             drop(old);
             let mut store = Store::open(&dir).unwrap();
-            assert_eq!(pragma(&dir, "user_version"), 5);
+            assert_eq!(pragma(&dir, "user_version"), 6);
             let incident = crate::IncidentRecord {
                 id: key(1),
                 severity: Severity::Low,
@@ -474,7 +496,7 @@ mod tests {
             assert!(!alert_indices(&dir).contains(&"alerts_by_ack_change".to_owned()));
 
             let store = Store::open(&dir).unwrap();
-            assert_eq!(pragma(&dir, "user_version"), 5);
+            assert_eq!(pragma(&dir, "user_version"), 6);
             assert_eq!(
                 alert_indices(&dir),
                 ["alerts_by_ack_change", "alerts_by_change"]
@@ -515,7 +537,7 @@ mod tests {
                 )
                 .unwrap();
             let store = Store::open(&dir).unwrap();
-            assert_eq!(pragma(&dir, "user_version"), 5);
+            assert_eq!(pragma(&dir, "user_version"), 6);
             let listed = store.list_allowlist_entries().unwrap();
             assert_eq!(listed.len(), 1);
             assert_eq!(listed[0].value, b"/opt/tool");
@@ -540,7 +562,7 @@ mod tests {
             assert_eq!(alerts, 2);
             // The real migration still applies afterwards.
             let store = Store::open(&dir).unwrap();
-            assert_eq!(pragma(&dir, "user_version"), 5);
+            assert_eq!(pragma(&dir, "user_version"), 6);
             assert_eq!(store.list_alert_changes(None, 10).unwrap().len(), 2);
         }
     }
