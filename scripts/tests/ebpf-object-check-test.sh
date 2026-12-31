@@ -38,6 +38,28 @@ MAP(FLOW_COUNTS, 6, 4, 8, FLOW_LEN)
 #define STATE_FLAGS 16
 #endif
 MAP_FLAGS(FLOW_STATE, STATE_TYPE, 8, 72, 16384, STATE_FLAGS)
+MAP(TCP_POLICY, 2, 4, 4, 1)
+MAP(TCP_SERIAL, 6, 4, 8, 1)
+#ifndef TCP_TYPE
+#define TCP_TYPE 1
+#endif
+#ifndef TCP_FLAGS
+#define TCP_FLAGS 17
+#endif
+MAP_FLAGS(TCP_STATE, TCP_TYPE, 8, 128, 16384, TCP_FLAGS)
+MAP(TCP_SAMPLE, 6, 4, 8, 256)
+MAP(TCP_EVENTS, 27, 0, 0, 1048576)
+MAP(TCP_COUNTS, 6, 4, 8, 9)
+#ifndef UDP_LEN
+#define UDP_LEN 4
+#endif
+MAP(UDP_COUNTS, 6, 4, 8, UDP_LEN)
+#ifndef NO_UDP_RING
+MAP(UDP_EVENTS, 27, 0, 0, 262144)
+#endif
+#ifndef NO_UDP_POLICY
+MAP(UDP_POLICY, 2, 4, 4, 1)
+#endif
 #ifndef NO_SCRATCH
 MAP(EXEC_SCRATCH, 6, 4, 12744, 1)
 #endif
@@ -64,6 +86,43 @@ int sched_process_exit(struct task *t) { return t->tgid; }
 __attribute__((section("raw_tp/inet_sock_set_state"), used))
 int inet_sock_set_state(struct task *t) { return t->tgid; }
 #endif
+__attribute__((section("raw_tp"), used))
+int tcp_state(struct task *t) { return t->tgid; }
+__attribute__((section("fexit/inet_listen"), used))
+int tcp_listen_ok(struct task *t) { return t->tgid; }
+#ifndef NO_ACCEPT
+__attribute__((section("fexit/inet_accept"), used))
+int tcp_accept_ok(struct task *t) { return t->tgid; }
+#endif
+__attribute__((section("fexit/tcp_sendmsg"), used))
+int tcp_sent(struct task *t) { return t->tgid; }
+__attribute__((section("fexit/tcp_recvmsg"), used))
+int tcp_received(struct task *t) { return t->tgid; }
+__attribute__((section("fexit/inet_create"), used))
+int udp4_open(struct task *t) { return t->tgid; }
+__attribute__((section("fexit/inet_bind"), used))
+int udp4_bind(struct task *t) { return t->tgid; }
+__attribute__((section("fexit/inet_sendmsg"), used))
+int udp4_send(struct task *t) { return t->tgid; }
+#ifndef NO_UDP_RECV
+__attribute__((section("fexit/inet_recvmsg"), used))
+int udp4_recv(struct task *t) { return t->tgid; }
+#endif
+__attribute__((section("fentry/inet_release"), used))
+int udp4_release(struct task *t) { return t->tgid; }
+__attribute__((section("fexit/inet6_create"), used))
+int udp6_open(struct task *t) { return t->tgid; }
+__attribute__((section("fexit/inet6_bind"), used))
+int udp6_bind(struct task *t) { return t->tgid; }
+__attribute__((section("fexit/inet6_sendmsg"), used))
+int udp6_send(struct task *t) { return t->tgid; }
+__attribute__((section("fexit/inet6_recvmsg"), used))
+int udp6_recv(struct task *t) { return t->tgid; }
+#ifndef RELEASE_SECTION
+#define RELEASE_SECTION "fentry/inet6_release"
+#endif
+__attribute__((section(RELEASE_SECTION), used))
+int udp6_release(struct task *t) { return t->tgid; }
 EOF
 
 failures=0
@@ -93,6 +152,14 @@ check non-lru 1 'map FLOW_STATE: type 1 key 8 value 72, expected 9 8 72' -g -DST
 check readable-state 1 'map FLOW_STATE: expected max 16384 flags 16 and no pinning' -g -DSTATE_FLAGS=0
 # Adding BPF_F_NO_COMMON_LRU (2) would partition eviction by CPU.
 check split-lru 1 'map FLOW_STATE: expected max 16384 flags 16 and no pinning' -g -DSTATE_FLAGS=18
+check tcp-lru 1 'map TCP_STATE: type 9 key 8 value 128, expected 1 8 128' -g -DTCP_TYPE=9
+check tcp-readable 1 'map TCP_STATE: expected max 16384 flags 17 and no pinning' -g -DTCP_FLAGS=1
+check tcp-no-accept 1 'no program tcp_accept_ok in section fexit/inet_accept' -g -DNO_ACCEPT
+check udp-no-ring 1 'no 28-byte map definition UDP_EVENTS in section maps' -g -DNO_UDP_RING
+check udp-no-policy 1 'no 28-byte map definition UDP_POLICY in section maps' -g -DNO_UDP_POLICY
+check udp-short-counts 1 'map UDP_COUNTS: expected max 4 flags 0 and no pinning' -g -DUDP_LEN=3
+check udp-no-recv 1 'no program udp4_recv in section fexit/inet_recvmsg' -g -DNO_UDP_RECV
+check udp-release-at-exit 1 'no program udp6_release in section fentry/inet6_release' -g -DRELEASE_SECTION='"fexit/inet6_release"'
 check no-scratch 1 'no 28-byte map definition EXEC_SCRATCH in section maps' -g -DNO_SCRATCH
 check fork-as-tracepoint 1 'no program sched_process_fork in section raw_tp/sched_process_fork' \
 	-g -DFORK_SECTION='"tracepoint/sched/sched_process_fork"'

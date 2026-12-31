@@ -1,0 +1,645 @@
+//! Optional TCP observations. The private lifetime map is never read by
+//! userspace. A separate ring and bounded sink carry live facts, not history.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError};
+
+use aya::maps::{Array, MapData, PerCpuArray, RingBuf};
+use aya::programs::FExit;
+use aya::programs::fexit::FExitLinkId;
+use aya::programs::raw_trace_point::RawTracePointLinkId;
+use aya::{Btf, Ebpf};
+use syte_common::{
+    ByteSource, Connection, Direction, EventPayload, MonoTime, NetActor, NetPhase, NetworkFact,
+    ProcessKey, ProcessRef, Protocol, SensorEvent, SocketKey, Traffic, WallTime,
+};
+use syte_sensor_linux_ebpf::connect::DecodeError;
+use syte_sensor_linux_ebpf::tcp::{self as abi, TcpRecord, counts};
+
+use super::{CONNECT, Clock, ExecCounters, ExecSensor, Source, raw_tracepoint, sum};
+use crate::connect::endpoint;
+use crate::procfs::start_ns_from_boottime;
+
+pub(super) const BATCH: usize = 32;
+const STATE: &str = "tcp_state";
+const OPERATIONS: [(&str, &str); 4] = [
+    ("tcp_listen_ok", "inet_listen"),
+    ("tcp_accept_ok", "inet_accept"),
+    ("tcp_sent", "tcp_sendmsg"),
+    ("tcp_received", "tcp_recvmsg"),
+];
+
+/// Independent permissions within an explicitly enabled TCP stream.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TcpOptions {
+    /// Sample socket byte counters at establishment, close and successful IO.
+    pub accounting: bool,
+    /// Also queue net.listen, net.accept and net.close in process ring order.
+    /// The existing net.connect program is never duplicated.
+    pub events: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TcpPhase {
+    Listen,
+    Accept,
+    Attempt,
+    Established,
+    Failed,
+    Closed,
+    Transfer,
+}
+
+/// One validated socket observation. No payload, ownership inference or
+/// reconstruction. The serial is scoped to this sensor load, not the boot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TcpFact {
+    pub at: MonoTime,
+    pub wall: WallTime,
+    pub started: MonoTime,
+    pub phase: TcpPhase,
+    pub netns: u64,
+    pub lifetime: u64,
+    pub connection: Connection,
+    /// Actor of the original operation only, including on later transitions.
+    pub process: ProcessKey,
+    pub cgroup: Option<u64>,
+    /// Positive socket error sampled at the transition, not syscall errno.
+    pub errno: Option<i32>,
+    /// Cumulative socket bytes (sent, received), not process or wire totals.
+    pub bytes: Option<(u64, u64)>,
+}
+
+impl TcpFact {
+    pub fn caller(&self) -> bool {
+        matches!(
+            self.phase,
+            TcpPhase::Listen | TcpPhase::Accept | TcpPhase::Attempt
+        )
+    }
+
+    /// Validated common evidence. The process on a transition is the earlier
+    /// caller only. Socket counters never identify an individual sender.
+    pub fn into_network(self) -> Option<NetworkFact> {
+        if self.lifetime >> 63 != 0
+            || self.wall.as_unix_nanos() == 0
+            || self.connection.protocol != Protocol::Tcp
+            || (self.caller() && self.started != self.at)
+        {
+            return None;
+        }
+        let fact = NetworkFact {
+            at: self.at,
+            wall: self.wall,
+            phase: match self.phase {
+                TcpPhase::Listen => NetPhase::Listen,
+                TcpPhase::Accept => NetPhase::Accept,
+                TcpPhase::Attempt => NetPhase::Attempt,
+                TcpPhase::Established => NetPhase::Established,
+                TcpPhase::Failed => NetPhase::Failed,
+                TcpPhase::Closed => NetPhase::Closed,
+                TcpPhase::Transfer => NetPhase::Transfer,
+            },
+            socket: Some(SocketKey {
+                netns: self.netns,
+                lifetime: self.lifetime,
+            }),
+            actor: if self.caller() {
+                NetActor::Caller
+            } else {
+                NetActor::Originator
+            },
+            connection: self.connection,
+            process: Some(self.process),
+            cgroup: self.cgroup,
+            ifindex: None,
+            started: Some(self.started),
+            errno: self.errno,
+            traffic: self.bytes.map(|(sent, received)| Traffic {
+                source: ByteSource::SocketCounter,
+                sent: Some(sent),
+                received: Some(received),
+                sent_packets: None,
+                received_packets: None,
+            }),
+        };
+        fact.valid().then_some(fact)
+    }
+
+    /// Time since the observed operation. Accept is not the handshake time.
+    pub fn elapsed_ns(&self) -> Option<u64> {
+        self.at.as_nanos().checked_sub(self.started.as_nanos())
+    }
+
+    fn convert(record: TcpRecord, wall: WallTime, accounting: bool) -> Option<Self> {
+        let phase = match record.phase {
+            abi::LISTEN => TcpPhase::Listen,
+            abi::ACCEPT => TcpPhase::Accept,
+            abi::ATTEMPT => TcpPhase::Attempt,
+            abi::ESTABLISHED => TcpPhase::Established,
+            abi::FAILED => TcpPhase::Failed,
+            abi::CLOSED => TcpPhase::Closed,
+            abi::TRANSFER if accounting => TcpPhase::Transfer,
+            _ => return None,
+        };
+        let e = record.endpoints;
+        let local = (e.local_port != 0).then(|| endpoint(e.family, e.local, e.local_port));
+        let remote = (e.remote_port != 0).then(|| endpoint(e.family, e.remote, e.remote_port));
+        if remote.is_some_and(|addr| addr.ip().is_unspecified())
+            || local
+                .zip(remote)
+                .is_some_and(|(a, b)| a.is_ipv4() != b.is_ipv4())
+        {
+            return None;
+        }
+        let direction = match record.origin {
+            abi::LISTEN => None,
+            abi::ACCEPT => Some(Direction::Inbound),
+            abi::ATTEMPT => Some(Direction::Outbound),
+            _ => return None,
+        };
+        Some(Self {
+            at: MonoTime::from_nanos(record.at_ns),
+            wall,
+            started: MonoTime::from_nanos(record.started_ns),
+            phase,
+            netns: u64::from(e.netns),
+            lifetime: record.lifetime,
+            connection: Connection {
+                protocol: Protocol::Tcp,
+                direction,
+                local,
+                remote,
+            },
+            process: ProcessKey::new(
+                record.tgid,
+                start_ns_from_boottime(record.start_boottime_ns),
+            ),
+            cgroup: (record.cgroup != 0).then_some(record.cgroup),
+            errno: (record.errno != 0).then_some(record.errno),
+            bytes: (accounting && record.flags == abi::BYTES)
+                .then_some((record.sent, record.received)),
+        })
+    }
+}
+
+/// A mirrored event already admitted to the ordered process ring. Keep the
+/// scope gate until emission, including pending batches and shutdown.
+pub(super) struct Pending {
+    fact: TcpFact,
+    revoked: Arc<AtomicBool>,
+}
+
+impl Pending {
+    pub(super) fn event(self, clock: &Clock) -> Option<SensorEvent> {
+        if self.revoked.load(Ordering::Acquire) {
+            return None;
+        }
+        let f = self.fact;
+        let proc = f.caller().then(|| ProcessRef::new(f.process));
+        Some(SensorEvent {
+            ts_mono_ns: f.at,
+            ts_wall: clock.wall(f.at.as_nanos()),
+            proc,
+            payload: match f.phase {
+                TcpPhase::Listen => EventPayload::NetListen(f.connection),
+                TcpPhase::Accept => EventPayload::NetAccept(f.connection),
+                TcpPhase::Closed | TcpPhase::Failed => EventPayload::NetClose(f.connection),
+                _ => return None,
+            },
+        })
+    }
+}
+
+pub(super) struct Maps {
+    policy: Array<MapData, u32>,
+    ring: RingBuf<MapData>,
+    counts: PerCpuArray<MapData, u64>,
+    state: Option<RawTracePointLinkId>,
+    operations: [Option<FExitLinkId>; 4],
+}
+
+fn fexit<'a>(ebpf: &'a mut Ebpf, name: &str) -> Option<&'a mut FExit> {
+    ebpf.program_mut(name)?.try_into().ok()
+}
+
+impl Maps {
+    /// Older objects have none of these maps. The state hook is needed for
+    /// lifetime tracking; missing FEXIT support affects only its own hooks.
+    pub(super) fn attach(ebpf: &mut Ebpf, options: TcpOptions) -> Option<Self> {
+        for name in ["TCP_STATE", "TCP_SERIAL", "TCP_SAMPLE"] {
+            ebpf.map(name)?;
+        }
+        let mut policy = Array::<MapData, u32>::try_from(ebpf.take_map("TCP_POLICY")?).ok()?;
+        let counts = PerCpuArray::<MapData, u64>::try_from(ebpf.take_map("TCP_COUNTS")?).ok()?;
+        let ring = RingBuf::try_from(ebpf.take_map("TCP_EVENTS")?).ok()?;
+        if policy.len() != 1 || counts.len() != counts::LEN {
+            return None;
+        }
+        let flags = abi::ACTIVE
+            | if options.events { abi::EVENTS } else { 0 }
+            | if options.accounting {
+                abi::ACCOUNTING
+            } else {
+                0
+            };
+        policy.set(0, &flags, 0).ok()?;
+        let state = raw_tracepoint(ebpf, STATE).ok()?;
+        state.load().ok()?;
+        let state = Some(state.attach(CONNECT).ok()?);
+        let btf = Btf::from_sys_fs().ok();
+        let operations = std::array::from_fn(|i| {
+            if i >= 2 && !options.accounting {
+                return None;
+            }
+            let (name, target) = OPERATIONS[i];
+            let p = fexit(ebpf, name)?;
+            p.load(target, btf.as_ref()?).ok()?;
+            p.attach().ok()
+        });
+        Some(Self {
+            policy,
+            counts,
+            ring,
+            state,
+            operations,
+        })
+    }
+
+    pub(super) fn hooks(&self) -> u64 {
+        let mut bits = 1;
+        for (i, link) in self.operations.iter().enumerate() {
+            if link.is_some() {
+                bits |= 2 << i;
+            }
+        }
+        bits
+    }
+
+    pub(super) fn stop(&mut self, ebpf: &mut Ebpf) -> bool {
+        let Some(link) = self.state.take() else {
+            return true;
+        };
+        let mut ok = self.policy.set(0, &0, 0).is_ok();
+        for ((name, _), slot) in OPERATIONS.into_iter().zip(&mut self.operations) {
+            if let Some(link) = slot.take() {
+                ok &= fexit(ebpf, name).is_some_and(|p| p.detach(link).is_ok());
+            }
+        }
+        ok & raw_tracepoint(ebpf, STATE).is_ok_and(|p| p.detach(link).is_ok())
+    }
+
+    pub(super) fn next(&mut self) -> Option<Result<TcpRecord, DecodeError>> {
+        self.ring.next().map(|item| TcpRecord::decode(&item))
+    }
+
+    pub(super) fn sample(&self, counters: &Counters) {
+        counters.sample(self.state.is_none(), |index| sum(&self.counts, index));
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Counters {
+    revoked: Arc<AtomicBool>,
+    hooks: AtomicU64,
+    settled: AtomicBool,
+    attach_failed: AtomicU64,
+    detach_failed: AtomicU64,
+    kernel: [AtomicU64; counts::LEN as usize],
+    malformed: AtomicU64,
+    delivered: AtomicU64,
+    refused: AtomicU64,
+    read_failed: AtomicU64,
+    backlog_unknown: AtomicU64,
+}
+
+impl Counters {
+    pub(super) fn clear(&self) {
+        self.hooks.store(0, Ordering::Release);
+    }
+
+    fn sample(&self, detached: bool, read: impl Fn(u32) -> Option<u64>) {
+        let mut complete = detached && self.detach_failed.load(Ordering::Relaxed) == 0;
+        for (slot, index) in self.kernel.iter().zip(0..counts::LEN) {
+            match read(index) {
+                Some(n) => slot.store(n, Ordering::Relaxed),
+                None => {
+                    complete = false;
+                    ExecCounters::add(&self.read_failed, 1);
+                }
+            }
+        }
+        self.settled.store(complete, Ordering::Release);
+    }
+}
+
+/// Active hooks, known gaps and cumulative measurements. A zero loss count
+/// cannot rule out kernel-skipped invocations or events after detachment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TcpStatus {
+    pub state: bool,
+    pub listen: bool,
+    pub accept: bool,
+    pub send_sample: bool,
+    pub recv_sample: bool,
+    pub revoked: bool,
+    pub attach_failed: u64,
+    pub detach_failed: u64,
+    pub admitted: u64,
+    pub removed: u64,
+    /// Associations left after a verified detach and final count read.
+    /// Not a count of open sockets or of actual later closes.
+    pub unresolved_at_detach: Option<u64>,
+    pub tracking_refused: u64,
+    pub missed: u64,
+    pub invalid: u64,
+    pub ring_lost: u64,
+    pub event_lost: u64,
+    pub field_error: u64,
+    pub filtered: u64,
+    pub malformed: u64,
+    pub delivered: u64,
+    pub sink_refused: u64,
+    pub count_read_failed: u64,
+    pub backlog_unknown: u64,
+}
+
+impl ExecCounters {
+    /// Permanently revoke this run's optional TCP scope. Delivery checks the
+    /// gate on every record. The reader detaches at its next pass. The owner
+    /// of the receiving queue must invalidate its own pending records too.
+    pub fn disable_tcp(&self) {
+        self.tcp.revoked.store(true, Ordering::Release);
+    }
+
+    pub fn tcp_status(&self) -> TcpStatus {
+        let c = &self.tcp;
+        let settled = c.settled.load(Ordering::Acquire);
+        let revoked = c.revoked.load(Ordering::Acquire);
+        let hooks = if revoked {
+            0
+        } else {
+            c.hooks.load(Ordering::Acquire)
+        };
+        let get = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        let kernel = |i: u32| get(&c.kernel[i as usize]);
+        TcpStatus {
+            state: hooks & 1 != 0,
+            listen: hooks & 2 != 0,
+            accept: hooks & 4 != 0,
+            send_sample: hooks & 8 != 0,
+            recv_sample: hooks & 16 != 0,
+            revoked,
+            attach_failed: get(&c.attach_failed),
+            detach_failed: get(&c.detach_failed),
+            admitted: kernel(counts::ADMITTED),
+            removed: kernel(counts::REMOVED),
+            unresolved_at_detach: if settled {
+                kernel(counts::ADMITTED).checked_sub(kernel(counts::REMOVED))
+            } else {
+                None
+            },
+            tracking_refused: kernel(counts::REFUSED),
+            missed: kernel(counts::MISSED),
+            invalid: kernel(counts::INVALID),
+            ring_lost: kernel(counts::LOST),
+            event_lost: kernel(counts::EVENT_LOST),
+            field_error: kernel(counts::READ_ERROR),
+            filtered: kernel(counts::FILTERED),
+            malformed: get(&c.malformed),
+            delivered: get(&c.delivered),
+            sink_refused: get(&c.refused),
+            count_read_failed: get(&c.read_failed),
+            backlog_unknown: get(&c.backlog_unknown),
+        }
+    }
+}
+
+enum Delivery {
+    Sent,
+    Full,
+    Closed,
+    Invalid,
+}
+
+pub(super) struct Outlet {
+    pub(super) options: TcpOptions,
+    send: Box<dyn Fn(TcpFact) -> Delivery + Send>,
+}
+
+impl ExecSensor {
+    /// Explicit opt-in. `convert` must be nonblocking and bounded. Use `Some`
+    /// for an unmodified `SyncSender<TcpFact>`, or validate and convert to a
+    /// shared evidence type. No new programs are attached without this call.
+    pub fn with_tcp<T: Send + 'static>(
+        mut self,
+        options: TcpOptions,
+        tx: SyncSender<T>,
+        convert: impl Fn(TcpFact) -> Option<T> + Send + 'static,
+    ) -> Self {
+        self.tcp = Some(Outlet {
+            options,
+            send: Box::new(move |fact| {
+                let Some(value) = convert(fact) else {
+                    return Delivery::Invalid;
+                };
+                match tx.try_send(value) {
+                    Ok(()) => Delivery::Sent,
+                    Err(TrySendError::Full(_)) => Delivery::Full,
+                    Err(TrySendError::Disconnected(_)) => Delivery::Closed,
+                }
+            }),
+        });
+        self
+    }
+
+    pub(super) fn start_tcp(&self, source: &mut dyn Source) {
+        let Some(out) = &self.tcp else { return };
+        let c = &self.counters.tcp;
+        if !c.revoked.load(Ordering::Acquire) {
+            c.settled.store(false, Ordering::Release);
+            let hooks = source.attach_tcp(out.options);
+            let expected = if out.options.accounting { 31 } else { 7 };
+            if hooks != expected {
+                ExecCounters::add(&c.attach_failed, 1);
+            }
+            c.hooks.store(hooks, Ordering::Release);
+        }
+    }
+
+    pub(super) fn stop_tcp(&self, source: &mut dyn Source) {
+        if self.tcp.is_some() && !source.stop_tcp() {
+            ExecCounters::add(&self.counters.tcp.detach_failed, 1);
+            ExecCounters::add(&self.counters.tcp.backlog_unknown, 1);
+        }
+    }
+
+    pub(super) fn tcp_event(&self, bytes: &[u8]) -> Option<Pending> {
+        let c = &self.counters.tcp;
+        if !self.tcp.as_ref()?.options.events || c.revoked.load(Ordering::Acquire) {
+            return None;
+        }
+        let record = TcpRecord::decode(bytes).ok().filter(|r| {
+            matches!(
+                r.phase,
+                abi::LISTEN | abi::ACCEPT | abi::CLOSED | abi::FAILED
+            )
+        });
+        let Some(fact) =
+            record.and_then(|r| TcpFact::convert(r, WallTime::from_unix_nanos(0), false))
+        else {
+            ExecCounters::add(&c.malformed, 1);
+            return None;
+        };
+        Some(Pending {
+            fact,
+            revoked: Arc::clone(&c.revoked),
+        })
+    }
+
+    pub(super) fn drain_tcp(&self, source: &mut dyn Source, limit: usize) -> bool {
+        let Some(out) = &self.tcp else { return false };
+        let c = &self.counters.tcp;
+        for _ in 0..limit {
+            if c.revoked.load(Ordering::Acquire) {
+                if c.hooks.swap(0, Ordering::AcqRel) != 0 {
+                    self.stop_tcp(source);
+                    ExecCounters::add(&c.backlog_unknown, 1);
+                }
+                return false;
+            }
+            let Some(record) = source.next_tcp() else {
+                return false;
+            };
+            let fact = record.ok().and_then(|r| {
+                TcpFact::convert(
+                    r,
+                    Clock::now().network_wall(r.at_ns)?,
+                    out.options.accounting,
+                )
+            });
+            if c.revoked.load(Ordering::Acquire) {
+                ExecCounters::add(&c.backlog_unknown, 1);
+                return false;
+            }
+            let counter = match fact.map_or(Delivery::Invalid, &out.send) {
+                Delivery::Sent => &c.delivered,
+                Delivery::Invalid => &c.malformed,
+                Delivery::Full => &c.refused,
+                Delivery::Closed => {
+                    self.counters.disable_tcp();
+                    &c.refused
+                }
+            };
+            ExecCounters::add(counter, 1);
+        }
+        if limit == super::SHUTDOWN_MAX {
+            ExecCounters::add(&c.backlog_unknown, 1);
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use syte_sensor_linux_ebpf::connect::AF_INET6;
+
+    use super::*;
+
+    #[test]
+    fn outbound_failure_has_only_a_sampled_error_and_never_current_ownership() {
+        let mut r = TcpRecord {
+            abi: abi::TCP_ABI,
+            phase: abi::FAILED,
+            origin: abi::ATTEMPT,
+            lifetime: 1 << 16,
+            at_ns: 80,
+            started_ns: 30,
+            start_boottime_ns: 20,
+            tgid: 42,
+            endpoints: abi::Endpoints {
+                family: AF_INET6,
+                protocol: 6,
+                netns: 9,
+                state: 7,
+                remote: "2001:db8::1"
+                    .parse::<std::net::Ipv6Addr>()
+                    .unwrap()
+                    .octets(),
+                remote_port: 443,
+                ..abi::Endpoints::default()
+            },
+            ..TcpRecord::default()
+        };
+        let decode = |r: TcpRecord, accounting| {
+            let r = TcpRecord::decode(&r.to_bytes()).ok()?;
+            TcpFact::convert(r, WallTime::from_unix_nanos(1), accounting)
+        };
+        let failed = decode(r, false).unwrap();
+        assert_eq!(failed.phase, TcpPhase::Failed);
+        assert!(!failed.caller());
+        assert_eq!(failed.connection.local, None);
+        assert_eq!(
+            failed.connection.remote,
+            Some("[2001:db8::1]:443".parse().unwrap())
+        );
+        assert_eq!(failed.connection.direction, Some(Direction::Outbound));
+        assert_eq!(failed.elapsed_ns(), Some(50));
+        assert_eq!(
+            (failed.errno, failed.cgroup, failed.bytes),
+            (None, None, None)
+        );
+        r.errno = 111;
+        r.flags = abi::BYTES;
+        assert_eq!(decode(r, false).unwrap().bytes, None);
+        let measured = decode(r, true).unwrap();
+        assert_eq!((measured.errno, measured.bytes), (Some(111), Some((0, 0))));
+        let failed = measured.into_network().unwrap();
+        assert_eq!((failed.phase, failed.errno), (NetPhase::Failed, Some(111)));
+        assert_eq!(failed.actor, NetActor::Originator);
+        r.phase = abi::TRANSFER;
+        r.endpoints.state = 1;
+        r.endpoints.local_port = 30_000;
+        r.endpoints.local = "2001:db8::2"
+            .parse::<std::net::Ipv6Addr>()
+            .unwrap()
+            .octets();
+        assert!(decode(r, true).is_none());
+        r.errno = 0;
+        assert!(decode(r, false).is_none());
+        assert_eq!(decode(r, true).unwrap().phase, TcpPhase::Transfer);
+        let mut transfer = decode(r, true).unwrap();
+        assert_eq!(
+            transfer.clone().into_network().unwrap().phase,
+            NetPhase::Transfer
+        );
+        transfer.connection.protocol = Protocol::Udp;
+        assert!(transfer.into_network().is_none());
+    }
+
+    #[test]
+    fn count_read_failure_retains_prior_losses_without_claiming_success() {
+        let c = ExecCounters::default();
+        let read = |index| Some(100 + u64::from(index));
+        c.tcp.sample(false, read);
+        assert_eq!(c.tcp_status().unresolved_at_detach, None);
+        c.tcp.sample(true, |_| None);
+        let status = c.tcp_status();
+        assert_eq!((status.admitted, status.removed), (100, 101));
+        assert_eq!((status.tracking_refused, status.missed), (102, 103));
+        assert_eq!(
+            (status.invalid, status.ring_lost, status.event_lost),
+            (104, 105, 106)
+        );
+        assert_eq!(status.count_read_failed, u64::from(counts::LEN));
+        assert_eq!(status.delivered, 0);
+        assert_eq!(status.unresolved_at_detach, None);
+        assert!(!status.state);
+        c.tcp
+            .sample(true, |i| Some(if i == counts::ADMITTED { 4 } else { 1 }));
+        assert_eq!(c.tcp_status().unresolved_at_detach, Some(3));
+        c.tcp.sample(true, read);
+        assert_eq!(c.tcp_status().unresolved_at_detach, None);
+    }
+}

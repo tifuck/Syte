@@ -48,6 +48,9 @@
 fn main() {}
 
 #[cfg(target_arch = "bpf")]
+mod udp_sensor;
+
+#[cfg(target_arch = "bpf")]
 mod program {
     use aya_ebpf::{
         EbpfContext,
@@ -916,6 +919,10 @@ mod program {
         if FLOW_EVENTS.output(&event.to_bytes(), 0).is_err() {
             flow_count(flow_counts::LOST);
         }
+    }
+
+    mod tcp {
+        include!("tcp_sensor.rs");
     }
 
     #[panic_handler]

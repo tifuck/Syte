@@ -1,7 +1,8 @@
 # crates/sensor-linux
 
 Userspace Linux telemetry: eBPF process events, outbound TCP attempts,
-separate TCP transition observations and bounded procfs reads.
+separate TCP transition observations, opt-in TCP lifetime metadata and
+bounded procfs reads.
 See the [remaining sensors](../../docs/status/REMAINING.md) for planned coverage.
 
 Interfaces and limits:
@@ -159,6 +160,55 @@ Interfaces and limits:
   `invalid` includes failed flow counter reads, separate from the main
   reader's `count_read_failed`. Missing transitions and uncounted LRU
   evictions prevent complete accounting. No flow enters the event stream.
+- `exec::ExecSensor::with_network(NetworkOptions { udp, accounting, events }, tx)`
+  takes a bounded `SyncSender<syte_common::NetworkFact>`. Call it only with
+  `network_monitor` enabled. `exec::NetworkOptions` defaults all additional
+  permissions off. `udp` requires `udp_monitor`; `accounting` requires
+  `network_accounting`. Set `events` for ordered TCP listen, accept and
+  close events. Gate detection independently. Never add legacy packet or
+  `FLOW_EVENTS` samples to these facts.
+  The reader checks boot and wall clocks, validates each common fact, uses
+  `try_send`, and returns to the main ring after at most 32 records from
+  each optional ring, even when rejecting records. `TcpFact::into_network`
+  and `UdpFacts::into_network` return `None` for unrepresentable evidence.
+  Socket keys use the socket namespace and disjoint lifetimes: TCP serials
+  have the high bit clear; UDP sets it on kernel cookies that fit in 63 bits.
+  Keep one sensor load per agent run. `ExecCounters::disable_network()`
+  permanently revokes both optional streams, `disable_udp()` just UDP.
+  Invalidate queued facts, events and downstream state separately on scope
+  changes; an in-flight send can race revocation. Restart to expand scope.
+- `exec/sensor/tcp.rs`: `ExecSensor::with_tcp(options, tx, Some)` opts into
+  `TcpFact` delivery on a bounded `SyncSender`. Instead of `Some`, a bounded
+  conversion can return `Option<T>` for a shared sink. `TcpOptions` permits
+  `accounting` (cumulative socket bytes) and `events` (ordered `net.listen`,
+  `net.accept`, `net.close`) separately, both false by default. No additional
+  `net.connect` is emitted. Up to 32 records per pass, including rejects;
+  the separate evidence ring has no ordering guarantee relative to events.
+  Never interpret absence of a close as proof that a socket is still open.
+  `TcpFact::caller()` distinguishes the verified caller from an originator
+  on a later observation. Neither proves who sent or received bytes on a
+  shared or transferred socket. `net.close` carries no process. Namespace
+  is the socket's; cgroup is the caller's at the start. No payload or
+  inferred container, interface, syscall result or delivery.
+  `ExecCounters::tcp_status()` reports individual hooks, known losses,
+  sink refusals and unresolved associations after verified detach. Missing
+  hooks (including older objects) do not disable the legacy sensor.
+  `disable_tcp()` revokes delivery permanently for this run; the reader
+  detaches on its next pass. Consumers must also invalidate their queues.
+  [Kernel hooks and sampling limits](../sensor-linux-ebpf/README.md).
+- `exec/sensor/udp.rs`: `ExecCounters::udp()` gives attached and failed
+  masks in `udp::HOOKS` order plus kernel losses, validation, rejection and
+  delivery counts. A missing wrapper affects its own coverage. A successful
+  operation identifies the caller, not a prior holder. Protocol release
+  identifies no process. Only an explicit peer is recorded; no inference
+  from a connected socket or a DNS name. The common schema has no bind
+  phase and requires peers for sends and receives. `unrepresented` counts
+  omitted raw records (including binds and peerless transfers); `unknown_peer`
+  overlaps that count. Never report a bind as an open. The lower-level
+  `with_udp(active, publish)` opts into raw `UdpFacts` **including bytes**
+  and preserves these operations for a bounded nonblocking callback.
+  The local endpoint is a socket snapshot, possibly wildcard, not proof
+  of a particular interface, route, bridge, tunnel or forwarding path.
 
 - `lifecycle` (P1.3.2): converts one fork or exit record
   into a `process.fork` or `process.exit` event: thread records refused,
