@@ -657,6 +657,13 @@ ranged_int! {
 }
 
 ranged_int! {
+    /// Persistent socket evidence lifetime (P2.2.1), in milliseconds. Zero
+    /// (default) disables persistence. Maximum seven days. Never includes
+    /// DNS names or optional display context.
+    NetworkHistoryMs(u32): 0, default 0, max 604_800_000;
+}
+
+ranged_int! {
     /// The store's size cap: bytes of database pages in use (P5.3.3).
     /// The agent reclaims space from the least recently changed acknowledged
     /// alerts regardless of age. A new alert that would exceed the cap is
@@ -730,18 +737,41 @@ impl Config {
     /// before parsing it. Never panics.
     pub fn from_toml_str(text: &str) -> Result<Self, ConfigError> {
         let (config, root) = parse::<Self>(text, SECRET_KEYS)?;
-        if config.agent.dns_queries && !config.agent.udp_monitor {
-            let path = [
-                Segment::Key("agent".into()),
-                Segment::Key("dns_queries".into()),
-            ];
-            return Err(ConfigError::at(
-                text,
-                &path,
-                key_pos(root.get_ref(), "agent.dns_queries"),
+        let agent = config.agent();
+        let needs_monitor = "requires agent.network_monitor = true";
+        for (invalid, key, message) in [
+            (
+                agent.dns_queries && !agent.udp_monitor,
+                "agent.dns_queries",
                 "requires agent.udp_monitor = true",
-                SECRET_KEYS,
-            ));
+            ),
+            (
+                agent.network_accounting && !agent.network_monitor,
+                "agent.network_accounting",
+                needs_monitor,
+            ),
+            (
+                agent.network_detection && !agent.network_monitor,
+                "agent.network_detection",
+                needs_monitor,
+            ),
+            (
+                config.store.network_history_ms.get() != 0 && !agent.network_monitor,
+                "store.network_history_ms",
+                needs_monitor,
+            ),
+        ] {
+            if invalid {
+                let path: Vec<Segment> =
+                    key.split('.').map(|k| Segment::Key(k.to_owned())).collect();
+                return Err(ConfigError::at(
+                    text,
+                    &path,
+                    key_pos(root.get_ref(), key),
+                    message,
+                    SECRET_KEYS,
+                ));
+            }
         }
         if let Some((first, second)) = config.overlap() {
             // Name the key the document sets; the defaults never overlap.
@@ -1084,6 +1114,12 @@ pub struct AgentConfig {
     pub udp_monitor: bool,
     /// Include standard DNS question names. Requires `udp_monitor`. Default false.
     pub dns_queries: bool,
+    /// Observe socket operations (P2.2.1). UDP also needs `udp_monitor`. Default false.
+    pub network_monitor: bool,
+    /// Measure traffic (P6.7.1). Requires `network_monitor`. Default false.
+    pub network_accounting: bool,
+    /// Audit live network evidence (P3.5.5). Requires `network_monitor`. Default false.
+    pub network_detection: bool,
     /// Audit downloaded files. Default false.
     pub scan_downloads: bool,
     /// Audit changes to user persistence locations. Default false.
@@ -1097,6 +1133,9 @@ impl Default for AgentConfig {
             log_level: LogLevel::default(),
             udp_monitor: false,
             dns_queries: false,
+            network_monitor: false,
+            network_accounting: false,
+            network_detection: false,
             scan_downloads: false,
             watch_user_persistence: false,
         }
@@ -1113,6 +1152,8 @@ pub struct StoreConfig {
     pub audit_retention_ms: AuditRetentionMs,
     /// `max_bytes`: [`StoreMaxBytes`]. Default 256 MiB.
     pub max_bytes: StoreMaxBytes,
+    /// `network_history_ms`: [`NetworkHistoryMs`]. Nonzero requires `agent.network_monitor`.
+    pub network_history_ms: NetworkHistoryMs,
 }
 
 /// `[pipeline]`: the event path from sensors to the engine (P1.4.2).
@@ -1488,6 +1529,21 @@ pub const RELOAD: &[KeyReload] = &[
         reason: "the UDP monitor selects DNS parsing at start",
     },
     KeyReload {
+        key: "agent.network_monitor",
+        reload: Reload::Restart,
+        reason: "socket monitoring starts with the agent",
+    },
+    KeyReload {
+        key: "agent.network_accounting",
+        reload: Reload::Restart,
+        reason: "traffic measurement starts with the network worker",
+    },
+    KeyReload {
+        key: "agent.network_detection",
+        reload: Reload::Restart,
+        reason: "live network detection starts with the network worker",
+    },
+    KeyReload {
         key: "agent.scan_downloads",
         reload: Reload::Restart,
         reason: "download monitoring starts with the agent",
@@ -1509,6 +1565,11 @@ pub const RELOAD: &[KeyReload] = &[
     },
     KeyReload {
         key: "store.max_bytes",
+        reload: Reload::Restart,
+        reason: STORE_REASON,
+    },
+    KeyReload {
+        key: "store.network_history_ms",
         reload: Reload::Restart,
         reason: STORE_REASON,
     },
@@ -1649,6 +1710,15 @@ impl Config {
             ("agent.log_level", agent.log_level.to_string()),
             ("agent.udp_monitor", agent.udp_monitor.to_string()),
             ("agent.dns_queries", agent.dns_queries.to_string()),
+            ("agent.network_monitor", agent.network_monitor.to_string()),
+            (
+                "agent.network_accounting",
+                agent.network_accounting.to_string(),
+            ),
+            (
+                "agent.network_detection",
+                agent.network_detection.to_string(),
+            ),
             ("agent.scan_downloads", agent.scan_downloads.to_string()),
             (
                 "agent.watch_user_persistence",
@@ -1660,6 +1730,10 @@ impl Config {
                 store.audit_retention_ms.get().to_string(),
             ),
             ("store.max_bytes", store.max_bytes.get().to_string()),
+            (
+                "store.network_history_ms",
+                store.network_history_ms.get().to_string(),
+            ),
             (
                 "pipeline.queue_capacity",
                 pipeline.queue_capacity.get().to_string(),
@@ -1859,6 +1933,9 @@ state_dir = "/srv/state"
 log_level = "debug"
 udp_monitor = true
 dns_queries = true
+network_monitor = true
+network_accounting = true
+network_detection = true
 scan_downloads = true
 watch_user_persistence = true
 
@@ -1866,6 +1943,7 @@ watch_user_persistence = true
 retention_ms = 86_400_000
 audit_retention_ms = 172_800_000
 max_bytes = 33_554_432
+network_history_ms = 60_000
 
 [pipeline]
 queue_capacity = 4_096
@@ -1918,14 +1996,43 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
         assert!(!udp.agent().dns_queries);
     }
 
+    #[test]
+    fn network_collection_requires_affirmative_scope_and_bounded_retention() {
+        for (key, value) in [
+            ("agent.network_accounting", "true"),
+            ("agent.network_detection", "true"),
+            ("store.network_history_ms", "1"),
+        ] {
+            check_err(
+                &format!("agent.udp_monitor = true\n{key} = {value}"),
+                Some(key),
+                2,
+                "requires agent.network_monitor",
+            );
+        }
+        let key = "store.network_history_ms";
+        let text = |v| format!("agent.network_monitor = true\n{key} = {v}");
+        check_err(&text(-1), Some(key), 2, "must not be negative");
+        check_err(&text(604_800_001), Some(key), 2, "out of range");
+        let config = parse_ok(&text(604_800_000));
+        assert_eq!(
+            config.store().network_history_ms.get(),
+            NetworkHistoryMs::MAX
+        );
+        assert!(!config.agent().network_accounting && !config.agent().network_detection);
+        assert!(!config.agent().udp_monitor && !config.agent().dns_queries);
+    }
+
     // Hold prerequisites constant when comparing a single key with its default.
     fn single_change(section: &str, line: &str) -> (Config, Config) {
-        let base = if line.starts_with("dns_queries = ") {
-            "udp_monitor = true\n"
-        } else {
-            ""
+        let table = match line.split_once(" = ").unwrap().0 {
+            "dns_queries" => "[agent]\nudp_monitor = true\n".to_owned(),
+            "network_accounting" | "network_detection" => {
+                "[agent]\nnetwork_monitor = true\n".to_owned()
+            }
+            "network_history_ms" => "[agent]\nnetwork_monitor = true\n[store]\n".to_owned(),
+            _ => format!("[{section}]\n"),
         };
-        let table = format!("[{section}]\n{base}");
         (parse_ok(&table), parse_ok(&format!("{table}{line}\n")))
     }
 
@@ -1936,11 +2043,13 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
         assert_eq!(agent.state_dir.as_str(), "/srv/state");
         assert_eq!(agent.log_level, LogLevel::Debug);
         assert!(agent.udp_monitor && agent.dns_queries);
+        assert!(agent.network_monitor && agent.network_accounting && agent.network_detection);
         assert!(agent.scan_downloads && agent.watch_user_persistence);
         let store = config.store();
         assert_eq!(store.retention_ms.get(), 86_400_000);
         assert_eq!(store.audit_retention_ms.get(), 172_800_000);
         assert_eq!(store.max_bytes.get(), 32 << 20);
+        assert_eq!(store.network_history_ms.get(), 60_000);
         assert_eq!(config.pipeline().queue_capacity.get(), 4096);
         assert_eq!(config.pipeline().queue_bytes.get(), 8 << 20);
         let control = config.control();
@@ -2452,11 +2561,13 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
         assert_eq!(agent.state_dir.as_str(), "/var/lib/syte");
         assert_eq!(agent.log_level, LogLevel::Info);
         assert!(!agent.udp_monitor && !agent.dns_queries);
+        assert!(!agent.network_monitor && !agent.network_accounting && !agent.network_detection);
         assert!(!agent.scan_downloads && !agent.watch_user_persistence);
         let store = config.store();
         assert_eq!(store.retention_ms.get(), 90 * 86_400_000);
         assert_eq!(store.audit_retention_ms.get(), 365 * 86_400_000);
         assert_eq!(store.max_bytes.get(), 256 * 1024 * 1024);
+        assert_eq!(store.network_history_ms.get(), 0);
         assert_eq!(config.pipeline().queue_capacity.get(), 16384);
         assert_eq!(config.pipeline().queue_bytes.get(), 24 * 1024 * 1024);
         let control = config.control();

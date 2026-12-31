@@ -193,9 +193,9 @@ pub use bounded::{ArgText, Argv, EnvText, List, MessageText, NameText, PathText,
 pub use config::{
     AbsPath, AgentConfig, AlertRetentionMs, AuditRetentionMs, BaseUrl, CONFIG_PATH, Change,
     ClientBufferBytes, Config, ConfigError, ControlConfig, GroupName, KeyReload, LogLevel, NAME,
-    PipelineConfig, PublicKeys, QueueBytes, QueueCapacity, RELOAD, Reload, RepoName,
-    ResponseConfig, RulesConfig, SECRET_VALUE, SOCKET_PATH, SocketPath, StoreConfig, StoreMaxBytes,
-    UpdatesConfig, ValueError,
+    NetworkHistoryMs, PipelineConfig, PublicKeys, QueueBytes, QueueCapacity, RELOAD, Reload,
+    RepoName, ResponseConfig, RulesConfig, SECRET_VALUE, SOCKET_PATH, SocketPath, StoreConfig,
+    StoreMaxBytes, UpdatesConfig, ValueError,
 };
 pub use control::{
     ACTIONS_PAGE_SIZE, ALLOWLIST_PAGE_SIZE, AckCondition, Acknowledged, ActionAllowlist, ActionRow,

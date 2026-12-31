@@ -10,8 +10,8 @@ mod tests;
 use crate::control::valid_question_name;
 use crate::payload::closed_enum;
 use crate::{
-    BootId, Connection, CoverageCheck, Direction, EventKey, FileId, List, MonoTime, NameText,
-    ProcessKey, Protocol, WallTime, wire,
+    BootId, Config, Connection, CoverageCheck, Direction, EventKey, FileId, List, MonoTime,
+    NameText, NetworkHistoryMs, ProcessKey, Protocol, WallTime, wire,
 };
 
 /// Maximum records and maximum entries in each companion list in one `network` reply.
@@ -544,6 +544,48 @@ pub struct NetworkCoverage {
     pub checks: List<CoverageCheck, 16>,
 }
 
+impl From<&Config> for NetworkCoverage {
+    fn from(config: &Config) -> Self {
+        let agent = config.agent();
+        if !agent.network_monitor {
+            return Self::default();
+        }
+        Self {
+            enabled: true,
+            udp: agent.udp_monitor,
+            dns: agent.udp_monitor && agent.dns_queries,
+            accounting: agent.network_accounting,
+            detection: agent.network_detection,
+            history_ms: config.store().network_history_ms.get(),
+            ..Self::default()
+        }
+    }
+}
+
+impl NetworkCoverage {
+    /// Intersect with an accepted file immediately, never expand scope until restart.
+    /// On `true`, invalidate queues, caches and continuations before serving another read.
+    pub fn restrict(&mut self, requested: &Config) -> bool {
+        let file = Self::from(requested);
+        let changed = (self.enabled && !file.enabled)
+            || (self.udp && !file.udp)
+            || (self.dns && !file.dns)
+            || (self.accounting && !file.accounting)
+            || (self.detection && !file.detection)
+            || self.history_ms > file.history_ms;
+        if changed {
+            self.enabled &= file.enabled;
+            self.udp &= file.udp;
+            self.dns &= file.dns;
+            self.accounting &= file.accounting;
+            self.detection &= file.detection;
+            self.history_ms = self.history_ms.min(file.history_ms);
+            self.checks = List::new();
+        }
+        changed
+    }
+}
+
 /// Losses in this scope. A missing count is unknown, not zero.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkGaps {
@@ -651,6 +693,7 @@ impl NetworkPage {
             || self.traffic.is_truncated()
             || self.dns.is_truncated()
             || scope.checks.is_truncated()
+            || scope.history_ms > NetworkHistoryMs::MAX
             || (scope.dns && !scope.udp)
             || (!scope.enabled
                 && (scope.udp || scope.accounting || scope.detection || scope.history_ms != 0))

@@ -132,9 +132,17 @@ The types describe the wire format, not which events a sensor produces:
   is the product name in one place; `CONFIG_PATH` the file and
   `SOCKET_PATH` the default control socket, both derived from it. The module
   docs give the conventions for new keys and what a reader of the file
-  must check. `Config::agent()` exposes four default-off, restart-only
+  must check. `Config::agent()` exposes default-off, restart-only
   booleans: `udp_monitor`, `dns_queries` (requires `udp_monitor`),
-  `scan_downloads` and `watch_user_persistence`.
+  `network_monitor`, `network_accounting`, `network_detection`,
+  `scan_downloads` and `watch_user_persistence`. Accounting, live audit
+  detection and nonzero `Config::store().network_history_ms.get()` require
+  `network_monitor`. `NetworkHistoryMs` ranges from 0 (default, no disk
+  history) to 604800000 (seven days). For the new stream initialize
+  `NetworkCoverage::from(&config)` at startup; on each accepted reload call
+  `coverage.restrict(&file)` with the requested config, not the merged one.
+  Invalidate affected queues, caches and cursors on narrowing. Expanding
+  access or retention requires restart. Legacy UDP settings remain independent.
   `ResponseConfig` adds three reloadable fields: `pre_exec_list`
   (`String`), `pre_exec_timeout_ms` (`u16`) and `pre_exec_max_bytes` (`u64`).
   [Validation](../../docs/architecture/OVERVIEW.md#configuration) checks syntax and limits,

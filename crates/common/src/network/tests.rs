@@ -318,6 +318,29 @@ fn v1_network_wire_is_additive_but_rejects_out_of_scope_data() {
 }
 
 #[test]
+fn reload_can_narrow_but_never_expand_live_scope() {
+    let enabled = Config::from_toml_str(
+        "[agent]\nnetwork_monitor = true\nnetwork_accounting = true\nnetwork_detection = true\nudp_monitor = true\ndns_queries = true\n[store]\nnetwork_history_ms = 60000",
+    ).unwrap();
+    let restricted =
+        Config::from_toml_str("agent.network_monitor = true\nstore.network_history_ms = 2000")
+            .unwrap();
+    let legacy =
+        Config::from_toml_str("agent.udp_monitor = true\nagent.dns_queries = true").unwrap();
+    let mut scope = NetworkCoverage::from(&enabled);
+    assert!(scope.enabled && scope.udp && scope.dns && scope.accounting && scope.detection);
+    assert_eq!(scope.history_ms, 60_000);
+    assert!(scope.restrict(&restricted));
+    assert_eq!(scope, NetworkCoverage::from(&restricted));
+    assert!(!scope.restrict(&enabled));
+    assert_eq!(scope.history_ms, 2_000);
+    assert!(scope.restrict(&legacy));
+    assert_eq!(scope, NetworkCoverage::default());
+    assert!(!scope.restrict(&enabled));
+    assert_eq!(scope, NetworkCoverage::default());
+}
+
+#[test]
 fn full_pages_fit_one_line_and_display_matches_expire() {
     let label = NameText::from("\\".repeat(256).as_str());
     let mut item = PeerContext {
