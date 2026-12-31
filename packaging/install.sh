@@ -881,11 +881,12 @@ release_store_backup() {
 }
 
 # Allow only defaults, ASCII comments, bare packaged headers, [updates],
-# literal [agent] monitor booleans and the single [response] mode written
-# by ctl. ctl config check does not expose effective paths; never try to
-# parse TOML here. Require unindented known headers even in [updates].
-# After a possible multi-line string opener there, a later [response] or
-# [agent] could be string content; do not trust it to authorize settings.
+# literal [agent] monitor booleans, [store] network_history_ms and the
+# single [response] mode written by ctl. ctl config check does not expose
+# effective paths; never try to parse arbitrary TOML here. Require unindented
+# known headers even in [updates]. After a possible multi-line string opener
+# there, a later header could be string content; do not trust it to authorize
+# settings.
 default_config=622fe4a6c9f4d27cca6ea4e3817980d165fa66e9d2a04e9e365d60e9bd6213d3
 [ "$(hash "$config")" = "$default_config" ] || die 'unknown default configuration'
 if ! absent "$root/$config"; then
@@ -893,17 +894,42 @@ if ! absent "$root/$config"; then
 	if [ "$(hash "$root/$config")" != "$default_config" ]; then
 		rc=0
 		awk '
+			# Match NetworkHistoryMs without relying on awk to parse integer
+			# prefixes or round a large value. Return -1 for invalid literals.
+			function history_ms(s,    base, i, digit, n) {
+				if (s ~ /^0[xob]/) {
+					base = (s ~ /^0x/ ? 16 : (s ~ /^0o/ ? 8 : 2))
+					s = substr(s, 3)
+				} else {
+					if (s !~ /^([+]?([1-9][0-9_]*|0)|-0)$/) return -1
+					sub(/^[+-]/, "", s)
+					base = 10
+				}
+				if (s !~ /^[[:xdigit:]](_?[[:xdigit:]])*$/) return -1
+				gsub(/_/, "", s)
+				s = tolower(s)
+				n = 0
+				for (i = 1; i <= length(s); i++) {
+					digit = index("0123456789abcdef", substr(s, i, 1)) - 1
+					if (digit < 0 || digit >= base) return -1
+					n = n * base + digit
+					if (n > 604800000) return -1
+				}
+				return n
+			}
 			/^[[:blank:]]*(#[[:print:][:blank:]]*)?$/ { next }
 			/^\[(agent|store|pipeline|control|response|rules|updates)\][[:blank:]]*(#[[:print:][:blank:]]*)?$/ {
 				updates = ($0 ~ /^\[updates\]/)
 				response = ($0 ~ /^\[response\]/)
 				agent = ($0 ~ /^\[agent\]/)
+				store = ($0 ~ /^\[store\]/)
 				if (response && seen_response++) { bad = 1; exit }
 				if (agent && seen_agent++) { bad = 1; exit }
+				if (store && seen_store++) { bad = 1; exit }
 				next
 			}
 			agent && !ambiguous &&
-			    /^[[:blank:]]*(udp_monitor|dns_queries|scan_downloads|watch_user_persistence)[[:blank:]]*=[[:blank:]]*(true|false)[[:blank:]]*(#[[:print:][:blank:]]*)?$/ {
+			    /^[[:blank:]]*(udp_monitor|dns_queries|network_(monitor|accounting|detection)|scan_downloads|watch_user_persistence)[[:blank:]]*=[[:blank:]]*(true|false)[[:blank:]]*(#[[:print:][:blank:]]*)?$/ {
 				key = $0
 				sub(/^[[:blank:]]*/, "", key)
 				sub(/[[:blank:]=].*$/, "", key)
@@ -911,17 +937,30 @@ if ! absent "$root/$config"; then
 				enabled[key] = ($0 ~ /^[^=]*=[[:blank:]]*true/)
 				next
 			}
+			store && !ambiguous && !seen_history &&
+			    /^[[:blank:]]*network_history_ms[[:blank:]]*=[[:blank:]]*[-+[:alnum:]_]+[[:blank:]]*(#[[:print:][:blank:]]*)?$/ {
+				value = $0
+				sub(/^[^=]*=[[:blank:]]*/, "", value)
+				sub(/[[:blank:]#].*$/, "", value)
+				history = history_ms(value)
+				if (history < 0) { bad = 1; exit }
+				seen_history = 1; next
+			}
 			response && !ambiguous && !seen_mode &&
 			    /^[[:blank:]]*mode[[:blank:]]*=[[:blank:]]*"(off|audit|protect)"[[:blank:]]*(#[[:print:][:blank:]]*)?$/ {
 				seen_mode = 1; next
 			}
 			updates && !/^[[:blank:]]*\[/ && /^[[:print:][:blank:]]*$/ {
-				if (/^[^=#]*(mode|udp_monitor|dns_queries|scan_downloads|watch_user_persistence)["\047]?[[:blank:]]*=/) { bad = 1; exit }
+				if (/^[^=#]*(mode|udp_monitor|dns_queries|network_(monitor|accounting|detection|history_ms)|scan_downloads|watch_user_persistence)["\047]?[[:blank:]]*=/) { bad = 1; exit }
 				if (/"""|\047\047\047/) ambiguous = 1
 				next
 			}
 			{ bad = 1; exit }
-			END { exit (bad || (enabled["dns_queries"] && !enabled["udp_monitor"])) }' "$root/$config" || rc=$?
+			END {
+				needs_monitor = enabled["network_accounting"] || enabled["network_detection"] || history > 0
+				exit (bad || (enabled["dns_queries"] && !enabled["udp_monitor"]) ||
+				      (needs_monitor && !enabled["network_monitor"]))
+			}' "$root/$config" || rc=$?
 		case $rc in
 			0) ;;
 			1) die 'custom configuration: cannot safely resolve control.socket_path and agent.state_dir before install' ;;

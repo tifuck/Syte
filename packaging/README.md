@@ -494,12 +494,15 @@ boundaries:
   comments, the packaged section headers (unindented), `[updates]` settings
   and one optional `mode = "off"`, `mode = "audit"` or `mode = "protect"`
   line under `[response]`, as written by `syte-ctl mode`. Under `[agent]`
-  it accepts only the four literal monitor booleans described below.
+  it accepts only the literal monitor booleans described below. Under
+  `[store]` it accepts only `network_history_ms`, a TOML integer from 0 to
+  604800000 inclusive. It checks monitor dependencies in either table order.
   Spaces, tabs and inline ASCII comments are allowed. Dotted equivalents,
-  duplicate monitor keys or modes, and other response settings are refused.
-  Multi-line `public_keys` arrays are allowed. After triple quotes in an
-  `[updates]` setting, later mode and monitor lines are ambiguous and
-  refused. The installer preserves an existing file, including `protect`;
+  duplicate monitor, history or mode keys, and other response or store
+  settings are refused. Multi-line `public_keys` arrays are allowed. After
+  triple quotes in an `[updates]` setting, later mode, history and monitor
+  lines are ambiguous and refused. The installer preserves an existing
+  file byte for byte, including opt-ins, explicit opt-outs and `protect`;
   it does not merge new defaults into it. Its preflight is narrower than
   `syte-ctl config check`: it requires the default state directory, admin
   group and socket. It checks `/run/syte/ctl.sock` explicitly.
@@ -706,12 +709,27 @@ home paths and file metadata in `events.tail`.
   observations via `AF_PACKET`, not process attribution or proof of delivery.
 - `dns_queries`: include supported outgoing UDP/53 question names.
   Requires `udp_monitor = true`. Names can reveal private activity.
+  With `network_monitor`, matched answers expire by TTL. The network
+  view keeps DNS evidence for at most five minutes. No encrypted DNS.
+- `network_monitor`: socket metadata for TCP and, with `udp_monitor`,
+  UDP operations. A packet alone does not identify the calling process.
+- `network_accounting`: traffic counts by peer and, when verified,
+  application. Requires `network_monitor = true`. Not wire totals.
+- `network_detection`: audit live evidence without blocking. Requires
+  `network_monitor = true`. Does not enable accounting, UDP or DNS.
 - `scan_downloads`: check eligible direct entries in watched `Downloads`
   directories after a write closes or a file moves in, not a directory
   sweep. This can read private file contents.
 - `watch_user_persistence`: observe selected shell startup, SSH authorization,
   desktop autostart and user unit changes. Home watches cover eligible
   local accounts only and do not identify the writer.
+
+**Network history.** `store.network_history_ms` defaults to `0` (no disk
+history). Nonzero values require `agent.network_monitor = true`. Set an
+integer number of milliseconds up to `604_800_000` (seven days) and
+restart. Capacity limits can shorten retention. History may include peers,
+process identities and enabled traffic counts, not DNS names or payloads.
+Alerts have independent retention even when disk history is disabled.
 
 The default `response.mode` is `audit`. Global `off` sets the behavior
 rule default; a mode override can still enable a non-deprecated rule.
