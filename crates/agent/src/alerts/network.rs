@@ -43,8 +43,9 @@
 //!
 //! The history has its own bounded queues. The `alerts` thread serves them
 //! only when no request is waiting, one batch at a time, never waits for
-//! another writer and gives its rows up before an alert is refused for
-//! space. Detection takes evidence only while fewer than a quarter of
+//! another writer and gives all its rows up before an alert is refused for
+//! space: reported as lost, counted in `alerts.network_cleared` and logged
+//! once until a record is stored again. Detection takes evidence only while fewer than a quarter of
 //! [`WRITES_MAX`] writes are queued, so process and file alerts, then scans,
 //! keep their room. What is left behind is counted, never waited for.
 
@@ -124,22 +125,20 @@ impl fmt::Debug for Link {
     }
 }
 
+// `status` has little room left for counters: one per loss a reader can act
+// on, not one per cause.
 #[derive(Default)]
 struct Stats {
     stored: AtomicU64,
+    /// Refused, expired in the queue, or given up for alert space.
     store_lost: AtomicU64,
-    removed: AtomicU64,
-    store_failed: AtomicU64,
+    /// Episodes without space beside the alerts, each logged once.
+    cleared: AtomicU64,
     observed: AtomicU64,
-    informational: AtomicU64,
-    missed: AtomicU64,
-    lookup_gaps: AtomicU64,
-    invalid: AtomicU64,
-    stale: AtomicU64,
-    evicted: AtomicU64,
-    saturated: AtomicU64,
-    accounting: AtomicU64,
-    refused: AtomicU64,
+    /// Expired or abandoned evidence, and lookups that could not tell.
+    lost: AtomicU64,
+    /// Every loss the detector counts.
+    detector: AtomicU64,
 }
 
 fn add(counter: &AtomicU64, n: usize) {
@@ -190,7 +189,7 @@ impl Link {
 
     fn missed(&self, n: usize) {
         if n != 0 {
-            add(&self.stats.missed, n);
+            add(&self.stats.lost, n);
             self.gaps(NetworkGaps {
                 queue: u64::try_from(n).ok(),
                 ..NetworkGaps::default()
@@ -207,17 +206,10 @@ impl Link {
             accounting,
             refused,
         } = losses;
-        let s = &self.stats;
-        for (counter, value) in [
-            (&s.invalid, invalid),
-            (&s.stale, stale),
-            (&s.evicted, evicted),
-            (&s.saturated, saturated),
-            (&s.accounting, accounting),
-            (&s.refused, refused),
-        ] {
-            counter.store(value, Ordering::Relaxed);
-        }
+        let total = [invalid, stale, evicted, saturated, accounting, refused]
+            .into_iter()
+            .fold(0, u64::saturating_add);
+        self.stats.detector.store(total, Ordering::Relaxed);
     }
 
     /// The `alerts.network_*` counters; none unless history or detection was
@@ -228,18 +220,12 @@ impl Link {
         let counters = [
             ("alerts.network_stored", load(&s.stored)),
             ("alerts.network_store_lost", load(&s.store_lost)),
-            ("alerts.network_removed", load(&s.removed)),
-            ("alerts.network_store_failed", load(&s.store_failed)),
+            ("alerts.network_cleared", load(&s.cleared)),
             ("alerts.network_observed", load(&s.observed)),
-            ("alerts.network_informational", load(&s.informational)),
-            ("alerts.network_missed", load(&s.missed)),
-            ("alerts.network_lookup_gaps", load(&s.lookup_gaps)),
-            ("alerts.network_invalid", load(&s.invalid)),
-            ("alerts.network_stale", load(&s.stale)),
-            ("alerts.network_evicted", load(&s.evicted)),
-            ("alerts.network_saturated", load(&s.saturated)),
-            ("alerts.network_accounting", load(&s.accounting)),
-            ("alerts.network_refused", load(&s.refused)),
+            (
+                "alerts.network_lost",
+                load(&s.lost).saturating_add(load(&s.detector)),
+            ),
         ];
         self.configured.then_some(counters).into_iter().flatten()
     }
@@ -360,11 +346,12 @@ impl AlertPath {
             })?;
         let (live, observed) = mpsc::sync_channel(LIVE_MAX);
         if detect {
-            self.network = detect::Detection::new(Arc::clone(&link), observed, boot).map(Box::new);
+            let detection = detect::Detection::new(Arc::clone(&link), observed, boot);
+            self.network = Some(Box::new(detection));
         }
         Ok((
             Hooks {
-                detection: self.network.is_some().then_some(live),
+                detection: detect.then_some(live),
                 store: keep.then_some(records),
                 history: keep.then_some(reads),
             },

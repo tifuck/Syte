@@ -283,9 +283,9 @@
 //! consumer. The `network` module docs state the startup, scope change and
 //! shutdown calls. Records are written only while no request waits, never
 //! retried, and make way for alerts that need their space. For a TCP start
-//! the two rule passes then share one lookup in the separately approved
-//! indicators, never the ordinary IP lists. `alerts.network_*` counts what
-//! was observed and lost. Without the opt-ins none of this runs.
+//! the separately approved indicators can add rule matches; the ordinary IP
+//! lists match as without the opt-ins. `alerts.network_*` counts what was
+//! observed and lost. Without the opt-ins none of this runs.
 //!
 //! # Shutdown
 //!
@@ -1474,10 +1474,19 @@ impl AlertPath {
     }
 
     /// Raises the matches of one evaluated event. Never blocks.
-    fn rule_hits(&mut self, matches: &EventMatches<'_>, event: &Event, stamper: &mut EventStamper) {
+    fn rule_hits(
+        &mut self,
+        matches: &EventMatches<'_>,
+        event: &Event,
+        approval: Option<&network::detect::Approval<'_>>,
+        stamper: &mut EventStamper,
+    ) {
         for (_, hit) in matches.iter() {
-            let outcome = self.alerter().rule_match(&hit);
-            let cited = if matches!(outcome, AlertOutcome::Raise(_)) {
+            let mut outcome = self.alerter().rule_match(&hit);
+            let cited = if let AlertOutcome::Raise(raise) = &mut outcome {
+                if let Some(approval) = approval {
+                    approval.annotate(hit.rule, &mut raise.event);
+                }
                 vec![event.clone()]
             } else {
                 Vec::new()
@@ -1502,7 +1511,7 @@ impl AlertPath {
                 break;
             };
             let hits = rules.generation().confirmed(&matches);
-            self.rule_hits(&hits, matches.event(), stamper);
+            self.rule_hits(&hits, matches.event(), None, stamper);
         }
         self.first_seen = first_seen;
     }
@@ -1761,20 +1770,12 @@ impl LiveRules {
         }
     }
 
-    /// Partial sequences may rest on the indicators that were replaced.
-    fn sync_network(&mut self) {
-        if let Some(network) = &mut self.network
-            && network.sync()
-        {
-            self.sequences.clear();
-            self.exec_digests.clear();
-        }
-    }
-
     fn raise_network(&mut self, stamper: &mut EventStamper, last: bool) -> Option<Duration> {
-        self.sync_network();
         match (&mut self.network, &mut self.output) {
-            (Some(network), Ok(path)) => network.turn(path, stamper, last),
+            (Some(network), Ok(path)) => {
+                network.sync();
+                network.turn(path, stamper, last)
+            }
             _ => None,
         }
     }
@@ -1988,8 +1989,9 @@ impl LiveRules {
         let generation = rules.generation();
         let evicted = self.sequences.evicted();
         let approved = network.as_mut().and_then(|n| n.indicators(&event));
+        let mut approval = None;
         let (sequences, matches) = if let Some((indicators, now)) = approved {
-            // Both passes, with one lookup of the peer.
+            // The same two passes, and what the approved lists add.
             let hits = generation.network_matches(
                 &event,
                 tree,
@@ -1998,6 +2000,10 @@ impl LiveRules {
                 indicators,
                 now,
             );
+            if hits.approved_exhausted {
+                self.evaluation_loss(flags, true);
+            }
+            approval = network::detect::Approval::new(hits.lookup, hits.ordinary, hits.added);
             (hits.sequences, hits.single)
         } else {
             let sequences =
@@ -2048,7 +2054,7 @@ impl LiveRules {
                 return;
             }
         };
-        path.rule_hits(&matches, &event, stamper);
+        path.rule_hits(&matches, &event, approval.as_ref(), stamper);
         let direct = network::detect::listed(&matches);
         if seen == Seen::Candidate
             && let Ok(held) = held
@@ -2075,10 +2081,10 @@ impl Consumer for LiveRules {
         flags: &HealthFlags,
         stamper: &mut EventStamper,
     ) {
-        self.sync_network();
         // Its indicators stay borrowed while the matches are raised.
         let mut network = self.network.take();
         if let Some(network) = &mut network {
+            network.sync();
             network.observe(&event);
         }
         self.evaluate(event, tree, flags, stamper, &mut network);
@@ -2568,7 +2574,7 @@ struct Worker {
 /// that retained network records can give up.
 fn write_first<T>(
     store: &mut Store,
-    network: Option<&network::history::History>,
+    network: Option<&mut network::history::History>,
     now: impl FnOnce() -> (MonoTime, WallTime),
     mut write: impl FnMut(&mut Store) -> syte_store::Result<T>,
 ) -> syte_store::Result<T> {
@@ -2631,11 +2637,14 @@ impl Worker {
         let key = alert.key();
         let s = &self.shared;
         let max_bytes = self.retention.max_bytes;
-        let network = self.network.as_deref();
+        let mut network = self.network.as_deref_mut();
         let result = retry_write(s, &s.store_failed, bytes, || {
-            write_first(&mut self.store, network, self.clock, |store| {
-                store.store_alert_bounded(alert, cited, max_bytes)
-            })
+            write_first(
+                &mut self.store,
+                network.as_deref_mut(),
+                self.clock,
+                |store| store.store_alert_bounded(alert, cited, max_bytes),
+            )
         });
         let generation = match result {
             Ok((_, generation)) => generation,
@@ -2667,9 +2676,14 @@ impl Worker {
         mut write: impl FnMut(&mut Store) -> syte_store::Result<Option<syte_store::AlertChange>>,
     ) {
         let s = &self.shared;
-        let network = self.network.as_deref();
+        let mut network = self.network.as_deref_mut();
         let result = retry_write(s, &s.update_failed, size_of::<AlertUpdate>(), || {
-            write_first(&mut self.store, network, self.clock, &mut write)
+            write_first(
+                &mut self.store,
+                network.as_deref_mut(),
+                self.clock,
+                &mut write,
+            )
         });
         match result {
             Ok((Some(_), generation)) => {

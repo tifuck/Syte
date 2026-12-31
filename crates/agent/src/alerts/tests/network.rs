@@ -17,13 +17,15 @@ use crate::network_sources::{Scope, SourceError};
 const ALL: &str = "[agent]\nnetwork_monitor = true\nnetwork_accounting = true\nnetwork_detection = true\nudp_monitor = true\ndns_queries = true\n[store]\nnetwork_history_ms = 60000";
 const HISTORY: &str = "[agent]\nnetwork_monitor = true\n[store]\nnetwork_history_ms = 60000";
 const DETECT: &str = "[agent]\nnetwork_monitor = true\nnetwork_detection = true";
+const NO_DETECTION: &str = "[agent]\nnetwork_monitor = true";
 const LISTED: &str = "192.0.2.55:443";
+const OFF: &str = "format: 1\noverride: LNX-C2-0001\nmode: off\n";
 
 fn config(text: &str) -> Config {
     Config::from_toml_str(text).unwrap()
 }
 
-fn approved(kind: &str, entry: &str) -> NetworkIndicators {
+fn approved(kind: &str, entry: &str, lifetime: u64) -> NetworkIndicators {
     let now = health_clock().1;
     let published = now.to_string();
     let day = published.split_once('T').unwrap().0;
@@ -34,7 +36,7 @@ fn approved(kind: &str, entry: &str) -> NetworkIndicators {
     let approval = Approval {
         sha256: Sha256::from_bytes(sha2::Sha256::digest(&list).into()),
         published: now,
-        expires: WallTime::from_unix_nanos(now.as_unix_nanos() + 3600 * SEC),
+        expires: WallTime::from_unix_nanos(now.as_unix_nanos() + lifetime),
     };
     NetworkIndicators::load(&[(list.as_bytes(), approval)], Some(now)).unwrap()
 }
@@ -62,6 +64,7 @@ fn peers(scope: Scope, now: Option<WallTime>) -> (Result<usize, SourceError>, So
         Some(Box::new(Fixed(approved(
             "ip",
             "192.0.2.55\n2001:db8:5::/48",
+            3600 * SEC,
         )))),
     )
 }
@@ -70,7 +73,19 @@ fn names(scope: Scope, _: Option<WallTime>) -> (Result<usize, SourceError>, Sour
     assert!(scope.dns);
     (
         Ok(1),
-        Some(Box::new(Fixed(approved("domain", "*.example.com")))),
+        Some(Box::new(Fixed(approved(
+            "domain",
+            "*.example.com",
+            3600 * SEC,
+        )))),
+    )
+}
+
+/// Approved when loaded, expired at the first lookup.
+fn expired(_: Scope, _: Option<WallTime>) -> (Result<usize, SourceError>, Source) {
+    (
+        Ok(1),
+        Some(Box::new(Fixed(approved("ip", "192.0.2.55", 1)))),
     )
 }
 
@@ -106,8 +121,36 @@ struct Rig {
 
 impl Rig {
     fn new(label: &str, text: &str, local: &str, load: Load) -> Self {
+        Self::with_ordinary(label, text, local, load, false)
+    }
+
+    /// With `ordinary`, the operator's own old list in `rules.d` has
+    /// [`LISTED`].
+    fn with_ordinary(label: &str, text: &str, local: &str, load: Load, ordinary: bool) -> Self {
+        use crate::reload::{Outcome, reload};
+
         let fx = Fixture::new(label);
         let rules = live_config(&fx.tmp, local);
+        if ordinary {
+            let root = fx.tmp.path();
+            let list = root.join("rules.d/blocked.ioc.txt");
+            fs::write(
+                &list,
+                "#ioc-list 1\n#type: ip\n#id: local-blocked\n#source: in-house\n\
+                 #license: MIT OR Apache-2.0\n#date: 2020-01-01\n192.0.2.55\n",
+            )
+            .unwrap();
+            fs::set_permissions(&list, Permissions::from_mode(0o600)).unwrap();
+            let outcome = reload(
+                &rules,
+                &root.join("agent.toml"),
+                Ok(((*rules.current()).clone(), Origin::File)),
+                |next, running| crate::rules::load(next, Some(running), &root.join("passwd")),
+                |_| {},
+            );
+            assert!(matches!(outcome, Outcome::Reloaded { .. }));
+            assert_eq!(rules.rules().ioc().ip_len(), 1);
+        }
         let mut path = fx.path;
         let (net, worker, control) = connect(&mut path, text, load);
         let (mut live, _) = LiveRules::new(rules, Some(path), Arc::default());
@@ -354,12 +397,8 @@ fn history_stores_batches_serves_only_the_current_scope_and_clears_on_opt_out() 
         control.reload(&config("[agent]\nnetwork_monitor = true")),
         Ok(0)
     );
-    test_support::wait_until("the rows are cleared", || {
-        counter(&stats, "alerts.network_removed") == 71
-    });
     assert!(net.try_send(fact(72, LISTED)));
     assert_eq!(counter(&stats, "alerts.network_store_lost"), 0);
-    assert_eq!(counter(&stats, "alerts.network_store_failed"), 0);
     let (_tmp, state) = fx.shutdown();
     assert!(worker.shutdown(Instant::now() + WAIT));
     assert!(rows(&state).is_empty());
@@ -388,7 +427,7 @@ fn records_without_room_are_reported_and_alerts_take_their_space() {
     let mut tries = 0;
     let done = write_first(
         &mut worker.store,
-        worker.network.as_deref(),
+        worker.network.as_deref_mut(),
         health_clock,
         |_| {
             tries += 1;
@@ -400,24 +439,49 @@ fn records_without_room_are_reported_and_alerts_take_their_space() {
         },
     );
     assert!(done.is_ok());
-    assert_eq!(counter(&stats, "alerts.network_removed"), 1);
+    let losses = || {
+        (
+            counter(&stats, "alerts.network_store_lost"),
+            counter(&stats, "alerts.network_cleared"),
+        )
+    };
+    assert_eq!(losses(), (1, 1));
     let again = write_first(
         &mut worker.store,
-        worker.network.as_deref(),
+        worker.network.as_deref_mut(),
         health_clock,
         |_| Err::<(), _>(syte_store::Error::Capacity),
     );
     assert!(matches!(again, Err(syte_store::Error::Capacity)));
 
-    worker.retention.max_bytes = syte_store::NETWORK_HEADROOM_BYTES;
+    // Still the same episode: counted, not announced again.
+    let turn = |worker: &mut Worker| {
+        worker.maintain_network();
+        thread::sleep(Duration::from_millis(250));
+        worker.turn_network();
+        worker.maintain_network();
+    };
+    let full = syte_store::NETWORK_HEADROOM_BYTES;
+    worker.retention.max_bytes = full;
     send(2);
-    // One poll later.
-    thread::sleep(Duration::from_millis(250));
-    worker.turn_network();
-    assert_eq!(counter(&stats, "alerts.network_store_lost"), 2);
-    assert_eq!(counter(&stats, "alerts.network_stored"), 1);
+    turn(&mut worker);
+    assert_eq!(losses(), (2, 1));
+    // A stored record ends it. Then the next refusal clears that one too.
+    worker.retention.max_bytes = u64::MAX;
+    send(3);
+    turn(&mut worker);
+    assert_eq!(counter(&stats, "alerts.network_stored"), 2);
+    assert_eq!(losses(), (2, 1));
+    worker.retention.max_bytes = full;
+    send(4);
+    turn(&mut worker);
+    assert_eq!(losses(), (4, 2));
+    assert_eq!(counter(&stats, "alerts.network_stored"), 2);
     let gaps = net.page(NetworkParams::default()).unwrap().gaps;
-    assert_eq!(gaps.store, Some(2), "reported to the client too");
+    assert_eq!(gaps.store, Some(4), "reported to the client too");
+    // `status` holds 256 counters and other sources leave room for these.
+    let network = |c: &Counter| c.name.as_str().starts_with("alerts.network_");
+    assert_eq!(stats.counters().iter().filter(|c| network(c)).count(), 5);
     assert_eq!(stats.delivery(), DeliveryHealth::default());
     assert!(thread.shutdown(Instant::now() + WAIT));
 }
@@ -571,10 +635,9 @@ fn one_live_fact_raises_one_alert_that_admits_it_has_no_event_and_history_none()
 
 #[test]
 fn a_linked_start_is_reported_once_and_other_rules_do_not_need_the_direct_one() {
-    let off = "format: 1\noverride: LNX-C2-0001\nmode: off\n";
     for (local, expected) in [
-        ("", vec!["LNX-C2-0001"]),
-        (off, vec!["LNX-C2-0002", "network:listed-peer"]),
+        ("", vec!["LNX-C2-0001", "LNX-C2-0002"]),
+        (OFF, vec!["LNX-C2-0002", "network:listed-peer"]),
     ] {
         for fact_first in [true, false] {
             let mut rig = Rig::new("network-linked", DETECT, local, peers);
@@ -622,20 +685,153 @@ fn a_linked_start_is_reported_once_and_other_rules_do_not_need_the_direct_one() 
 }
 
 #[test]
-fn without_an_approved_list_only_independent_rules_match() {
-    let mut rig = Rig::new("network-unlisted", DETECT, "", no_lists);
-    rig.event(executed("/dev/shm/example"));
-    let live = fact(1, LISTED);
-    rig.event(connected(&live));
-    assert!(rig.net.try_send(live));
-    rig.observe(1);
-    let found = ids(&rig.finish());
-    assert!(found.contains(&"LNX-C2-0002".to_owned()));
-    assert!(
-        !found
-            .iter()
-            .any(|id| id == "LNX-C2-0001" || id.starts_with("network:"))
+fn an_approval_adds_to_the_ordinary_list_and_never_takes_from_it() {
+    const DIRECT: &str = "LNX-C2-0001";
+    const SEQUENCE: &str = "LNX-C2-0002";
+    const FACT: &str = "network:listed-peer";
+    // The rule's own title, as without detection, or the lists it names.
+    const PLAIN: &str = "Network connection with an IP address on an indicator list";
+    const APPROVED: &str = "; approved list local-ip (192.0.2.55/32, published ";
+    const ALSO: &str = "; also on ordinary local list local-blocked";
+    type Case = (
+        &'static str,
+        &'static str,
+        bool,
+        Load,
+        &'static [&'static str],
+        &'static [&'static str],
+        &'static [&'static str],
     );
+    // (case, override, on the ordinary list, approval, rules without
+    //  detection, rules with it, what the direct alert's title adds)
+    let cases: [Case; 9] = [
+        (
+            "ordinary only",
+            "",
+            true,
+            no_lists,
+            &[DIRECT],
+            &[DIRECT],
+            &[],
+        ),
+        (
+            "approved only",
+            "",
+            false,
+            peers,
+            &[SEQUENCE],
+            &[DIRECT, SEQUENCE],
+            &[APPROVED],
+        ),
+        (
+            "both",
+            "",
+            true,
+            peers,
+            &[DIRECT],
+            &[DIRECT],
+            &[APPROVED, ALSO],
+        ),
+        (
+            "neither",
+            "",
+            false,
+            no_lists,
+            &[SEQUENCE],
+            &[SEQUENCE],
+            &[],
+        ),
+        (
+            "expired, ordinary",
+            "",
+            true,
+            expired,
+            &[DIRECT],
+            &[DIRECT],
+            &[],
+        ),
+        (
+            "expired only",
+            "",
+            false,
+            expired,
+            &[SEQUENCE],
+            &[SEQUENCE],
+            &[],
+        ),
+        (
+            "disabled, ordinary",
+            OFF,
+            true,
+            no_lists,
+            &[SEQUENCE],
+            &[SEQUENCE],
+            &[],
+        ),
+        (
+            "disabled, approved",
+            OFF,
+            false,
+            peers,
+            &[SEQUENCE],
+            &[SEQUENCE, FACT],
+            &[],
+        ),
+        (
+            "disabled, both",
+            OFF,
+            true,
+            peers,
+            &[SEQUENCE],
+            &[SEQUENCE, FACT],
+            &[],
+        ),
+    ];
+    let check = |(case, local, ordinary, load, without, with, adds): Case| {
+        let mut seen = Vec::new();
+        for (text, expected) in [(NO_DETECTION, without), (DETECT, with)] {
+            let mut rig = Rig::with_ordinary("network-table", text, local, load, ordinary);
+            rig.event(executed("/dev/shm/example"));
+            let live = fact(1, LISTED);
+            rig.event(connected(&live));
+            if text == DETECT {
+                assert!(rig.net.try_send(live));
+                rig.observe(1);
+            }
+            let mut alerts = rig.finish();
+            alerts.retain(|a| !rule_of(a).starts_with(b"LNX-EXEC-"));
+            alerts.sort_by_key(rule_of);
+            assert_eq!(ids(&alerts), expected, "{case}");
+            if let Some(direct) = alerts.iter().find(|a| rule_of(a) == DIRECT.as_bytes()) {
+                let title = title(direct);
+                let rest = title.strip_prefix(PLAIN).unwrap();
+                let adds = if text == DETECT { adds } else { &[] };
+                assert!(
+                    adds.iter().all(|part| rest.contains(part)),
+                    "{case}: {title}"
+                );
+                assert_eq!(rest.is_empty(), adds.is_empty(), "{case}: {title}");
+                assert_eq!(rest.contains(ALSO), adds.contains(&ALSO), "{case}: {title}");
+            }
+            seen.push(alerts);
+        }
+        // Whatever an alert says without detection, it says with it.
+        for before in &seen[0] {
+            let after = seen[1].iter().find(|a| rule_of(a) == rule_of(before));
+            let (before, after) = (before.alert().unwrap(), after.unwrap().alert().unwrap());
+            assert_eq!(before.severity, after.severity, "{case}");
+            assert_eq!(before.confidence, after.confidence, "{case}");
+            assert_eq!(before.category, after.category, "{case}");
+            assert_eq!(before.count, after.count, "{case}");
+            assert_eq!(before.evidence.events, after.evidence.events, "{case}");
+        }
+    };
+    // Each case loads the whole pack twice.
+    thread::scope(|scope| {
+        for case in cases {
+            scope.spawn(move || check(case));
+        }
+    });
 }
 
 #[test]
@@ -645,8 +841,7 @@ fn new_peers_are_counted_and_never_alert() {
         assert!(rig.net.try_send(fact(id, &format!("198.51.100.{id}:443"))));
     }
     rig.observe(20);
-    assert!(rig.counter("alerts.network_informational") >= 1);
-    assert_eq!(rig.counter("alerts.network_missed"), 0);
+    assert_eq!(rig.counter("alerts.network_lost"), 0);
     assert_eq!(rig.counter("alerts.raised"), 0);
     assert!(rig.finish().is_empty());
 }
@@ -671,7 +866,7 @@ fn a_pause_withdraws_live_evidence_and_indicators() {
     assert_eq!(rig.control.pause(false), Ok(1));
     assert!(rig.net.try_send(fact(4, LISTED)));
     rig.observe(1);
-    assert_eq!(rig.counter("alerts.network_missed"), 0);
+    assert_eq!(rig.counter("alerts.network_lost"), 0);
     assert_eq!(rig.control.reload(&Config::default()), Ok(0));
     assert_eq!(rig.live.health(&rig.flags, &mut rig.ids), None);
     let alerts = rig.finish();

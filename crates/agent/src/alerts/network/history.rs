@@ -27,6 +27,8 @@ pub(in crate::alerts) struct History {
     poll_at: Instant,
     /// Whether the last write or removal failed (logging only).
     failing: bool,
+    /// Alerts need the space, until a batch is stored again.
+    pressed: bool,
 }
 
 impl History {
@@ -44,6 +46,7 @@ impl History {
             prune_at: now,
             poll_at: now,
             failing: false,
+            pressed: false,
         }
     }
 
@@ -52,9 +55,8 @@ impl History {
     }
 
     fn failed(&mut self, what: &str, error: &syte_store::Error) {
-        bump(&self.link.stats.store_failed);
         if !self.failing {
-            log::warn!("network history: {what} failed: {error}; further failures are counted");
+            log::warn!("network history: {what} failed: {error}; records may be missing");
             self.failing = true;
         }
     }
@@ -76,9 +78,27 @@ impl History {
         if self.prune_at > Instant::now() {
             return true;
         }
+        // Retention never takes the newest record in scope; missing space
+        // takes them all. Look past a pause, which only hides them.
+        let kept = NetworkCoverage {
+            paused: false,
+            ..scope.clone()
+        };
+        let newest = NetworkParams {
+            before: None,
+            limit: 1,
+        };
+        let any = |store: &Store| {
+            store
+                .list_network(&newest, &kept, now)
+                .is_ok_and(|page| !page.records.items().is_empty())
+        };
+        let before = any(store);
         match store.prune_network(&scope, now, max_bytes) {
             Ok(removed) => {
-                add(&self.link.stats.removed, removed);
+                if before && !any(store) {
+                    self.no_space(removed);
+                }
                 self.failing = false;
                 self.prune_at = Instant::now() + PRUNE_INTERVAL;
                 scope.history_ms != 0
@@ -98,13 +118,26 @@ impl History {
 
     /// Gives every record up for an alert the store has no room for. Returns
     /// whether that freed anything.
-    pub(in crate::alerts) fn yield_room(&self, store: &mut Store, now: WallTime) -> bool {
-        let Ok(removed) = store.prune_network(&NetworkCoverage::default(), now, 0) else {
+    pub(in crate::alerts) fn yield_room(&mut self, store: &mut Store, now: WallTime) -> bool {
+        let removed = store.prune_network(&NetworkCoverage::default(), now, 0);
+        let Ok(removed @ 1..) = removed else {
             return false;
         };
-        add(&self.link.stats.removed, removed);
-        self.link.store_lost(removed);
-        removed != 0
+        self.no_space(removed);
+        true
+    }
+
+    /// Reports `lost` records, and the episode once.
+    fn no_space(&mut self, lost: usize) {
+        self.link.store_lost(lost);
+        if !self.pressed {
+            self.pressed = true;
+            bump(&self.link.stats.cleared);
+            log::warn!(
+                "network history: no space left beside the alerts; {lost} records dropped or \
+                 cleared, further losses are counted until records fit again"
+            );
+        }
     }
 
     /// One read and one batch, if the poll is due. The caller looks for
@@ -165,13 +198,13 @@ impl History {
         }
         if !batch.is_empty() {
             match store.append_network(&batch, &scope, clock().1, max_bytes) {
-                Ok(NetworkAppend::Stored { removed }) => {
+                Ok(NetworkAppend::Stored { .. }) => {
                     add(&self.link.stats.stored, batch.len());
-                    add(&self.link.stats.removed, removed);
                     self.failing = false;
+                    self.pressed = false;
                 }
                 Ok(NetworkAppend::Full) => {
-                    lost += batch.len();
+                    self.no_space(batch.len());
                     self.prune_at = Instant::now();
                 }
                 Err(e) => {

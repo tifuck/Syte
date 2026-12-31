@@ -14,11 +14,21 @@
 //!
 //! The direct rule for listed peers already reports a linked event, so its
 //! fact is then observed without the indicator: one connection, one alert.
+//!
+//! # Approved and ordinary lists
+//!
+//! The ordinary IP lists match through the rules as without detection, whatever
+//! the state of an approval. An approved list only adds matches. The rule
+//! alert it explains names it with its validity, and apart from it the ordinary
+//! list that also has the peer; an alert that names no list rests on the
+//! ordinary ones ([`Approval`]).
 
+use syte_common::limits::TITLE_MAX_BYTES;
 use syte_common::{Connection, DnsEvidence, NetPhase, NetworkFact, NetworkRecord, TitleText};
+use syte_engine::ioc::ListInfo;
 use syte_engine::ioc::network::{Gap, Hit, Lookup};
 use syte_engine::network::{ActiveIndicator, IndicatorValue, NetworkDetector, NetworkFinding};
-use syte_engine::rules::Source as ListSource;
+use syte_engine::rules::{Cidr, Rule, Source as ListSource};
 
 use super::*;
 
@@ -44,9 +54,6 @@ pub(in crate::alerts) struct Detection {
     live: Receiver<Live>,
     detector: NetworkDetector,
     source: Source,
-    /// In force without an approved publication: a peer is then unknown,
-    /// never looked up in the ordinary lists.
-    empty: NetworkIndicators,
     /// `None` while detection is off or paused.
     generation: Option<u64>,
     held: VecDeque<NetworkRecord>,
@@ -163,7 +170,7 @@ fn current<'a>(
     match source.as_mut()?.current(now) {
         Ok(set) => set,
         Err(_) => {
-            bump(&link.stats.lookup_gaps);
+            bump(&link.stats.lost);
             None
         }
     }
@@ -182,7 +189,7 @@ fn hit<'a, T>(link: &Link, lookup: Result<Lookup<'a, T>, Gap>) -> Option<Hit<'a,
         ),
     };
     if gap {
-        bump(&link.stats.lookup_gaps);
+        bump(&link.stats.lost);
     }
     hit
 }
@@ -192,6 +199,67 @@ pub(in crate::alerts) fn listed(matches: &EventMatches<'_>) -> bool {
     matches
         .iter()
         .any(|(_, hit)| hit.rule.id().as_str() == LISTED_PEER)
+}
+
+/// An approved match of one TCP start and the rules it explains.
+pub(in crate::alerts) struct Approval<'a> {
+    hit: Hit<'a, Cidr>,
+    ordinary: Option<&'a ListInfo>,
+    added: Vec<&'a Rule>,
+}
+
+impl<'a> Approval<'a> {
+    pub(in crate::alerts) fn new(
+        lookup: Result<Lookup<'a, Cidr>, Gap>,
+        ordinary: Option<&'a ListInfo>,
+        added: Vec<&'a Rule>,
+    ) -> Option<Self> {
+        let hit = lookup.ok()?.hit?;
+        Some(Self {
+            hit,
+            ordinary,
+            added,
+        })
+    }
+
+    /// Names the lists in the title of an alert for `rule`, shortening the
+    /// rule's own title if both do not fit. The dedupe key stays the same.
+    pub(in crate::alerts) fn annotate(&self, rule: &Rule, alert: &mut SensorEvent) {
+        let explained = rule.id().as_str() == LISTED_PEER
+            || self.added.iter().any(|&added| std::ptr::eq(added, rule));
+        let EventPayload::AlertRaise(alert) = &mut alert.payload else {
+            return;
+        };
+        if !explained {
+            return;
+        }
+        let Hit {
+            indicator,
+            list,
+            approval,
+            ..
+        } = &self.hit;
+        let day = |time: WallTime| time.to_string().chars().take(10).collect::<String>();
+        let mut lists = format!(
+            "; approved list {list} ({}/{}, published {}, expires {})",
+            indicator.addr(),
+            indicator.prefix(),
+            day(approval.published),
+            day(approval.expires)
+        );
+        if let Some(ordinary) = self.ordinary {
+            let kind = if ordinary.source().is_pack() {
+                "pack"
+            } else {
+                "local"
+            };
+            lists.push_str(&format!("; also on ordinary {kind} list {}", ordinary.id()));
+        }
+        let title = alert.title.to_string();
+        let room = TITLE_MAX_BYTES.saturating_sub(lists.len());
+        let title = &title[..title.floor_char_boundary(room)];
+        alert.title = TitleText::from(format!("{title}{lists}").as_str());
+    }
 }
 
 fn active<'a, T>(hit: &Hit<'a, T>, value: IndicatorValue<'a>) -> ActiveIndicator<'a> {
@@ -207,23 +275,20 @@ fn active<'a, T>(hit: &Hit<'a, T>, value: IndicatorValue<'a>) -> ActiveIndicator
 }
 
 impl Detection {
-    pub(super) fn new(link: Arc<Link>, live: Receiver<Live>, boot: BootId) -> Option<Self> {
-        let empty = NetworkIndicators::load(&[], Some(WallTime::from_unix_nanos(0))).ok()?;
-        Some(Self {
+    pub(super) fn new(link: Arc<Link>, live: Receiver<Live>, boot: BootId) -> Self {
+        Self {
             link,
             live,
             detector: NetworkDetector::new(boot),
             source: None,
-            empty,
             generation: None,
             held: VecDeque::new(),
             recent: Recent::default(),
-        })
+        }
     }
 
-    /// Follows the policy: any change forgets all evidence. Returns whether
-    /// the indicators were replaced, which also ends partial sequences.
-    pub(in crate::alerts) fn sync(&mut self) -> bool {
+    /// Follows the policy: any change forgets all evidence.
+    pub(in crate::alerts) fn sync(&mut self) {
         let (generation, offer) = {
             let mut policy = self.link.policy();
             let on = policy.scope.detection && !policy.scope.paused;
@@ -240,7 +305,6 @@ impl Detection {
             self.held.clear();
             self.recent = Recent::default();
         }
-        replaced
     }
 
     /// Every stamped event, once, in stamping order.
@@ -251,8 +315,8 @@ impl Detection {
         }
     }
 
-    /// The approved set and the one clock reading for a TCP start, whose
-    /// rules are then evaluated with them instead of the ordinary passes.
+    /// The approved set and the one clock reading for a TCP start. `None`
+    /// leaves the event to the ordinary passes.
     pub(in crate::alerts) fn indicators(
         &mut self,
         event: &Event,
@@ -263,8 +327,7 @@ impl Detection {
             return None;
         }
         let now = self.link.utc();
-        let set = current(&mut self.source, &self.link, now).unwrap_or(&self.empty);
-        Some((set, now))
+        Some((current(&mut self.source, &self.link, now)?, now))
     }
 
     /// Notes that the direct rule already reported the event last observed.
@@ -428,9 +491,7 @@ impl Detection {
             }
             let (mono, wall) = health_clock();
             let Some(mut outcome) = path.alerter().network(finding, mono, wall) else {
-                if informational {
-                    bump(&self.link.stats.informational);
-                } else {
+                if !informational {
                     self.link.missed(1);
                 }
                 continue;
