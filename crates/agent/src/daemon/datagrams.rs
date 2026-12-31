@@ -5,11 +5,13 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use syte_common::{CheckHistory, CheckScope, CheckTimes, Counter, Ident, MonoTime, UdpObservation};
+use syte_common::{
+    CheckHistory, CheckScope, CheckTimes, Counter, Ident, List, MonoTime, UdpObservation,
+};
 
 use crate::pipeline::CounterSource;
 
@@ -58,17 +60,41 @@ struct State {
     // daemon's UDP opt-in and start() also requires the DNS question opt-in.
     scope: Scope,
     legacy_epoch: u64,
+    published: Option<Arc<List<UdpObservation, RECENT>>>,
     queue: VecDeque<UdpObservation>,
     dns: dns::Tracker,
 }
 
 impl State {
+    fn revoke_legacy(&mut self) {
+        self.legacy_epoch = self.legacy_epoch.saturating_add(1);
+        self.published = None;
+    }
+
     fn expire(&mut self, now: u64) {
+        let mut expired = false;
         for p in &mut self.queue {
             if now.saturating_sub(p.at.as_nanos()) >= dns::RETENTION && p.query.take().is_some() {
-                self.legacy_epoch = self.legacy_epoch.saturating_add(1);
+                expired = true;
             }
         }
+        if expired {
+            self.revoke_legacy();
+        }
+    }
+}
+
+/// The sampler must not keep packets or names alive after revocation.
+#[derive(Clone, Debug)]
+pub(crate) struct LegacyCache {
+    epoch: u64,
+    rows: Weak<List<UdpObservation, RECENT>>,
+}
+
+impl LegacyCache {
+    pub(crate) fn current(&self, source: &Datagrams) -> Option<List<UdpObservation, RECENT>> {
+        let rows = (*self.rows.upgrade()?).clone();
+        (source.legacy_epoch() == Some(self.epoch)).then_some(rows)
     }
 }
 
@@ -155,7 +181,15 @@ impl Datagrams {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn recent(&self) -> Vec<UdpObservation> {
+    #[cfg(test)]
+    pub(crate) fn activate_legacy(&self, packet: Option<UdpObservation>) {
+        let mut state = self.state();
+        state.queue.extend(packet);
+        self.active.store(1, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn recent(&self) -> Vec<UdpObservation> {
         let mut state = self.state();
         state.expire(crate::alerts::boot_ns());
         state.queue.iter().cloned().collect()
@@ -192,7 +226,6 @@ impl Datagrams {
             return false;
         };
         state.dns.record(&packet, dns);
-        let queue = &mut state.queue;
         let count = if packet.outbound {
             &self.sent
         } else {
@@ -203,11 +236,16 @@ impl Datagrams {
         if question {
             self.queries.fetch_add(1, Ordering::Relaxed);
         }
-        if queue.len() == RECENT && queue.pop_back().is_some_and(|old| old.query.is_some()) {
+        if state.queue.len() == RECENT
+            && state
+                .queue
+                .pop_back()
+                .is_some_and(|old| old.query.is_some())
+        {
             // No longer in the queue to invalidate cached copies at expiry.
-            state.legacy_epoch = state.legacy_epoch.saturating_add(1);
+            state.revoke_legacy();
         }
-        queue.push_front(packet);
+        state.queue.push_front(packet);
         question
     }
 
@@ -244,7 +282,7 @@ impl Datagrams {
         self.enabled.store(0, Ordering::Relaxed);
         self.active.store(0, Ordering::Release);
         // A sampler may still hold a prior copy even if this queue is empty.
-        state.legacy_epoch = state.legacy_epoch.saturating_add(1);
+        state.revoke_legacy();
         state.queue.clear();
         state.dns.reset(None, 0);
     }
@@ -335,6 +373,24 @@ impl Datagrams {
         let mut state = self.state();
         let epoch = self.active_epoch(&mut state)?;
         Some((epoch, state.queue.iter().cloned().collect()))
+    }
+
+    /// Keep only the fitted prefix of the last published sample. The worker
+    /// can revoke it even when no client ever requests another observation.
+    pub(crate) fn cache_legacy(
+        &self,
+        epoch: u64,
+        rows: List<UdpObservation, RECENT>,
+    ) -> Option<LegacyCache> {
+        let mut state = self.state();
+        if self.active_epoch(&mut state)? != epoch {
+            return None;
+        }
+        let published = state.published.insert(Arc::new(rows));
+        Some(LegacyCache {
+            epoch,
+            rows: Arc::downgrade(published),
+        })
     }
 
     pub(crate) fn legacy_epoch(&self) -> Option<u64> {

@@ -20,6 +20,9 @@
 //!   network activity first. If still too large, keep the first processes
 //!   with their sockets, count one `limited` gap and start the next window
 //!   at the first process cut.
+//! - UDP activity is independently revocable. Even a cached reply must
+//!   still match the active epoch; omit unavailable activity, never replace
+//!   it with an empty history or a newer one.
 //! - Shutdown or a missed deadline discards a sample (also when rechecked
 //!   under the lock at publication): the previous sample stays with its
 //!   own time, marked stale. Without one the answer is `unavailable`,
@@ -44,8 +47,7 @@ use syte_sensor_linux::exec::ExecCounters;
 use syte_sensor_linux::procfs::{self, Observations, limits::OBSERVE_MAX_KEYS};
 
 use super::tap::Hub;
-use crate::daemon::datagrams::Datagrams;
-use crate::pipeline::CounterSource;
+use crate::daemon::datagrams::{Datagrams, LegacyCache};
 
 mod packages;
 
@@ -92,6 +94,8 @@ type Cursor = Option<(BootId, ProcessKey)>;
 struct State {
     /// The latest published sample, with `age_ns` 0 and `stale` false.
     sample: Option<Arc<ObservationSample>>,
+    /// Only a weak reference to the packet history fitted to that sample.
+    udp: Option<LegacyCache>,
     /// Last complete, nonempty publication, even across later gaps.
     last_success: Option<Instant>,
     /// A refresh was asked for and the worker has not taken it yet.
@@ -230,15 +234,16 @@ impl Observer {
     /// The cached sample with its age now; `late` marks it stale (a
     /// refresh did not finish in time). `None` before the first sample.
     pub fn current(&self, late: bool) -> Option<ObservationSample> {
-        let (sample, missed) = {
+        let (sample, missed, udp) = {
             let state = lock(&self.state);
-            (state.sample.clone()?, state.missed)
+            (state.sample.clone()?, state.missed, state.udp.clone())
         };
         let mut sample = (*sample).clone();
         let now = crate::alerts::health_clock().0.as_nanos();
         sample.age_ns = now.saturating_sub(sample.observed_ns.as_nanos());
         sample.stale =
             late || missed || self.stopped() || Duration::from_nanos(sample.age_ns) > STALE_AFTER;
+        sample.udp_activity = udp.and_then(|cache| cache.current(self.udp.as_deref()?));
         Some(sample)
     }
 
@@ -270,10 +275,14 @@ impl Observer {
             state.running = false;
             state.finished += 1;
             state.missed = sampled.is_none();
-            if let Some((sample, next)) = sampled {
+            if let Some((mut sample, next, epoch)) = sampled {
                 if !sample.incomplete && !sample.processes.items().is_empty() {
                     state.last_success = Some(now);
                 }
+                state.udp = sample
+                    .udp_activity
+                    .take()
+                    .and_then(|rows| self.udp.as_ref()?.cache_legacy(epoch?, rows));
                 state.sample = Some(Arc::new(sample));
                 state.next = next;
             }
@@ -282,9 +291,13 @@ impl Observer {
         }
     }
 
-    /// One window from `start`, and where the next one starts; `None` if
-    /// cancelled, past `deadline` or without a live list.
-    fn sample(&self, start: Cursor, deadline: Instant) -> Option<(ObservationSample, Cursor)> {
+    /// One window, the next cursor and the UDP epoch used to fit it. `None`
+    /// if cancelled, past `deadline` or without a live list.
+    fn sample(
+        &self,
+        start: Cursor,
+        deadline: Instant,
+    ) -> Option<(ObservationSample, Cursor, Option<u64>)> {
         let (boot_id, partial, mut keys) = self.hub.observation_keys()?;
         let start = start
             .filter(|(boot, _)| *boot == boot_id)
@@ -326,18 +339,15 @@ impl Observer {
         sample.tcp_flows = self.exec.as_ref().and_then(|stats| {
             (stats.flow_counts()[0] == 1).then(|| List::from_items(stats.recent_flows()))
         });
-        sample.udp_activity = self.udp.as_ref().and_then(|stats| {
-            let mut gauges = Vec::new();
-            stats.counters(&mut gauges);
-            gauges
-                .iter()
-                .any(|c| c.name.as_str() == "network.udp.active" && c.value == 1)
-                .then(|| List::from_items(stats.recent()))
+        let epoch = self.udp.as_ref().and_then(|stats| {
+            let (epoch, rows) = stats.legacy_snapshot()?;
+            sample.udp_activity = Some(List::from_items(rows));
+            Some(epoch)
         });
         let next = fit(&mut sample)
             .or_else(|| keys.get(window.len()).copied())
             .map(|key| (boot_id, key));
-        Some((sample, next))
+        Some((sample, next, epoch))
     }
 }
 

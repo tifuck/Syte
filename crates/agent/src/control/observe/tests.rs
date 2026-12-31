@@ -87,14 +87,14 @@ fn the_whole_live_list_is_one_window_and_missing_reads_are_gaps() {
     let tmp = TempDir::new("observe-window");
     let keys: Vec<_> = (1..=512).map(|pid| ProcessKey::new(pid, 7)).collect();
     let observer = Observer::new(hub_with(keys, false), tmp.path().to_path_buf());
-    let (sample, next) = observer.sample(None, far()).unwrap();
+    let (sample, next, _) = observer.sample(None, far()).unwrap();
     assert_eq!(sample.boot_id, BOOT);
     assert_eq!((sample.eligible, sample.offered, next), (512, 512, None));
     assert!(sample.processes.items().is_empty());
     assert_eq!(sample.gaps.missing, 512);
     assert_eq!(sample.gaps.limited, 0, "nothing to cut");
     assert!(sample.incomplete, "gaps");
-    let (sample, next) = observer
+    let (sample, next, _) = observer
         .sample(Some((BOOT, ProcessKey::new(600, 7))), far())
         .unwrap();
     assert_eq!(
@@ -184,7 +184,7 @@ fn stable_keys_rotate_past_two_pages_without_changing_the_public_list() {
     assert_eq!(cursor, Some((BOOT, key(512))));
     let overflow = (1..=513).rev().filter(|&pid| pid != 512).map(key).collect();
     assert!(hub.publish_process_view(list, overflow, false));
-    let (next, _) = observer.sample(cursor, far()).unwrap();
+    let (next, _, _) = observer.sample(cursor, far()).unwrap();
     assert_eq!(
         (next.eligible, next.processes.items()[0].key),
         (1024, key(513))
@@ -198,20 +198,20 @@ fn a_reused_pid_cannot_inherit_socket_ownership_or_a_cursor_from_another_boot() 
     let hub = hub_with([key(1), key(2)], false);
     let observer = Observer::new(Arc::clone(&hub), tmp.path().into());
     let other = BootId::from_bytes([4; 16]);
-    let (before, _) = observer.sample(Some((other, key(2))), far()).unwrap();
+    let (before, _, _) = observer.sample(Some((other, key(2))), far()).unwrap();
     assert_eq!(before.processes.items()[0].key, key(1));
     assert_eq!(before.sockets.items().len(), 2);
     assert!(before.sockets.items().iter().all(|s| s.owner == key(1)));
 
     let stat = format!("1 (other) S {}2 0 1\n", "0 ".repeat(18));
     fs::write(tmp.path().join("1/stat"), stat).unwrap();
-    let (stale, _) = observer.sample(None, far()).unwrap();
+    let (stale, _, _) = observer.sample(None, far()).unwrap();
     assert!(stale.incomplete && stale.sockets.items().is_empty());
     assert_eq!(stale.gaps.stale, 1);
     assert_eq!(stale.processes.items().len(), 1);
     let replacement = ProcessKey::new(1, NS_PER_TICK * 2);
     assert!(hub.publish_processes(process_list([replacement, key(2)], false)));
-    let (after, _) = observer.sample(None, far()).unwrap();
+    let (after, _, _) = observer.sample(None, far()).unwrap();
     assert!(!after.incomplete);
     assert_eq!(after.sockets.items().len(), 2);
     assert!(after.sockets.items().iter().all(|s| s.owner == replacement));
@@ -374,9 +374,74 @@ fn inactive_sources_do_not_claim_empty_network_coverage() {
         udp: Some(Arc::default()),
         ..Observer::new(hub_with([], false), tmp.path().to_owned())
     };
-    let (sample, _) = observer.sample(None, far()).unwrap();
+    let (sample, _, _) = observer.sample(None, far()).unwrap();
     assert_eq!(sample.tcp_flows, None);
     assert_eq!(sample.udp_activity, None);
+}
+
+#[test]
+fn cached_udp_is_revoked_on_pause_resume_and_disable_without_losing_holders() {
+    let tmp = proc_root(1);
+    let udp = Arc::new(Datagrams::default());
+    let packet = UdpObservation {
+        local: "192.0.2.1:3210".parse().unwrap(),
+        remote: "198.51.100.1:53".parse().unwrap(),
+        outbound: true,
+        at: MonoTime::from_nanos(crate::alerts::boot_ns()),
+        bytes: 32,
+        query: Some(NameText::from("example.com")),
+    };
+    udp.activate_legacy(Some(packet.clone()));
+    let (observer, thread) = Observer::start_with_sources(
+        hub_with([key(1)], false),
+        tmp.path().into(),
+        None,
+        Some(Arc::clone(&udp)),
+    )
+    .unwrap();
+    assert!(observer.current(false).is_none());
+    let refresh = |now| {
+        let Ticket::Wait { finished, .. } = observer.request(now) else {
+            panic!("expected a refresh");
+        };
+        wait_until("sample publication", || observer.finished_since(finished));
+        observer.current(false).unwrap()
+    };
+    let now = Instant::now();
+    let fresh = refresh(now);
+    assert_eq!(fresh.udp_activity.as_ref().unwrap().items(), &[packet]);
+    assert!(
+        lock(&observer.state)
+            .sample
+            .as_ref()
+            .unwrap()
+            .udp_activity
+            .is_none()
+    );
+    let epoch = udp.legacy_epoch().unwrap();
+    udp.restrict(true, false, false);
+    assert_eq!(observer.request(now), Ticket::Ready);
+    for late in [false, true] {
+        let cached = observer.current(late).unwrap();
+        assert_eq!(cached.stale, late);
+        assert_eq!(cached.udp_activity, None);
+        assert_eq!(cached.observed_ns, fresh.observed_ns);
+        assert_eq!(cached.processes, fresh.processes);
+        assert_eq!(cached.sockets, fresh.sockets);
+    }
+    udp.activate_legacy(None);
+    assert_ne!(udp.legacy_epoch(), Some(epoch));
+    assert!(
+        udp.cache_legacy(epoch, fresh.udp_activity.unwrap())
+            .is_none()
+    );
+    assert_eq!(observer.current(false).unwrap().udp_activity, None);
+    let empty = refresh(now + INTERVAL);
+    assert_eq!(empty.udp_activity, Some(List::new()));
+    udp.restrict(false, false, false);
+    assert_eq!(observer.current(false).unwrap().udp_activity, None);
+    assert_eq!(refresh(now + 2 * INTERVAL).udp_activity, None);
+    assert!(thread.shutdown(far()));
 }
 
 fn add_activity(sample: &mut ObservationSample) {
@@ -607,7 +672,7 @@ fn escaped_text_cuts_the_tail_with_its_sockets_and_counts_one_limit() {
 #[test]
 fn a_real_process_is_sampled_with_its_key_and_executable() {
     let observer = Observer::new(hub_with([own_key()], false), "/proc".into());
-    let (sample, next) = observer.sample(None, far()).unwrap();
+    let (sample, next, _) = observer.sample(None, far()).unwrap();
     assert_eq!((sample.eligible, sample.offered, next), (1, 1, None));
     let [own] = sample.processes.items() else {
         panic!("{sample:?}");
@@ -623,7 +688,7 @@ fn a_real_process_is_sampled_with_its_key_and_executable() {
 #[test]
 fn a_list_flagged_incomplete_stays_incomplete_even_when_clean() {
     let observer = Observer::new(hub_with([], true), "/proc".into());
-    let (sample, _) = observer.sample(None, far()).unwrap();
+    let (sample, _, _) = observer.sample(None, far()).unwrap();
     assert_eq!((sample.eligible, sample.offered), (0, 0));
     assert!(sample.incomplete);
     let observer = Observer::new(
@@ -639,7 +704,7 @@ fn a_list_flagged_incomplete_stays_incomplete_even_when_clean() {
 #[test]
 fn cancellation_discards_the_sample_and_keeps_the_old_one_stale() {
     let observer = Observer::new(hub_with([own_key()], false), "/proc".into());
-    let (fresh, _) = observer.sample(None, far()).unwrap();
+    let (fresh, _, _) = observer.sample(None, far()).unwrap();
     lock(&observer.state).sample = Some(Arc::new(fresh));
     assert!(!observer.current(false).unwrap().stale);
     assert!(observer.sample(None, Instant::now()).is_none(), "late");
@@ -659,7 +724,7 @@ fn retained_handles_see_panics_and_worker_exit_even_with_a_recent_cached_sample(
         let mut observer = Observer::new(hub_with([], false), tmp.path().to_path_buf());
         assert!(!observer.healthy(), "no worker was started");
         observer.launched = true;
-        let (sample, _) = observer.sample(None, far()).unwrap();
+        let (sample, _, _) = observer.sample(None, far()).unwrap();
         lock(&observer.state).sample = Some(Arc::new(sample));
         assert!(!observer.current(false).unwrap().stale);
         assert!(observer.healthy());
@@ -765,7 +830,7 @@ fn a_stalled_sample_is_not_waited_for_past_its_deadline_and_never_published() {
     let hub = hub_with([ProcessKey::new(4242, 7)], false);
     let (observer, thread) = Observer::start(hub, tmp.path().to_path_buf()).unwrap();
     let source = Observer::new(hub_with([own_key()], false), "/proc".into());
-    let (old, _) = source.sample(None, far()).unwrap();
+    let (old, _, _) = source.sample(None, far()).unwrap();
     lock(&observer.state).sample = Some(Arc::new(old.clone()));
 
     let asked = Instant::now();
