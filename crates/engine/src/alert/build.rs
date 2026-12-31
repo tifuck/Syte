@@ -482,7 +482,7 @@ pub fn build_known_bad_alert(m: &KnownBad<'_>) -> SensorEvent {
 /// Persist only original event keys and measured operation data. A linked
 /// originator is not the acting process and must not become a response target.
 pub(super) fn network_alert(m: &NetworkFinding) -> Option<(NameText, DedupeKey, SensorEvent)> {
-    use syte_common::{NetActor, NetPhase};
+    use syte_common::{NetActor, NetPhase, PeerSource};
 
     let ev = m.evidence();
     let mut parts = Vec::new();
@@ -491,19 +491,28 @@ pub(super) fn network_alert(m: &NetworkFinding) -> Option<(NameText, DedupeKey, 
     }
     if let (Some(phase), Some(connection)) = (ev.phase, &ev.connection) {
         parts.push(key_part("net.phase", phase.as_str().as_bytes())?);
-        let endpoint = if matches!(m.signal(), Signal::Inbound { .. } | Signal::Listener { .. }) {
+        let local = matches!(
+            m.signal(),
+            Signal::Inbound { .. } | Signal::Listener { .. } | Signal::Bind { .. }
+        );
+        let endpoint = if local {
             connection.local?
         } else {
             connection.remote?
         };
         let endpoint = crate::network::canonical(endpoint);
-        let key = format!("{}:{endpoint}", connection.protocol.as_str());
+        // The weaker source never joins an alert about a named peer.
+        let source = match ev.peer_source {
+            Some(PeerSource::ConnectedSocket) => " connected_socket",
+            _ => "",
+        };
+        let key = format!("{}:{endpoint}{source}", connection.protocol.as_str());
         parts.push(key_part("net.endpoint", key.as_bytes())?);
     } else if let Some((resolver, qtype)) = ev.question {
         parts.push(key_part("net.resolver", resolver.to_string().as_bytes())?);
         parts.push(key_part("net.qtype", qtype.to_string().as_bytes())?);
     }
-    let title = match m.signal() {
+    let mut title = match m.signal() {
         Signal::FirstPeer | Signal::Periodic { .. } => return None,
         Signal::ListedPeer(list) | Signal::ListedDomain(list) => {
             let prefix = list
@@ -540,6 +549,9 @@ pub(super) fn network_alert(m: &NetworkFinding) -> Option<(NameText, DedupeKey, 
         Signal::Inbound { count, .. } => {
             format!("Inbound TCP accept changed service after {count} observations")
         }
+        Signal::Bind { count, .. } => {
+            format!("UDP socket bound to a new port after {count} binds; no traffic implied")
+        }
         Signal::Service { count, .. } => {
             format!("Process changed outbound service after {count} observations")
         }
@@ -564,6 +576,9 @@ pub(super) fn network_alert(m: &NetworkFinding) -> Option<(NameText, DedupeKey, 
             )
         }
     };
+    if ev.peer_source == Some(PeerSource::ConnectedSocket) {
+        title.push_str(" (peer from the connected socket, not the message)");
+    }
     let process = ev.process.filter(|_| ev.actor == NetActor::Caller);
     let proc = process.map(ProcessRef::new);
     let key = DedupeKey {

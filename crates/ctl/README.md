@@ -254,8 +254,10 @@ syte-ctl network --before 35 --json
   A TCP attempt does not imply success, establishment is not accept, and
   missing outcomes stay unknown. A `udp_bind` is neither a listener nor
   inbound traffic. `peer=unknown` on a UDP send or receive means the
-  operation named no peer, as on a connected socket; its bytes count for
-  the caller and socket, never a known peer. `errno` is an observed Linux error number.
+  peer is not available; its bytes count for the caller and socket, never a
+  known peer. `peer_source` on a UDP peer is `message`, or the weaker
+  `connected_socket` for the socket's destination: on a receive it does not
+  establish the sender. `errno` is an observed Linux error number.
   A socket lifetime is opaque and scoped to the record boot and socket
   namespace inode. An originator is an earlier caller, not proof of who
   transferred bytes. An executable ID is a device and inode, not a path or

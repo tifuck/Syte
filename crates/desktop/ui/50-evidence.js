@@ -11,7 +11,10 @@ const networkEvidence = (() => {
   const source = t => t.source === 'syscall' ? 'Successful operations' : 'Socket counters';
   // A direction without a peer is an unknown peer. Binds and listeners have none.
   const peer = c => c.remote ? `Peer ${c.remote}` : c.direction ? 'Unknown peer' : 'No peer reported';
-  const endpoints = c => `Local ${c.local ?? 'unknown'} · ${peer(c)}`;
+  // The connected socket's destination does not establish who sent a datagram.
+  const origin = (c, source) => source === 'connected_socket' ? ` (from connected socket${c.direction === 'inbound' ? ', sender not verified' : ''})` :
+    source === 'message' ? ' (named by message)' : c.protocol === 'udp' && c.direction && c.remote ? ' (source not reported)' : '';
+  const endpoints = (c, source) => `Local ${c.local ?? 'unknown'} · ${peer(c)}${origin(c, source)}`;
   const transport = c => `${c.protocol.toUpperCase()} · ${c.direction ?? 'no direction reported'}`;
   const counters = t => `Bytes sent: ${t.sent ?? 'unknown'} · Received: ${t.received ?? 'unknown'} · ` +
     `Packets sent: ${t.sent_packets ?? 'unknown'} · Received: ${t.received_packets ?? 'unknown'}`;
@@ -59,8 +62,8 @@ const networkEvidence = (() => {
     const { fact: f, event, boot_id } = row;
     const c = f.connection;
     const actor = f.process ? `${f.actor} ${key(f.process)}` : 'unknown process';
-    const record = detail(`${stamp(f.wall)} · ${c.protocol.toUpperCase()} ${phases[f.phase]} · ${c.remote ?? (c.direction ? 'Unknown peer' : c.local ?? 'Unknown endpoint')} · ${actor}`,
-      el('p', 'mono', `${transport(c)} · ${endpoints(c)}`),
+    const record = detail(`${stamp(f.wall)} · ${c.protocol.toUpperCase()} ${phases[f.phase]} · ${c.remote ?? (c.direction ? 'Unknown peer' : c.local ?? 'Unknown endpoint')}${f.peer_source === 'connected_socket' ? origin(c, f.peer_source) : ''} · ${actor}`,
+      el('p', 'mono', `${transport(c)} · ${endpoints(c, f.peer_source)}`),
       el('p', '', `Image ID ${row.executable ?? 'unknown'} · Cgroup ${f.cgroup ?? 'unknown'} · Interface index ${f.ifindex ?? 'unknown'}`),
       el('p', '', `Socket namespace ${f.socket?.netns ?? 'unknown'} · Lifetime ${f.socket?.lifetime ?? 'unknown'} · Errno ${f.errno ?? 'not reported'}`),
       el('p', 'mono', `Run ${boot_id} · Record ${row.seq} · Boot time ${f.at} ns`));
@@ -141,7 +144,7 @@ const networkEvidence = (() => {
       graph.append(band);
       for (const b of group) {
         const peer = el('section');
-        peer.append(el('p', 'mono', `Boot ns ${start}–${end} · ${transport(b.connection)} · ${endpoints(b.connection)}`),
+        peer.append(el('p', 'mono', `Boot ns ${start}–${end} · ${transport(b.connection)} · ${endpoints(b.connection, b.peer_source)}`),
           el('p', '', `Caller ${b.process ? key(b.process) : 'unknown'} · Namespace ${b.socket?.netns ?? 'unknown'} · Lifetime ${b.socket?.lifetime ?? 'unknown'}`),
           el('p', '', counters(b.traffic)));
         if (b.process) peer.append(link('View process', 'processes', { ...b.process, boot_id: page.boot_id }));

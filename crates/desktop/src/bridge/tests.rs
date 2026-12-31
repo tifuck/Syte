@@ -897,8 +897,11 @@ fn network_accepts_binds_and_unknown_udp_peers_but_no_placeholder() {
     page["records"][0]["fact"]["phase"] = json!("udp_bind");
     page["records"][0]["fact"]["connection"] = json!({"protocol":"udp", "local":"[::]:4567"});
     page["records"].as_array_mut().unwrap().insert(0, send);
+    let mut known = page["traffic"][0].clone();
+    known["peer_source"] = json!("connected_socket");
     page["traffic"][0]["connection"] = unnamed;
     page["traffic"][0]["socket"] = socket;
+    page["traffic"].as_array_mut().unwrap().push(known);
     assert_eq!(one(&op, &page).unwrap(), std::slice::from_ref(&page));
     for (path, bad) in [
         ("/records/0/fact/connection/remote", json!("0.0.0.0:0")),
@@ -910,6 +913,10 @@ fn network_accepts_binds_and_unknown_udp_peers_but_no_placeholder() {
         ("/traffic/0/connection/remote", json!("0.0.0.0:0")),
         ("/traffic/0/connection/direction", Value::Null),
         ("/traffic/0/socket", Value::Null),
+        ("/traffic/0/peer_source", json!("message")),
+        ("/traffic/1/peer_source", json!("resolver")),
+        ("/records/0/fact/peer_source", json!("message")),
+        ("/records/1/fact/peer_source", json!("connected_socket")),
     ] {
         let mut invalid = page.clone();
         let (parent, field) = path.rsplit_once('/').unwrap();

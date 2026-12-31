@@ -149,6 +149,8 @@ document.addEventListener('DOMContentLoaded', () => {
       p => { p.traffic[0].connection = { ...unnamed, remote: '0.0.0.0:0' }; }, p => { p.traffic[0].connection = { ...unnamed, protocol: 'tcp' }; },
       p => { p.traffic[0].connection = { protocol: 'udp', local: udp.local }; }, p => { p.traffic[0].connection = unnamed; delete p.traffic[0].socket; },
       p => { p.traffic.at(-1).connection = unnamed; },
+      p => { p.records[0].fact = { ...operation, peer_source: 'message' }; }, p => { p.records[0].fact = { ...bind, peer_source: 'message' }; },
+      p => { p.records[0].fact.peer_source = 'message'; }, p => { p.traffic[0].peer_source = 'resolver'; }, p => { p.traffic.at(-1).peer_source = 'message'; },
       p => { p.context[0].expires = p.wall; }, p => { p.context[0].prefix = '2001:db8:1::'; }, p => { p.context[0].peer = '192.0.2.7'; }
     ]) {
       // Drop undefined members, as a real JSON reply would.
@@ -203,10 +205,14 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     change = p => {
       p.records = [
+        { boot_id, seq: '55', executable, fact: { ...operation, phase: 'udp_receive', peer_source: 'connected_socket', connection: { ...udp, direction: 'inbound' }, traffic: { source: 'syscall', received: '64' } } },
+        { boot_id, seq: '54', executable, fact: { ...operation, peer_source: 'message', connection: udp } },
         { boot_id, seq: '53', executable, fact: operation }, { boot_id, seq: '52', fact: bind },
         { boot_id, seq: '51', fact: { ...bind, at: at(4), phase: 'udp_open', connection: { protocol: 'udp' } } }
       ];
-      p.traffic = [sent, { ...sent, connection: unnamed, traffic: operation.traffic }];
+      p.traffic = [{ ...sent, peer_source: 'message' }, { ...sent, connection: unnamed, traffic: operation.traffic },
+        { ...sent, peer_source: 'connected_socket', traffic: { source: 'syscall', sent: '256' } },
+        { ...sent, peer_source: 'connected_socket', connection: { ...udp, direction: 'inbound' }, traffic: { source: 'syscall', received: '64' } }];
       delete p.context;
     };
     click('Newest');
@@ -214,12 +220,15 @@ document.addEventListener('DOMContentLoaded', () => {
     q('.net-app details').open = true;
     checkWidth();
     const peers = [...document.querySelectorAll('.net-app section')].map(s => s.textContent);
-    assert(has('Sent 4.5 KiB') && document.querySelectorAll('.net-app').length === 1 && peers.length === 2 &&
-      peers.some(s => s.includes('Peer 192.0.2.2:53') && s.includes('Bytes sent: 4096 ')) &&
-      peers.some(s => s.includes('Unknown peer') && s.includes('Bytes sent: 512 ') && !s.includes('192.0.2.2')), 'Unknown peer omitted or merged into a known one');
+    assert(has('Sent 4.75 KiB') && document.querySelectorAll('.net-app').length === 1 && peers.length === 4 &&
+      peers.some(s => s.includes('Peer 192.0.2.2:53 (named by message)') && s.includes('Bytes sent: 4096 ')) &&
+      peers.some(s => s.includes('Peer 192.0.2.2:53 (from connected socket)') && s.includes('Bytes sent: 256 ')) &&
+      peers.some(s => s.includes('Peer 192.0.2.2:53 (from connected socket, sender not verified)') && s.includes('Received: 64 ')) &&
+      peers.some(s => s.includes('Unknown peer') && s.includes('Bytes sent: 512 ') && !s.includes('192.0.2.2')), 'Unknown or connected peer omitted or merged into a named one');
     click('History');
     const summaries = [...document.querySelectorAll('.net-results summary')].map(s => s.textContent);
-    assert(summaries[0].includes('UDP Sent · Unknown peer') && summaries[1].includes('UDP Bound · [::]:4300') && summaries[2].includes('UDP Opened') &&
+    assert(summaries[0].includes('UDP Received · 192.0.2.2:53 (from connected socket, sender not verified)') && has('(named by message)') &&
+      summaries[2].includes('UDP Sent · Unknown peer') && summaries[3].includes('UDP Bound · [::]:4300') && summaries[4].includes('UDP Opened') &&
       has('No peer reported') && has('neither a listener nor inbound traffic') && !has('0.0.0.0'), 'Misreported bind, open or unknown peer');
     click('Applications');
     change = p => {

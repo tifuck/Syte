@@ -90,6 +90,21 @@ closed_enum! {
     }
 }
 
+closed_enum! {
+    /// Where the remote endpoint of a UDP send or receive came from.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    PeerSource {
+        /// Supplied or returned with the message itself.
+        Message => "message",
+        /// The message named no address. Destination of the connected socket
+        /// when the operation returned, which can differ from the one used:
+        /// another thread may reconnect it during the call, a corked send
+        /// keeps an earlier destination, and a datagram queued before the
+        /// connect may come from elsewhere. Never proof of a sender.
+        ConnectedSocket => "connected_socket",
+    }
+}
+
 /// Independently measured counts. Missing does not mean zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Traffic {
@@ -153,6 +168,9 @@ pub struct NetworkFact {
     /// Local and peer endpoints. UDP direction is that of the operation; a
     /// direction without a peer means the peer is unknown, never a placeholder.
     pub connection: Connection,
+    /// Source of a UDP peer. Absent for TCP, without a peer or if unreported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_source: Option<PeerSource>,
     /// Only a verified lifetime, never a sampled holder or pid alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub process: Option<ProcessKey>,
@@ -199,7 +217,21 @@ fn endpoints(c: &Connection) -> bool {
         .is_none_or(|peer| peer.port() != 0 && unicast(peer.ip()))
 }
 
+fn sourced(c: &Connection, source: Option<PeerSource>, operation: bool) -> bool {
+    source.is_none() || (operation && c.protocol == Protocol::Udp && c.remote.is_some())
+}
+
 impl NetworkFact {
+    /// The peer as evidence about this operation: indicator lookups, novelty,
+    /// timing and volume. A receive proves its sender only if the message
+    /// named it; a connected or unreported source is an association for
+    /// labelled display and totals.
+    pub fn peer_evidence(&self) -> Option<SocketAddr> {
+        self.connection.remote.filter(|_| {
+            self.phase != NetPhase::UdpReceive || self.peer_source == Some(PeerSource::Message)
+        })
+    }
+
     /// Cross-field validation for sensor input, persistence and display.
     pub fn valid(&self) -> bool {
         use NetPhase::*;
@@ -215,6 +247,11 @@ impl NetworkFact {
                 .errno
                 .is_some_and(|e| !matches!(self.phase, Failed | Closed) || !(1..=4095).contains(&e))
             || !endpoints(c)
+            || !sourced(
+                c,
+                self.peer_source,
+                matches!(self.phase, UdpSend | UdpReceive),
+            )
         {
             return false;
         }
@@ -314,6 +351,9 @@ pub struct TrafficBucket {
     /// Peer and transport of the measured activity. An absent peer is unknown
     /// and separate from every known one.
     pub connection: Connection,
+    /// Source of a UDP peer, never merged with another. See [`PeerSource`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_source: Option<PeerSource>,
     /// Verified caller only, never the originator of a shared socket.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub process: Option<ProcessKey>,
@@ -335,6 +375,11 @@ impl TrafficBucket {
             && self.socket.is_none_or(|s| s.valid())
             && matches!(self.connection.protocol, Protocol::Tcp | Protocol::Udp)
             && endpoints(&self.connection)
+            && sourced(
+                &self.connection,
+                self.peer_source,
+                self.traffic.source == ByteSource::Syscall,
+            )
             && (self.connection.remote.is_some() || unknown_peer)
             && self.process.is_none_or(|key| actor_at(key, self.end))
             && (self.executable.is_none() || self.process.is_some())

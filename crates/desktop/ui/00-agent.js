@@ -572,6 +572,11 @@ window.Agent = (() => {
       (!c.local || !c.remote || c.local.startsWith('[') === c.remote.startsWith('[')));
   }
 
+  // Absent means not reported. Only a UDP operation has a peer source.
+  function peerSource({ peer_source: source, connection: c }, operation) {
+    check(source === undefined || (operation && c.protocol === 'udp' && c.remote && ['message', 'connected_socket'].includes(source)));
+  }
+
   function measurement(t, scope) {
     const keys = ['sent', 'received', 'sent_packets', 'received_packets'];
     check(scope.accounting && fields(t, ['source', ...keys]) && ['syscall', 'socket_counter'].includes(t.source) &&
@@ -584,7 +589,7 @@ window.Agent = (() => {
     check(fields(row, ['boot_id', 'seq', 'fact', 'event', 'executable']) && canonicalUuid(row.boot_id) && positive(row.seq) &&
       (row.event === undefined || (fields(row.event, ['boot_id', 'event_id']) && row.event.boot_id === row.boot_id && unsigned(row.event.event_id))));
     const f = row.fact;
-    check(fields(f, ['at', 'wall', 'phase', 'socket', 'connection', 'process', 'actor', 'cgroup', 'ifindex', 'started', 'errno', 'traffic']) &&
+    check(fields(f, ['at', 'wall', 'phase', 'socket', 'connection', 'peer_source', 'process', 'actor', 'cgroup', 'ifindex', 'started', 'errno', 'traffic']) &&
       positive(f.at) && unsigned(f.wall) && (row.boot_id !== page.boot_id || BigInt(f.at) <= BigInt(page.at)) &&
       (f.started === undefined || (positive(f.started) && BigInt(f.started) <= BigInt(f.at))) &&
       (f.socket === undefined || networkSocket(f.socket)) && (f.ifindex === undefined || (u32(f.ifindex) && f.ifindex > 0)) &&
@@ -615,6 +620,7 @@ window.Agent = (() => {
         (phase === 'udp_bind' && bound && actor === 'caller') ||
         (phase === 'udp_send' && operation === 'outbound') || (phase === 'udp_receive' && operation === 'inbound'));
     }
+    peerSource(f, ['udp_send', 'udp_receive'].includes(phase));
     if (t !== undefined) {
       measurement(t, scope);
       if (t.source === 'socket_counter') check(f.socket && ['established', 'failed', 'closed', 'udp_close', 'transfer'].includes(phase));
@@ -694,12 +700,13 @@ window.Agent = (() => {
       last.set(row.boot_id, BigInt(row.seq));
     }
     for (const b of traffic) {
-      check(fields(b, ['start', 'end', 'socket', 'connection', 'process', 'executable', 'traffic']) &&
+      check(fields(b, ['start', 'end', 'socket', 'connection', 'peer_source', 'process', 'executable', 'traffic']) &&
         unsigned(b.start) && positive(b.end) && BigInt(b.start) < BigInt(b.end) && BigInt(b.end) <= BigInt(p.at) &&
         (b.socket === undefined || networkSocket(b.socket)) && (b.process === undefined || actorAt(b.process, b.end)) &&
         (b.executable === undefined || (b.process && fileId(b.executable))));
       connection(b.connection, c);
       measurement(b.traffic, c);
+      peerSource(b, b.traffic.source === 'syscall');
       check((b.connection.remote || (b.connection.protocol === 'udp' && b.connection.direction && b.socket && b.traffic.source === 'syscall')) &&
         (b.traffic.source === 'syscall' || (b.socket && !b.process)));
     }

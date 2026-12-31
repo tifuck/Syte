@@ -325,8 +325,8 @@ mod tests {
     use syte_common::{
         Alert, BootId, ByteSource, Category, Confidence, Connection as Endpoints, Direction, Event,
         EventId, EventKey, EventPayload, Evidence, FileId, HostId, MonoTime, NameText, NetActor,
-        NetPhase, NetworkFact, NetworkGaps, NetworkPage, ProcessKey, Severity, SocketKey,
-        TitleText, Traffic, User,
+        NetPhase, NetworkFact, NetworkGaps, NetworkPage, PeerSource, ProcessKey, Severity,
+        SocketKey, TitleText, Traffic, User,
     };
 
     use super::*;
@@ -361,6 +361,7 @@ mod tests {
                     local: None,
                     remote: Some("192.0.2.1:443".parse().unwrap()),
                 },
+                peer_source: None,
                 process: None,
                 actor: NetActor::Unknown,
                 cgroup: None,
@@ -386,6 +387,7 @@ mod tests {
         r.fact.connection.protocol = Protocol::Udp;
         r.fact.connection.local = Some("[2001:db8::1]:40000".parse().unwrap());
         r.fact.connection.remote = Some("[2001:db8::2]:53".parse().unwrap());
+        r.fact.peer_source = Some(PeerSource::ConnectedSocket);
         r.fact.traffic = Some(Traffic {
             source: ByteSource::Syscall,
             sent: Some(u64::MAX),
@@ -649,11 +651,13 @@ mod tests {
         };
         let mut unknown = large(1);
         unknown.fact.connection.remote = None;
+        unknown.fact.peer_source = None;
         let mut bind = large(2);
         bind.fact.phase = NetPhase::UdpBind;
         bind.fact.traffic = None;
         bind.fact.connection.remote = None;
         bind.fact.connection.direction = None;
+        bind.fact.peer_source = None;
         let rows = [unknown, bind];
         assert!(rows.iter().all(NetworkRecord::valid));
         assert!(db.append_network(&rows, &scope(), NOW, CAP).is_err());

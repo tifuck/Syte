@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 
 use syte_common::{
     BootId, ByteSource, Connection, DnsEvidence, EventKey, EventKind, FileId, MonoTime, NetActor,
-    NetPhase, NetworkFact, Outcome, ProcessKey, Severity, SocketKey, WallTime,
+    NetPhase, NetworkFact, Outcome, PeerSource, ProcessKey, Severity, SocketKey, WallTime,
 };
 
 use super::MINUTE;
@@ -97,7 +97,7 @@ impl ActiveIndicator<'_> {
         ) {
             return None;
         }
-        let peer = fact.connection.remote?.ip().to_canonical();
+        let peer = fact.peer_evidence()?.ip().to_canonical();
         let common = match (peer, net.addr()) {
             (IpAddr::V4(a), IpAddr::V4(b)) => (a.to_bits() ^ b.to_bits()).leading_zeros(),
             (IpAddr::V6(a), IpAddr::V6(b)) => (a.to_bits() ^ b.to_bits()).leading_zeros(),
@@ -157,6 +157,8 @@ pub struct NetworkEvidence {
     pub phase: Option<NetPhase>,
     /// Original endpoints of the triggering socket operation.
     pub connection: Option<Connection>,
+    /// Source of a UDP peer, weaker when taken from the connected socket.
+    pub peer_source: Option<PeerSource>,
     /// Positive observed errno, never inferred from timing.
     pub errno: Option<i32>,
     /// DNS resolver and numeric question type; no answer or visit inferred.
@@ -177,6 +179,7 @@ impl NetworkEvidence {
             socket: fact.socket,
             phase: Some(fact.phase),
             connection: Some(fact.connection.clone()),
+            peer_source: fact.peer_source,
             errno: fact.errno,
             question: None,
             citations: Vec::new(),
@@ -198,6 +201,7 @@ impl NetworkEvidence {
             socket: None,
             phase: None,
             connection: None,
+            peer_source: None,
             errno: None,
             question: Some((dns.remote, dns.qtype)),
             citations: Vec::new(),
@@ -225,6 +229,14 @@ pub enum Signal {
     },
     /// Different local accept service after a stable baseline.
     Inbound {
+        /// Beginning of the baseline.
+        start: MonoTime,
+        /// Earlier observations.
+        count: u32,
+    },
+    /// Different bound UDP port after a stable baseline. Not a listener, a
+    /// received datagram or an exposed service.
+    Bind {
         /// Beginning of the baseline.
         start: MonoTime,
         /// Earlier observations.
@@ -306,6 +318,7 @@ impl NetworkFinding {
             Signal::AfterRead => "network:after-read",
             Signal::Listener { .. } => "network:listener-change",
             Signal::Inbound { .. } => "network:inbound-change",
+            Signal::Bind { .. } => "network:udp-bind-change",
             Signal::Service { .. } => "network:service-change",
             Signal::Failures { .. } => "network:failures",
             Signal::Transfer { upload: true, .. } => "network:upload",
@@ -319,7 +332,7 @@ impl NetworkFinding {
     pub fn severity(&self) -> Severity {
         match self.signal {
             Signal::ListedPeer(_) | Signal::ListedDomain(_) => Severity::Medium,
-            Signal::FirstPeer | Signal::Periodic { .. } => Severity::Info,
+            Signal::FirstPeer | Signal::Periodic { .. } | Signal::Bind { .. } => Severity::Info,
             _ => Severity::Low,
         }
     }

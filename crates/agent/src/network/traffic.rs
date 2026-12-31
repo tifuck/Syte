@@ -87,6 +87,7 @@ impl Windows {
             end: f.at,
             socket: Some(socket),
             connection: f.connection.clone(),
+            peer_source: f.peer_source,
             process: None,
             executable: None,
             traffic: t,
@@ -160,6 +161,7 @@ impl Windows {
                         && b.socket == bucket.socket
                         && b.start == bucket.start
                         && b.connection == bucket.connection
+                        && b.peer_source == bucket.peer_source
                         && b.process == bucket.process
                         && b.executable == bucket.executable
                 }) {
@@ -208,7 +210,7 @@ fn combine(a: Traffic, b: Traffic, op: fn(u64, u64) -> Option<u64>) -> Option<Tr
 
 #[cfg(test)]
 mod tests {
-    use syte_common::{BootId, Direction, FileId, NetworkFact, ProcessKey, WallTime};
+    use syte_common::{BootId, Direction, FileId, NetworkFact, PeerSource, ProcessKey, WallTime};
 
     use super::*;
 
@@ -236,6 +238,7 @@ mod tests {
                     local: Some("192.0.2.1:40000".parse().unwrap()),
                     remote: peer.map(|p| p.parse().unwrap()),
                 },
+                peer_source: None,
                 process: Some(ProcessKey::new(7, 1)),
                 actor: NetActor::Caller,
                 cgroup: None,
@@ -255,6 +258,37 @@ mod tests {
         };
         assert!(row.valid());
         row
+    }
+
+    #[test]
+    fn a_connected_socket_peer_has_its_own_labelled_bucket() {
+        let mut windows = Windows::default();
+        let mut gaps = NetworkGaps::default();
+        let peer = Some("192.0.2.4:443");
+        for (at, source, bytes) in [
+            (1, PeerSource::Message, 5),
+            (2, PeerSource::ConnectedSocket, 7),
+            (3, PeerSource::Message, 1),
+            (4, PeerSource::ConnectedSocket, 2),
+        ] {
+            let mut row = operation(at, NetPhase::UdpReceive, peer, bytes);
+            row.fact.peer_source = Some(source);
+            windows.record(&row, MonoTime::from_nanos(1), &mut gaps);
+        }
+        let snapshot = windows.snapshot(MonoTime::from_nanos(2 * SECOND));
+        let rows: Vec<_> = snapshot
+            .items()
+            .iter()
+            .map(|b| (b.valid(), b.peer_source, b.traffic.received))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (true, Some(PeerSource::ConnectedSocket), Some(9)),
+                (true, Some(PeerSource::Message), Some(6)),
+            ]
+        );
+        assert_eq!(gaps, NetworkGaps::default());
     }
 
     #[test]

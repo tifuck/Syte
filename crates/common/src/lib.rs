@@ -227,8 +227,8 @@ pub use line::{
 };
 pub use network::{
     ByteSource, DnsEvidence, NETWORK_PAGE_SIZE, NetActor, NetPhase, NetworkCoverage, NetworkFact,
-    NetworkGaps, NetworkPage, NetworkParams, NetworkRecord, PeerContext, SocketKey, Traffic,
-    TrafficBucket,
+    NetworkGaps, NetworkPage, NetworkParams, NetworkRecord, PeerContext, PeerSource, SocketKey,
+    Traffic, TrafficBucket,
 };
 pub use payload::{
     Alert, Category, Confidence, DedupeKey, Evidence, FileEvidence, KeyPart, ProcessEvidence,

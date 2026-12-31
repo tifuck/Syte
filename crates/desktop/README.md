@@ -150,8 +150,11 @@ a restart. Opt-ins do not prove a working sensor.
   does not retain or accumulate pages.
 - **History** shows recorded transitions, not the current connection set.
   **UDP Bound** is neither a listener nor inbound traffic. **Unknown peer**
-  means that a send or receive named no address, as on a connected socket.
+  means that neither the message nor a connected socket gave an address.
   Applications counts its bytes for the caller, never under a known peer.
+  A UDP peer is **named by message** or **from connected socket**. The second
+  can be out of date and does not establish who sent a received datagram.
+  The two are listed separately in **Intervals and peers**.
   Filter the displayed page by protocol, direction, image ID, PID@start
   or endpoint. **Older records** replaces it with the next batch; **Newest**
   starts over. Memory-only history uses the current agent run. Nonzero

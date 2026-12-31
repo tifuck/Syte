@@ -20,6 +20,7 @@ fn attempt() -> NetworkFact {
             local: None,
             remote: Some("192.0.2.4:443".parse().unwrap()),
         },
+        peer_source: None,
         process: Some(ProcessKey::new(7, 50)),
         actor: NetActor::Caller,
         cgroup: None,
@@ -229,6 +230,7 @@ fn an_unknown_udp_peer_is_absent_and_needs_a_socket_and_direction() {
         end: NOW,
         socket: f.socket,
         connection: f.connection.clone(),
+        peer_source: None,
         process: f.process,
         executable: None,
         traffic: traffic(),
@@ -262,6 +264,44 @@ fn an_unknown_udp_peer_is_absent_and_needs_a_socket_and_direction() {
 }
 
 #[test]
+fn peer_source_is_optional_explicit_and_needs_a_udp_peer() {
+    let mut f = attempt();
+    f.phase = NetPhase::UdpSend;
+    f.connection.protocol = Protocol::Udp;
+    let json = serde_json::to_string(&f).unwrap();
+    assert!(f.valid() && !json.contains("peer_source"));
+    assert_eq!(serde_json::from_str::<NetworkFact>(&json).unwrap(), f);
+    f.peer_source = Some(PeerSource::ConnectedSocket);
+    let json = serde_json::to_string(&f).unwrap();
+    assert!(json.contains(r#""peer_source":"connected_socket""#));
+    assert_eq!(serde_json::from_str::<NetworkFact>(&json).unwrap(), f);
+    assert!(f.valid() && f.peer_evidence() == f.connection.remote);
+    let mut receive = f.clone();
+    receive.phase = NetPhase::UdpReceive;
+    receive.connection.direction = Some(Direction::Inbound);
+    for (source, evidence) in [
+        (None, None),
+        (Some(PeerSource::ConnectedSocket), None),
+        (Some(PeerSource::Message), f.connection.remote),
+    ] {
+        receive.peer_source = source;
+        assert!(receive.valid());
+        assert_eq!(receive.peer_evidence(), evidence);
+    }
+    for change in [
+        (|f| f.connection.remote = None) as fn(&mut NetworkFact),
+        |f| (f.phase, f.connection.protocol) = (NetPhase::Attempt, Protocol::Tcp),
+        |f| (f.phase, f.traffic) = (NetPhase::Transfer, Some(traffic())),
+    ] {
+        let mut bad = f.clone();
+        change(&mut bad);
+        assert!(!bad.valid(), "{bad:?}");
+        bad.peer_source = None;
+        assert!(bad.valid(), "{bad:?}");
+    }
+}
+
+#[test]
 fn no_sender_claim_from_socket_counters() {
     let mut f = attempt();
     f.phase = NetPhase::Transfer;
@@ -281,6 +321,7 @@ fn no_sender_claim_from_socket_counters() {
         end: NOW,
         socket: f.socket,
         connection: f.connection,
+        peer_source: None,
         process: f.process,
         executable: None,
         traffic: t,
@@ -458,6 +499,7 @@ fn full_pages_fit_one_line_and_display_matches_expire() {
         end: NOW,
         socket: attempt().socket,
         connection: attempt().connection,
+        peer_source: None,
         process: attempt().process,
         executable: None,
         traffic: traffic(),

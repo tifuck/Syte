@@ -200,9 +200,11 @@ Interfaces and limits:
   masks in `udp::HOOKS` order plus kernel losses, validation, rejection and
   delivery counts. A missing wrapper affects its own coverage. A successful
   operation identifies the caller, not a prior holder. Protocol release
-  identifies no process. Only an explicit peer is recorded; no inference
-  from a connected socket or a DNS name. A send or receive without one keeps
-  the peer absent, and a bind is neither an open nor a listener.
+  identifies no process. `peer_source` separates a peer named by the message
+  from the destination of a connected socket, which is weaker and never
+  proves who sent a datagram ([limits](../sensor-linux-ebpf/README.md)). No
+  inference from a DNS name. With neither, the peer stays absent. A bind is
+  neither an open nor a listener.
   `unknown_peer` counts such sends and receives, forwarded or not.
   `unrepresented` counts raw records omitted by the common schema, such as
   multicast endpoints. The lower-level `with_udp(active, publish)` opts into

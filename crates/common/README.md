@@ -59,6 +59,14 @@ The types describe the wire format, not which events a sensor produces:
     `direction`: neither a listener nor inbound traffic. A `udp_send` or
     `udp_receive` with an unknown peer omits `remote`, never a placeholder
     address, and then needs `socket`. Its `direction` is still present.
+    `peer_source` is `message` if the message named the peer, or
+    `connected_socket` for the socket's destination when the operation
+    returned; absent means not reported. The second is weaker: another thread
+    can reconnect or disconnect the socket during the call, a corked send
+    keeps an earlier destination, and a datagram queued before the connect
+    can come from another source. Use `peer_evidence()` for indicator, novelty,
+    timing and volume input. It omits the peer of a receive unless the
+    message named it.
   - `Traffic` has `source` (`socket_counter` or `syscall`), optional `sent`,
     `received`, `sent_packets`, `received_packets`. `TrafficBucket` gives
     `start`, `end`, `connection`, `traffic` deltas and optional `socket`,
@@ -66,7 +74,8 @@ The types describe the wire format, not which events a sensor produces:
     deltas to an application from its earlier connection alone. Only a UDP
     `syscall` bucket with `socket` and `direction` can omit
     `connection.remote`. Count its bytes for the caller and socket as an
-    unknown peer, never for a known one.
+    unknown peer, never for a known one. Buckets with a different
+    `peer_source` stay separate; label them, never merge them silently.
   - `DnsEvidence` has `at`, `local`, `remote` in question direction,
     `question`, `qtype`, optional `netns`, `requester` and, for matched
     answers, `answer`, `ttl_s`, `expires`. Current run only. `valid_at(now)`

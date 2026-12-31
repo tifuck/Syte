@@ -25,7 +25,11 @@ def record(seq, phase='attempt', key=CHILD, **extra):
     protocol = 'udp' if phase.startswith('udp_') else 'tcp'
     conn = dict(protocol=protocol, local=LOCAL, remote=PEER, direction='outbound')
     fact = dict(at='70', wall='99', phase=phase, socket=SOCK, connection=conn, actor='caller', process=key)
+    if phase in ('udp_send', 'udp_receive'):
+        fact['peer_source'] = 'message'
     fact.update(extra)
+    if 'remote' not in fact['connection']:
+        fact.pop('peer_source', None)
     return dict(boot_id='current', seq=str(seq), fact=fact)
 
 
@@ -145,7 +149,7 @@ class EvidenceChecks(unittest.TestCase):
         data = page(net.UDP, record(1, 'udp_send', traffic=dict(source='syscall', sent='90')))
         fact = data['records'][0]['fact']
         bucket = dict(start='10', end='90', socket=SOCK, process=CHILD,
-                      connection=fact['connection'], traffic=fact['traffic'])
+                      connection=fact['connection'], peer_source='message', traffic=fact['traffic'])
         data['traffic'].append(bucket)
         validate(data, net.UDP)
         net.check_bucket(data, fact, 'sent', 90)
@@ -184,15 +188,17 @@ class EvidenceChecks(unittest.TestCase):
         bucket = dict(start='10', end='90', socket=SOCK, process=CHILD, connection=unnamed, traffic=traffic)
         data['traffic'].append(bucket)
         validate(data, net.UDP)
-        args = (LOCAL, SOCK, CHILD, '42', 60, 90)
+        args = ('udp_send', LOCAL, SOCK, CHILD, '42', 60, 90)
         self.assertIs(net.check_peerless(data, *args), fact)
         net.check_bucket(data, fact, 'sent', 90)
-        with self.assertRaisesRegex(RuntimeError, 'peerless operation delta'):
+        with self.assertRaisesRegex(RuntimeError, 'wrong operation delta'):
             net.check_peerless(data, *args[:-1], 89)
-        bucket['connection'] = dict(unnamed, remote=PEER)
+        guessed = dict(bucket, connection=dict(unnamed, remote=PEER), peer_source='connected_socket')
+        data['traffic'].append(guessed)
+        validate(data, net.UDP)
         with self.assertRaisesRegex(RuntimeError, 'credited to a known'):
             net.check_peerless(data, *args)
-        bucket['connection'] = unnamed
+        data['traffic'].remove(guessed)
         del bucket['socket']
         with self.assertRaisesRegex(RuntimeError, 'bucket without a peer'):
             validate(data, net.UDP)
@@ -200,6 +206,31 @@ class EvidenceChecks(unittest.TestCase):
         del fact['socket']
         with self.assertRaisesRegex(RuntimeError, 'without direction, peer or socket'):
             validate(data, net.UDP)
+
+    def test_peer_source_is_required_and_never_interchangeable(self):
+        traffic = dict(source='syscall', sent='90')
+        data = page(net.UDP, record(1, 'udp_send', peer_source='connected_socket', traffic=traffic))
+        validate(data, net.UDP)
+        fact = data['records'][0]['fact']
+        args = (data, 'udp_send', LOCAL, PEER, 'outbound', 'caller', CHILD, '42', 60)
+        net.operation(*args, 'connected_socket')
+        with self.assertRaisesRegex(RuntimeError, 'wrong peer source'):
+            net.operation(*args)
+        bucket = dict(start='10', end='90', socket=SOCK, process=CHILD, connection=fact['connection'],
+                      peer_source='message', traffic=traffic)
+        data['traffic'].append(bucket)
+        with self.assertRaisesRegex(net.Unavailable, 'missing caller accounting'):
+            net.check_measured(data, fact, 90)
+        bucket['peer_source'] = 'connected_socket'
+        net.check_measured(data, fact, 90)
+        for item in (bucket, fact):
+            del item['peer_source']
+            with self.assertRaisesRegex(RuntimeError, 'peer without its source'):
+                validate(data, net.UDP)
+            item['peer_source'] = 'connected_socket'
+        tcp = page(net.TCP, record(1, peer_source='message'))
+        with self.assertRaisesRegex(RuntimeError, 'source without a UDP peer'):
+            validate(tcp, net.TCP)
 
     def test_dns_wires_and_expiry(self):
         for family, _ in net.FAMILIES:

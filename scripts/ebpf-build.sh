@@ -76,6 +76,8 @@ sock::__sk_common.skc_v6_rcv_saddr sock::__sk_common.skc_v6_daddr
 sock::__sk_common.skc_state sock::__sk_common.skc_dport sock::sk_socket"
 UDP_FIELDS="$SOCKET_FIELDS socket::sk sock::sk_type"
 UDP_MESSAGE="msghdr::msg_name msghdr::msg_namelen msghdr::msg_flags"
+# The destination of a connected socket, used without a message address.
+UDP_PEER="sock::__sk_common.skc_state sock::__sk_common.skc_dport"
 CALLER="task_struct::flags task_struct::group_leader task_struct::start_boottime"
 TCP_BYTES="tcp_sock::bytes_sent tcp_sock::bytes_received"
 
@@ -129,8 +131,11 @@ check_lifecycle_sensor() {
 	check_core "$1" tcp_received "$TCP_FIELDS $TCP_BYTES" fexit/tcp_recvmsg || all=1
 	for family in 4 6; do
 		case $family in
-		4) prefix=inet addr=skc_rcv_saddr ;;
-		6) prefix=inet6 addr=skc_v6_rcv_saddr ;;
+		4) prefix=inet addr=skc_rcv_saddr peer="sock::__sk_common.skc_daddr" ;;
+		6)
+			prefix=inet6 addr=skc_v6_rcv_saddr
+			peer="sock::__sk_common.skc_v6_daddr sock::__sk_common.skc_bound_dev_if"
+			;;
 		esac
 		base="$UDP_FIELDS sock::__sk_common.$addr"
 		check_core "$1" "udp${family}_open" "$base $CALLER" "fexit/${prefix}_create" || all=1
@@ -138,7 +143,7 @@ check_lifecycle_sensor() {
 		check_core "$1" "udp${family}_release" "$base" "fentry/${prefix}_release" || all=1
 		check_core "$1" "udp${family}_bind" "$base $CALLER" "fexit/${prefix}_bind" || all=1
 		for op in send recv; do
-			check_core "$1" "udp${family}_$op" "$base $CALLER $UDP_MESSAGE" "fexit/${prefix}_${op}msg" || all=1
+			check_core "$1" "udp${family}_$op" "$base $CALLER $UDP_MESSAGE $UDP_PEER $peer" "fexit/${prefix}_${op}msg" || all=1
 		done
 	done
 	return "$all"

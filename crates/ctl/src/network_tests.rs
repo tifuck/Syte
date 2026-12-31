@@ -202,18 +202,35 @@ fn unknown_udp_peers_count_for_the_caller_and_binds_have_no_direction() {
         "phase":"udp_bind", "actor":"caller", "process":KEY,
         "connection":{"protocol":"udp", "local":"192.0.2.3:5500"}}});
     page["traffic"][1]["connection"] = unnamed;
+    page["traffic"][0]["peer_source"] = json!("connected_socket");
     page["context"] = Value::Null;
     let shown = render(page, NetworkFilter::default());
     for expected in [
         "udp direction=outbound local=192.0.2.3:5500 peer=unknown netns=4 lifetime=8\n    actor=caller",
         "udp direction=outbound local=192.0.2.3:5500 peer=unknown netns=4 lifetime=8\n    caller=",
-        "udp direction=outbound local=unknown peer=192.0.2.1:443 netns=4 lifetime=8\n    caller=",
+        "udp direction=outbound local=unknown peer=192.0.2.1:443 peer_source=connected_socket netns=4 lifetime=8\n    caller=",
         "up_bytes=10 [##########] (2/2)",
         "udp_bind boot=",
         "udp direction=unknown local=192.0.2.3:5500 peer=unknown",
     ] {
         assert!(shown.contains(expected), "{expected}: {shown}");
     }
+}
+
+#[test]
+fn peer_source_is_shown_for_udp_peers_and_kept_in_json() {
+    let mut page = body();
+    let shown = render(page.clone(), NetworkFilter::default());
+    assert!(shown.contains("peer=192.0.2.1:53 peer_source=unknown "));
+    assert!(shown.contains("peer=[::ffff:192.0.2.4]:443 netns="));
+    page["records"][0]["fact"]["peer_source"] = json!("message");
+    let shown = render(page.clone(), NetworkFilter::default());
+    assert!(shown.contains("peer=192.0.2.1:53 peer_source=message "));
+    let typed: NetworkPage = serde_json::from_value(page.clone()).unwrap();
+    assert_eq!(serde_json::to_value(typed).unwrap(), page);
+    page["records"][1]["fact"]["peer_source"] = json!("message");
+    let tcp: NetworkPage = serde_json::from_value(page).unwrap();
+    assert!(!tcp.valid());
 }
 
 #[test]

@@ -11,12 +11,15 @@ use aya::programs::fexit::FExitLink;
 use aya::programs::{FEntry, FExit};
 use aya::{Btf, Ebpf};
 use syte_common::{
-    ByteSource, Connection, Direction, MonoTime, NetActor, NetPhase, NetworkFact, ProcessKey,
-    Protocol, SendError, SocketKey, Traffic, WallTime,
+    ByteSource, Connection, Direction, MonoTime, NetActor, NetPhase, NetworkFact, PeerSource,
+    ProcessKey, Protocol, SendError, SocketKey, Traffic, WallTime,
 };
 use syte_sensor_linux_ebpf::{
     connect::{AF_INET, AF_INET6},
-    udp::{ACCOUNTING, ACTIVE, BIND, OPEN, RECEIVE, RELEASE, SEND, UdpRecord, counts},
+    udp::{
+        ACCOUNTING, ACTIVE, BIND, OPEN, PEER_CONNECTED, PEER_MESSAGE, RECEIVE, RELEASE, SEND,
+        UdpRecord, counts,
+    },
 };
 
 use super::{Clock, ExecCounters, ExecSensor, sum};
@@ -52,9 +55,9 @@ pub enum Operation {
 }
 
 /// Evidence at a socket operation, not wire traffic or delivery. The local
-/// endpoint is the socket's bind snapshot (possibly wildcard), the remote
-/// only the explicit peer supplied or returned with this message. In
-/// particular a connected socket without msg_name has no claimed peer.
+/// endpoint is the socket's bind snapshot (possibly wildcard). The remote is
+/// the peer supplied or returned with this message or, without one, the
+/// destination of the connected socket; `peer_source` tells which.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UdpFacts {
     pub at: MonoTime,
@@ -66,6 +69,7 @@ pub struct UdpFacts {
     pub cgroup: Option<u64>,
     pub ipv6_socket: bool,
     pub connection: Connection,
+    pub peer_source: Option<PeerSource>,
     /// One measured return, including zero. None without accounting.
     pub bytes: Option<u64>,
 }
@@ -85,7 +89,7 @@ fn endpoint(family: u16, addr: [u8; 16], port: u16, scope: u32) -> SocketAddr {
 
 impl UdpFacts {
     /// Convert only evidence the common protocol can express. A bind is
-    /// not an open, and a message with no explicit peer keeps it absent.
+    /// not an open, and an operation without any known peer keeps it absent.
     pub fn into_network(self) -> Option<NetworkFact> {
         const UDP_TAG: u64 = 1 << 63;
         if self.cookie == 0 || self.cookie >= UDP_TAG || self.wall.as_unix_nanos() == 0 {
@@ -116,6 +120,7 @@ impl UdpFacts {
                 lifetime: UDP_TAG | self.cookie,
             }),
             connection,
+            peer_source: self.peer_source,
             actor: if self.operation == Operation::Release {
                 NetActor::Unknown
             } else {
@@ -162,6 +167,11 @@ impl UdpFacts {
                 local: (r.local_port != 0).then(|| endpoint(r.family, r.local, r.local_port, 0)),
                 remote: (r.remote_family != 0)
                     .then(|| endpoint(r.remote_family, r.remote, r.remote_port, r.remote_scope)),
+            },
+            peer_source: match r.peer {
+                PEER_MESSAGE => Some(PeerSource::Message),
+                PEER_CONNECTED => Some(PeerSource::ConnectedSocket),
+                _ => None,
             },
             bytes: (r.measured == 1).then_some(u64::from(r.bytes)),
         })
@@ -248,7 +258,7 @@ pub struct Snapshot {
     pub excluded: u64,
     pub count_read_failed: u64,
     pub malformed: u64,
-    /// Sends and receives without an explicit peer, also counted by outcome.
+    /// Sends and receives without any peer, also counted by outcome.
     pub unknown_peer: u64,
     pub forwarded: u64,
     pub rejected: u64,
@@ -468,6 +478,7 @@ mod tests {
             remote_family: AF_INET,
             remote_port: 5500,
             remote,
+            peer: PEER_MESSAGE,
             tgid: 7,
             start_boottime_ns: 12_345_678,
             at_ns: 15_000_000,
@@ -511,6 +522,7 @@ mod tests {
             remote_family: 0,
             remote: [0; 16],
             remote_port: 0,
+            peer: 0,
             ..transfer()
         })
         .unwrap();
@@ -561,6 +573,49 @@ mod tests {
     }
 
     #[test]
+    fn connected_socket_peers_keep_their_weaker_source_in_both_families() {
+        let peer = "2001:db8::10".parse::<Ipv6Addr>().unwrap();
+        let mapped = "::ffff:192.0.2.43".parse::<Ipv6Addr>().unwrap();
+        let v4 = UdpRecord {
+            peer: PEER_CONNECTED,
+            ..transfer()
+        };
+        let v6 = |remote: Ipv6Addr| UdpRecord {
+            family: AF_INET6,
+            remote_family: AF_INET6,
+            local: "2001:db8::1".parse::<Ipv6Addr>().unwrap().octets(),
+            remote: remote.octets(),
+            ..v4
+        };
+        for (record, remote) in [
+            (v4, "192.0.2.43:5500"),
+            (v6(peer), "[2001:db8::10]:5500"),
+            (
+                UdpRecord {
+                    local: "::ffff:192.0.2.9".parse::<Ipv6Addr>().unwrap().octets(),
+                    ..v6(mapped)
+                },
+                "192.0.2.43:5500",
+            ),
+        ] {
+            for operation in [SEND, RECEIVE] {
+                let fact = decode(UdpRecord {
+                    operation,
+                    ..record
+                })
+                .unwrap()
+                .into_network()
+                .unwrap();
+                assert_eq!(fact.connection.remote, Some(remote.parse().unwrap()));
+                assert_eq!(fact.peer_source, Some(PeerSource::ConnectedSocket));
+                assert_eq!(fact.peer_evidence().is_some(), operation == SEND);
+            }
+        }
+        let named = decode(transfer()).unwrap().into_network().unwrap();
+        assert_eq!(named.peer_source, Some(PeerSource::Message));
+    }
+
+    #[test]
     fn protocol_lifecycle_never_invents_an_owner_or_traffic() {
         let mut r = UdpRecord {
             operation: OPEN,
@@ -568,6 +623,7 @@ mod tests {
             remote_family: 0,
             remote: [0; 16],
             remote_port: 0,
+            peer: 0,
             local_port: 0,
             ..transfer()
         };
@@ -664,6 +720,7 @@ mod tests {
             remote_family: 0,
             remote: [0; 16],
             remote_port: 0,
+            peer: 0,
             ..message
         };
         let open = UdpRecord {
@@ -719,6 +776,7 @@ mod tests {
         assert!(facts[2].connection.remote.is_some());
         assert_eq!(facts[3].phase, NetPhase::UdpSend);
         assert_eq!(facts[3].connection.remote, None);
+        assert_eq!(facts[3].peer_source, None);
         assert_eq!(facts[3].connection.direction, Some(Direction::Outbound));
         assert_eq!(facts[3].process, facts[2].process);
         assert_eq!(facts[4].phase, NetPhase::UdpClose);
@@ -799,6 +857,7 @@ mod tests {
             remote_family: 0,
             remote: [0; 16],
             remote_port: 0,
+            peer: 0,
             ..transfer()
         }));
         assert_eq!(drain(|| item.take(), &sink, &stats.udp), Some(false));
