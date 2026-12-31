@@ -1,4 +1,4 @@
-// Optional, independent of the legacy connect and FLOW_EVENTS programs.
+// Optional, with independent admission from net.connect and FLOW_EVENTS.
 use super::*;
 use aya_ebpf::{
     bindings::BPF_F_NO_PREALLOC,
@@ -9,7 +9,7 @@ use aya_ebpf::{
 };
 use syte_sensor_linux_ebpf::tcp::{
     ACCEPT, ACCOUNTING, ACTIVE, ATTEMPT, BYTES, CLOSED, ESTABLISHED, EVENTS, Endpoints, FAILED,
-    LISTEN, TCP_ABI, TRANSFER, TcpRecord, counts,
+    LISTEN, TCP_ABI, TRANSFER, TcpRecord, WITH_CONNECT, counts,
     tracking::{LISTEN_STATE, Tracked},
 };
 
@@ -112,6 +112,52 @@ fn forget(key: u64) {
     }
 }
 
+const PF_IO_WORKER: u32 = 0x10;
+
+// The raw tracepoint callbacks have no ordering contract. When both are
+// attached, only the legacy callback owns SYN_SENT, including invalidation.
+#[inline(always)]
+pub(super) fn attempt(key: u64, old: i32, observed: Result<Option<(ConnectRecord, u32)>, u32>) {
+    let policy = TCP_POLICY.get(0).copied().unwrap_or_default();
+    if policy & (ACTIVE | WITH_CONNECT) != ACTIVE | WITH_CONNECT {
+        return;
+    }
+    forget(key);
+    if old != CLOSE {
+        return;
+    }
+    let connect = match observed {
+        Ok(Some((r, flags))) if flags & PF_IO_WORKER == 0 => r,
+        Err(connect::counts::UNREADABLE) => return count(counts::INVALID),
+        _ => return count(counts::FILTERED),
+    };
+    let sk = key as *const c_void;
+    let mut ep = Endpoints::default();
+    let mut socket = 0;
+    // SAFETY: both shims probe-read this transition's socket into writable
+    // storage. Nothing from an unsuccessful read is published.
+    unsafe {
+        if am_tcp_endpoints(sk, &mut ep) != 0
+            || ep.netns == 0
+            || am_flow_socket(sk, &mut socket) != 0
+            || socket == 0
+        {
+            return count(counts::INVALID);
+        }
+    }
+    let Some(lifetime) = serial() else {
+        return count(counts::REFUSED);
+    };
+    // SAFETY: no-argument helper in the original caller's context.
+    let cgroup = unsafe { bpf_get_current_cgroup_id() };
+    admit(
+        key,
+        socket,
+        TcpRecord::attempt(&connect, ep.netns, lifetime, cgroup),
+        policy,
+    );
+}
+
 #[inline(always)]
 fn begin(key: u64, expected: u64, phase: u8, policy: u32) -> Result<(), u32> {
     let (mut ep, socket) = endpoints(key as *const c_void)?;
@@ -145,7 +191,6 @@ fn begin(key: u64, expected: u64, phase: u8, policy: u32) -> Result<(), u32> {
         }
         (bpf_ktime_get_boot_ns(), bpf_get_current_cgroup_id())
     };
-    const PF_IO_WORKER: u32 = 0x10;
     if flags & (PF_KTHREAD | PF_IO_WORKER) != 0 {
         return Err(counts::FILTERED);
     }
@@ -162,6 +207,12 @@ fn begin(key: u64, expected: u64, phase: u8, policy: u32) -> Result<(), u32> {
         endpoints: ep,
         ..TcpRecord::default()
     };
+    admit(key, socket, record, policy);
+    Ok(())
+}
+
+#[inline(always)]
+fn admit(key: u64, socket: u64, record: TcpRecord, policy: u32) {
     // BPF_NOEXIST. A full map costs follow-ups, never the observed start.
     if TCP_STATE
         .insert(&key, &Tracked { record, socket }, 1)
@@ -172,7 +223,6 @@ fn begin(key: u64, expected: u64, phase: u8, policy: u32) -> Result<(), u32> {
         count(counts::ADMITTED);
     }
     publish(&record, policy);
-    Ok(())
 }
 
 #[inline(always)]
@@ -308,6 +358,9 @@ pub fn tcp_state(ctx: RawTracePointContext) -> u32 {
     let key = ctx.arg::<u64>(0);
     let old = ctx.arg::<i32>(1);
     let new = ctx.arg::<i32>(2);
+    if new == SYN_SENT && policy & WITH_CONNECT != 0 {
+        return 0;
+    }
     if new == SYN_SENT || new == LISTEN_STATE {
         forget(key);
         if new == SYN_SENT

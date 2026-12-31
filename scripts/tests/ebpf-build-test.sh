@@ -38,7 +38,8 @@ fields() {
 	type=task_struct fields signal exit_code exit_state group_leader start_boottime
 	type=signal_struct fields live.counter group_exit_code flags
 	printf '%s\n' 'Disassembly of section raw_tp/inet_sock_set_state:' '0000000000000000 <inet_sock_set_state>:'
-	type=sock fields __sk_common.skc_family __sk_common.skc_v6_daddr sk_protocol sk_socket
+	type=sock fields __sk_common.skc_family __sk_common.skc_v6_daddr sk_protocol sk_socket __sk_common.skc_net.net
+	type=net fields ns.inum
 	type=tcp_sock fields bytes_sent bytes_received
 	type=task_struct fields flags group_leader start_boottime
 	for hook in tcp_state:raw_tp tcp_listen_ok:fexit/inet_listen tcp_accept_ok:fexit/inet_accept \
@@ -110,8 +111,10 @@ for field in sock::sk_socket tcp_sock::bytes_sent tcp_sock::bytes_received; do
 	fi
 	grep -Fxq "ebpf-build: no CO-RE record for $field (connect)" "$tmp/error"
 done
-for scope in tcp_state tcp_sent tcp_received udp6_release udp4_release; do
-	awk -v name="<$scope>:" '
+for scope in connect tcp_state tcp_sent tcp_received udp6_release udp4_release; do
+	program=$scope
+	if [ "$scope" = connect ]; then program=inet_sock_set_state; fi
+	awk -v name="<$program>:" '
 		/^[0-9a-f]+ </ { omit = ($2 == name) }
 		!omit || !/net::ns.inum /
 	' "$tmp/full" >"$tmp/missing"

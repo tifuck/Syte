@@ -20,6 +20,8 @@ pub const BYTES: u16 = 1;
 pub const ACTIVE: u32 = 1;
 pub const ACCOUNTING: u32 = 2;
 pub const EVENTS: u32 = 4;
+/// The attached legacy hook also emits attempts. Fixed until deactivation.
+pub const WITH_CONNECT: u32 = 8;
 
 /// `TCP_COUNTS` indexes. Admitted minus removed at detach counts unresolved
 /// associations, not the number of sockets still open or closes lost.
@@ -77,6 +79,38 @@ pub struct TcpRecord {
 const _: () = assert!(size_of::<Endpoints>() == 48 && size_of::<TcpRecord>() == TCP_RECORD_SIZE);
 
 impl TcpRecord {
+    /// Both rings describe this exact SYN_SENT invocation. Never read a
+    /// second clock or look up a previous connect by socket address.
+    #[inline(always)]
+    pub fn attempt(
+        connect: &crate::connect::ConnectRecord,
+        netns: u32,
+        lifetime: u64,
+        cgroup: u64,
+    ) -> Self {
+        Self {
+            abi: TCP_ABI,
+            phase: ATTEMPT,
+            origin: ATTEMPT,
+            at_ns: connect.ktime_boot_ns,
+            started_ns: connect.ktime_boot_ns,
+            start_boottime_ns: connect.start_boottime_ns,
+            tgid: connect.tgid,
+            lifetime,
+            cgroup,
+            endpoints: Endpoints {
+                family: connect.family,
+                protocol: 6,
+                state: 2, // SYN_SENT; the local port may not be allocated yet.
+                netns,
+                remote: connect.remote_addr,
+                remote_port: connect.remote_port,
+                ..Endpoints::default()
+            },
+            ..Self::default()
+        }
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let b: &[u8; TCP_RECORD_SIZE] = bytes.try_into().map_err(|_| DecodeError::Size)?;
         macro_rules! get {

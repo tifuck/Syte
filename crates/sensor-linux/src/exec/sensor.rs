@@ -480,7 +480,7 @@ impl Source for Kernel {
     }
 
     fn attach_tcp(&mut self, options: tcp::TcpOptions) -> u64 {
-        self.tcp = tcp::Maps::attach(&mut self.ebpf, options);
+        self.tcp = tcp::Maps::attach(&mut self.ebpf, options, self.connect.is_some());
         self.tcp.as_ref().map_or(0, tcp::Maps::hooks)
     }
 
@@ -1632,13 +1632,18 @@ mod tests {
         use syte_common::{ByteSource, NetActor, NetPhase, SocketKey};
         use syte_sensor_linux_ebpf::tcp::{ATTEMPT, BYTES, CLOSED, ESTABLISHED};
 
-        let mut attempt = tcp_accept();
-        attempt.origin = ATTEMPT;
-        attempt.phase = ATTEMPT;
-        attempt.endpoints.state = 2;
-        attempt.endpoints.local = [0; 16];
-        attempt.endpoints.local_port = 0;
         let mut established = tcp_accept();
+        let ep = established.endpoints;
+        let legacy = ConnectRecord {
+            family: ep.family,
+            remote_port: ep.remote_port,
+            remote_addr: ep.remote,
+            ktime_boot_ns: established.started_ns,
+            start_boottime_ns: established.start_boottime_ns,
+            ..connect(established.tgid)
+        };
+        let attempt =
+            TcpRecord::attempt(&legacy, ep.netns, established.lifetime, established.cgroup);
         established.origin = ATTEMPT;
         established.phase = ESTABLISHED;
         established.at_ns += 10;
@@ -1660,7 +1665,7 @@ mod tests {
                 tx,
             );
             assert!(s.udp.is_none());
-            let mut script = Script::new([connect(70).to_bytes().to_vec()]);
+            let mut script = Script::new([legacy.to_bytes().to_vec()]);
             script.tcp = Some(
                 [attempt, established, close]
                     .map(|r| r.to_bytes().to_vec())
@@ -1684,6 +1689,23 @@ mod tests {
                 && f.ifindex.is_none()));
             assert_eq!(facts[0].actor, NetActor::Caller);
             assert_eq!(facts[0].phase, NetPhase::Attempt);
+            let events = sink.0.lock().unwrap();
+            let matches = |e: &SensorEvent| {
+                e.ts_mono_ns == facts[0].at
+                    && e.proc.as_ref().map(|p| p.key) == facts[0].process
+                    && e.payload == EventPayload::NetConnect(facts[0].connection.clone())
+            };
+            assert!(matches(&events[0]));
+            // A second clock read, even one nanosecond later with identical
+            // caller and peer, is not the same citation.
+            let later = ConnectRecord {
+                ktime_boot_ns: legacy.ktime_boot_ns + 1,
+                ..legacy
+            };
+            let other = crate::connect::convert(&later.to_bytes())
+                .unwrap()
+                .into_event(events[0].ts_wall);
+            assert!(!matches(&other));
             assert!(facts[0].traffic.is_none());
             assert_eq!(facts[1].actor, NetActor::Originator);
             assert_eq!(facts[1].phase, NetPhase::Established);
@@ -1786,6 +1808,17 @@ mod tests {
         assert!(events[4].proc.is_none());
         let facts: Vec<_> = rx.try_iter().collect();
         assert_eq!(facts.len(), 3);
+        for (event, raw) in events[1..=2].iter().zip(&facts[..2]) {
+            let fact = raw.clone().into_network().unwrap();
+            assert_eq!(event.ts_mono_ns, fact.at);
+            assert_eq!(event.proc.as_ref().map(|p| p.key), fact.process);
+            let payload = match fact.phase {
+                syte_common::NetPhase::Listen => EventPayload::NetListen(fact.connection),
+                syte_common::NetPhase::Accept => EventPayload::NetAccept(fact.connection),
+                _ => panic!("unexpected TCP start"),
+            };
+            assert_eq!(event.payload, payload);
+        }
         assert_eq!(
             facts[0].connection.local,
             Some("[::]:8080".parse().unwrap())
