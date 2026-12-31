@@ -1,7 +1,8 @@
 # crates/sensor-linux
 
 Userspace Linux telemetry: eBPF process events, outbound TCP attempts,
-separate TCP transition observations and bounded procfs reads.
+separate TCP transition observations, opt-in TCP lifetime metadata and
+bounded procfs reads.
 See the [remaining sensors](../../docs/status/REMAINING.md) for planned coverage.
 
 Interfaces and limits:
@@ -159,6 +160,25 @@ Interfaces and limits:
   `invalid` includes failed flow counter reads, separate from the main
   reader's `count_read_failed`. Missing transitions and uncounted LRU
   evictions prevent complete accounting. No flow enters the event stream.
+- `exec/sensor/tcp.rs`: `ExecSensor::with_tcp(options, tx, Some)` opts into
+  `TcpFact` delivery on a bounded `SyncSender`. Instead of `Some`, a bounded
+  conversion can return `Option<T>` for a shared sink. `TcpOptions` permits
+  `accounting` (cumulative socket bytes) and `events` (ordered `net.listen`,
+  `net.accept`, `net.close`) separately, both false by default. No additional
+  `net.connect` is emitted. Up to 32 records per pass, including rejects;
+  the separate evidence ring has no ordering guarantee relative to events.
+  Never interpret absence of a close as proof that a socket is still open.
+  `TcpFact::caller()` distinguishes the verified caller from an originator
+  on a later observation. Neither proves who sent or received bytes on a
+  shared or transferred socket. `net.close` carries no process. Namespace
+  is the socket's; cgroup is the caller's at the start. No payload or
+  inferred container, interface, syscall result or delivery.
+  `ExecCounters::tcp_status()` reports individual hooks, known losses,
+  sink refusals and unresolved associations after verified detach. Missing
+  hooks (including older objects) do not disable the legacy sensor.
+  `disable_tcp()` revokes delivery permanently for this run; the reader
+  detaches on its next pass. Consumers must also invalidate their queues.
+  [Kernel hooks and sampling limits](../sensor-linux-ebpf/README.md).
 
 - `lifecycle` (P1.3.2): converts one fork or exit record
   into a `process.fork` or `process.exit` event: thread records refused,

@@ -33,17 +33,20 @@ pub struct ConnectFacts {
 /// Decodes one ring buffer record and converts it.
 pub fn convert(bytes: &[u8]) -> Result<ConnectFacts, DecodeError> {
     let r = ConnectRecord::decode(bytes)?;
-    let a = r.remote_addr;
-    let ip = if r.family == AF_INET {
+    Ok(ConnectFacts {
+        boot_ns: r.ktime_boot_ns,
+        key: ProcessKey::new(r.tgid, start_ns_from_boottime(r.start_boottime_ns)),
+        remote: endpoint(r.family, r.remote_addr, r.remote_port),
+    })
+}
+
+pub(crate) fn endpoint(family: u16, a: [u8; 16], port: u16) -> SocketAddr {
+    let ip = if family == AF_INET {
         IpAddr::from([a[0], a[1], a[2], a[3]])
     } else {
         IpAddr::V6(Ipv6Addr::from(a)).to_canonical()
     };
-    Ok(ConnectFacts {
-        boot_ns: r.ktime_boot_ns,
-        key: ProcessKey::new(r.tgid, start_ns_from_boottime(r.start_boottime_ns)),
-        remote: SocketAddr::new(ip, r.remote_port),
-    })
+    SocketAddr::new(ip, port)
 }
 
 impl ConnectFacts {

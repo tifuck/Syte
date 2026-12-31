@@ -1,8 +1,8 @@
 #!/bin/sh
 # Build the eBPF objects and check their CO-RE relocations (ADR-0010): the
 # P1.1.1 exec spike and the P1.3.1 exec sensor, which also holds the P1.3.2
-# fork and exit programs and the P2.2.1 connect program. Builds nothing for the host and loads nothing
-# into the kernel.
+# fork and exit programs, the P2.2.1 connect program and optional TCP
+# programs. Builds nothing for the host and loads nothing into the kernel.
 #
 # Usage: sh scripts/ebpf-build.sh [exec-spike | exec-sensor]
 #        sh scripts/ebpf-build.sh --check-listing <objdump -dr listing>
@@ -33,7 +33,8 @@
 # inside sched_process_exec, for each field in FORK_FIELDS inside
 # sched_process_fork, for each field in EXIT_FIELDS inside
 # sched_process_exit, and for each field in CONNECT_FIELDS inside
-# inet_sock_set_state, and scripts/ebpf-object-check.sh accepts the sensor
+# inet_sock_set_state, for the TCP fields in their named programs, and
+# scripts/ebpf-object-check.sh accepts the sensor
 # object's programs, maps, license, BTF and CO-RE records. The CO-RE
 # checks require inlined shim reads. The LLVM versions
 # of the nightly and bpf-linker must match; the script does not check it,
@@ -68,6 +69,12 @@ signal_struct::live signal_struct::group_exit_code signal_struct::flags"
 CONNECT_FIELDS="sock::__sk_common.skc_family sock::__sk_common.skc_v6_daddr
 sock::sk_protocol sock::sk_socket tcp_sock::bytes_sent tcp_sock::bytes_received
 task_struct::flags task_struct::group_leader task_struct::start_boottime"
+TCP_FIELDS="sock::__sk_common.skc_family sock::__sk_common.skc_num
+sock::__sk_common.skc_net sock::__sk_common.skc_rcv_saddr
+sock::__sk_common.skc_v6_rcv_saddr sock::__sk_common.skc_v6_daddr
+sock::sk_protocol sock::sk_socket net::ns"
+TCP_CALLER="task_struct::flags task_struct::group_leader task_struct::start_boottime"
+TCP_BYTES="tcp_sock::bytes_sent tcp_sock::bytes_received"
 
 # check_core LISTING SCOPE FIELDS: print CO-RE records only from the
 # expected program and section. Fail if a required field is missing, even
@@ -83,7 +90,12 @@ check_core() {
 			(scope == "exit" && sec == "tracepoint/sched/sched_process_exit" &&
 				fn == "sched_process_exit") ||
 			(scope == "connect" && sec == "raw_tp/inet_sock_set_state" &&
-				fn == "inet_sock_set_state")) { print }
+				fn == "inet_sock_set_state") ||
+			(scope == fn && ((fn == "tcp_state" && sec == "raw_tp") ||
+				(fn == "tcp_listen_ok" && sec == "fexit/inet_listen") ||
+				(fn == "tcp_accept_ok" && sec == "fexit/inet_accept") ||
+				(fn == "tcp_sent" && sec == "fexit/tcp_sendmsg") ||
+				(fn == "tcp_received" && sec == "fexit/tcp_recvmsg")))) { print }
 	' "$1")
 	printf '%s\n' "$core"
 	ok=0
@@ -98,14 +110,20 @@ check_core() {
 	return "$ok"
 }
 
-# check_lifecycle_sensor LISTING: the sensor object's four programs, exec,
-# fork, exit and connect; runs all checks and fails if any fails.
+# check_lifecycle_sensor LISTING: run all program-local checks.
 check_lifecycle_sensor() {
 	all=0
 	check_core "$1" sensor "$SENSOR_FIELDS" || all=1
 	check_core "$1" fork "$FORK_FIELDS" || all=1
 	check_core "$1" exit "$EXIT_FIELDS" || all=1
 	check_core "$1" connect "$CONNECT_FIELDS" || all=1
+	check_core "$1" tcp_state "$TCP_FIELDS $TCP_CALLER $TCP_BYTES sock::sk_err" || all=1
+	for program in tcp_listen_ok tcp_accept_ok; do
+		check_core "$1" "$program" "$TCP_FIELDS $TCP_CALLER socket::sk" || all=1
+	done
+	for program in tcp_sent tcp_received; do
+		check_core "$1" "$program" "$TCP_FIELDS $TCP_BYTES" || all=1
+	done
 	return "$all"
 }
 

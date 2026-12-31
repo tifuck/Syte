@@ -2,9 +2,9 @@
 # Check a linked exec-sensor object (P0.2.11) against what the loader in
 # crates/sensor-linux/src/exec/sensor.rs needs, without loading it: a
 # 64-bit little-endian relocatable BPF ELF; the programs sched_process_exec,
-# sched_process_fork, sched_process_exit and inet_sock_set_state in their
-# sections; the maps EXEC_RECORDS, EXEC_RECORD_DROPS, LIFECYCLE_COUNTS,
-# CONNECT_COUNTS, FLOW_EVENTS, FLOW_COUNTS, FLOW_STATE and EXEC_SCRATCH with
+# sched_process_fork, sched_process_exit, inet_sock_set_state and optional
+# TCP programs in their sections; the maps EXEC_RECORDS, EXEC_RECORD_DROPS,
+# LIFECYCLE_COUNTS, CONNECT_COUNTS, FLOW_*, TCP_* and EXEC_SCRATCH with
 # their types; the license; BTF; and CO-RE relocation records in .BTF.ext.
 # Which fields each program relocates is ebpf-build.sh's listing check.
 #
@@ -24,10 +24,16 @@ readelf=${READELF:-readelf}
 PROGRAMS="sched_process_exec:tracepoint
 sched_process_fork:raw_tp/sched_process_fork
 sched_process_exit:tracepoint/sched/sched_process_exit
-inet_sock_set_state:raw_tp/inet_sock_set_state"
+inet_sock_set_state:raw_tp/inet_sock_set_state
+tcp_state:raw_tp
+tcp_listen_ok:fexit/inet_listen
+tcp_accept_ok:fexit/inet_accept
+tcp_sent:fexit/tcp_sendmsg
+tcp_received:fexit/tcp_recvmsg"
 # The map name, type, key size and value size (- for any). aya's legacy map
 # definition: seven little-endian u32 (type, key size, value size, max
-# entries, flags, id, pinning). Types: 27 ring buffer, 6 per-CPU array, 9 LRU hash.
+# entries, flags, id, pinning). Types: 27 ring buffer, 6 per-CPU array,
+# 9 LRU hash, 1 hash, 2 array.
 MAPS="EXEC_RECORDS:27:0:0
 EXEC_RECORD_DROPS:6:4:8
 LIFECYCLE_COUNTS:6:4:8
@@ -35,6 +41,12 @@ CONNECT_COUNTS:6:4:8
 FLOW_EVENTS:27:0:0
 FLOW_COUNTS:6:4:8
 FLOW_STATE:9:8:72
+TCP_POLICY:2:4:4
+TCP_SERIAL:6:4:8
+TCP_STATE:1:8:128
+TCP_SAMPLE:6:4:8
+TCP_EVENTS:27:0:0
+TCP_COUNTS:6:4:8
 EXEC_SCRATCH:6:4:-"
 LICENSE='Dual MIT/GPL'
 
@@ -116,7 +128,11 @@ for map in $MAPS; do
 		fail "map $name: type ${1-?} key ${2-?} value ${3-?}, expected $type $key $value"
 	fi
 	case $name in
-	FLOW_EVENTS) max=1048576 flags=0 ;;
+	FLOW_EVENTS | TCP_EVENTS) max=1048576 flags=0 ;;
+	TCP_POLICY | TCP_SERIAL) max=1 flags=0 ;;
+	TCP_SAMPLE) max=256 flags=0 ;;
+	TCP_COUNTS) max=9 flags=0 ;;
+	TCP_STATE) max=16384 flags=17 ;; # WRONLY and NO_PREALLOC
 	FLOW_COUNTS) max=3 flags=0 ;;
 	FLOW_STATE) max=16384 flags=16 ;; # BPF_F_WRONLY: no userspace reads
 	*) continue ;;

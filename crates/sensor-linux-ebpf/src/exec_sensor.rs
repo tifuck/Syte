@@ -918,6 +918,10 @@ mod program {
         }
     }
 
+    mod tcp {
+        include!("tcp_sensor.rs");
+    }
+
     #[panic_handler]
     fn panic(_info: &core::panic::PanicInfo) -> ! {
         loop {}
