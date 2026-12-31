@@ -21,12 +21,26 @@
 #log_level = "info"
 # These monitors do not block activity. Authorized readers can see network
 # endpoints, DNS names, home paths and file metadata. Restart even to opt out.
-# Observe local and remote UDP endpoints and payload lengths, not the
-# sending process. Header-only unless DNS questions are enabled. Restart.
+# Observe local and remote UDP endpoints and lengths. Packet observations
+# alone do not identify a process. Header-only unless DNS is enabled. Restart.
 #udp_monitor = false
-# Read bounded outgoing UDP/53 payloads for DNS question names, which can
-# reveal browsing history. Requires udp_monitor = true. Restart.
+# Parse bounded UDP/53 questions and, with network_monitor, matching answers.
+# Names can reveal browsing history. No encrypted DNS or payload storage.
+# The network view drops names after at most five minutes and expires
+# answers by TTL. Requires udp_monitor = true. Restart.
 #dns_queries = false
+# Observe TCP socket activity and, with udp_monitor, UDP operations. Readers
+# can see peers, times and available process identities. Missing outcomes
+# and owners stay unknown. No payload storage. Restart.
+#network_monitor = false
+# Measure socket traffic by peer and, when verified, application. Counts
+# can reveal usage patterns and are not wire totals. Requires
+# network_monitor = true. Restart.
+#network_accounting = false
+# Audit live network evidence without blocking. Alerts may retain process
+# and peer details even with network history off. Does not enable accounting,
+# UDP or DNS. Requires network_monitor = true. Restart.
+#network_detection = false
 # Read eligible files directly in watched Downloads directories after a
 # write closes or a file moves in. Contents may be private. Restart.
 #scan_downloads = false
@@ -49,6 +63,11 @@
 # roll back. agent:store-capped signals reclamation, not every refusal.
 # Check delivery and losses in "syte-ctl status". Restart.
 #max_bytes = 268435456
+# Keep local socket history in milliseconds (0 to 604800000, seven days).
+# Zero disables disk history. Nonzero requires agent.network_monitor = true.
+# Records can include peers, process identities and enabled traffic counts,
+# not DNS names or payloads. Capacity limits can shorten history. Restart.
+#network_history_ms = 0
 
 [pipeline]
 # Most events waiting between the sensors and the engine (1024 to 262144).

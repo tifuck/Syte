@@ -886,7 +886,7 @@ release_store_backup() {
 # parse TOML here. Require unindented known headers even in [updates].
 # After a possible multi-line string opener there, a later [response] or
 # [agent] could be string content; do not trust it to authorize settings.
-default_config=b9e0b329c45e066bec6db87cb8fdaf0e4892c4d2525a5f4439331b959d1f11ee
+default_config=622fe4a6c9f4d27cca6ea4e3817980d165fa66e9d2a04e9e365d60e9bd6213d3
 [ "$(hash "$config")" = "$default_config" ] || die 'unknown default configuration'
 if ! absent "$root/$config"; then
 	[ "$(stat -c %s "$root/$config")" -le 65536 ] || die 'configuration too large'
