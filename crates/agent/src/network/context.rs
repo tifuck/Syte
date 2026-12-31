@@ -230,6 +230,7 @@ mod tests {
                     local: None,
                     remote: Some(remote.parse().unwrap()),
                 },
+                peer_source: None,
                 process: None,
                 actor: NetActor::Unknown,
                 cgroup: None,

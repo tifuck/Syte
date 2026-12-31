@@ -78,6 +78,7 @@ fn fact(phase: NetPhase) -> NetworkFact {
             local: Some("192.0.2.1:40000".parse().unwrap()),
             remote: (!listen).then(|| "192.0.2.4:53".parse().unwrap()),
         },
+        peer_source: udp.then_some(syte_common::PeerSource::Message),
         process: Some(me()),
         actor: NetActor::Caller,
         cgroup: None,

@@ -221,6 +221,7 @@ fn fact(lifetime: u64, peer: &str) -> NetworkFact {
             local: Some("192.0.2.1:40000".parse().unwrap()),
             remote: Some(peer.parse().unwrap()),
         },
+        peer_source: None,
         process: Some(ProcessKey::new(42, 1)),
         actor: NetActor::Caller,
         cgroup: None,
