@@ -59,6 +59,11 @@ identity, timestamps, size and access before publication. Each source has
 its own one-second cooperative deadline; a stalled filesystem syscall cannot
 be interrupted by this check. Load away from event handling and locks.
 
+The agent loads `context` while `agent.network_monitor` is on, at start and
+after each accepted reload, and joins it to pages as they are read. Its
+approval is the opt-in. A replaced, revoked or expired snapshot also revokes
+pages that still wait for a slow client.
+
 ## Worker lifecycle
 
 Keep one `NetworkSources::default()` per worker. `Scope::default()` disables

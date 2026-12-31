@@ -76,6 +76,14 @@
 //! that cannot start raises `agent:sensor-failed` and leaves the rest
 //! running. Test-hook builds never register it: their sensors are mocks.
 //!
+//! # Network monitoring
+//!
+//! Only with `agent.network_monitor`, the agent starts the network worker
+//! and its feed (`network` module) before the sensors, and the process
+//! sensor attaches its optional socket hooks. `agent.udp_monitor`,
+//! `agent.dns_queries` and `agent.network_accounting` widen it. Without the
+//! first opt-in there is no thread, channel, hook or counter for it.
+//!
 //! # Namespaces and capabilities
 //!
 //! Before it registers sensors, the agent probes whether it runs in the
@@ -104,8 +112,9 @@ use std::sync::Arc;
 
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
-use syte_common::{CONFIG_PATH, Config, EventStamper, LogLevel, RuleHealth, StoreConfig};
+use syte_common::{BootId, CONFIG_PATH, Config, EventStamper, LogLevel, RuleHealth, StoreConfig};
 use syte_engine::alert::AgentAlert;
+use syte_sensor_linux::exec::NetworkOptions;
 use syte_trusted_files::config_file::{self, LoadError, Origin};
 
 use crate::alerts::{
@@ -120,13 +129,14 @@ use crate::control::tap::{EventTap, Hub};
 use crate::control::{Limits, SUBSCRIBERS_MAX_BYTES, access};
 use crate::identity;
 use crate::logger;
+use crate::network::{Feed, Hooks, Inputs, Network, Sources, Tap};
 use crate::pipeline::{Pipeline, PipelineStats, SHUTDOWN_DEADLINE};
 use crate::policy::{self, Desk};
 use crate::probe;
 use crate::probe::features::FANOTIFY_CAPABILITY;
 use crate::reload::{self, ConfigState, Outcome, Requests};
 use crate::rules;
-use crate::sensors;
+use crate::sensors::{self, SocketTap};
 use crate::service::notify::Notifier;
 use crate::service::watchdog::{self, Watch, Watchdog};
 use crate::stage::lineage::Lineage;
@@ -259,7 +269,8 @@ fn start_alerts(state_dir: &Path, store: &StoreConfig) -> Option<(AlertService, 
     }
 }
 
-/// Observe, tap and evaluate in either mode. Only the output changes.
+/// [`tapped_consumer`] without socket evidence.
+#[cfg(test)]
 pub(crate) fn live_consumer(
     path: Option<AlertPath>,
     hub: &Arc<Hub>,
@@ -267,11 +278,54 @@ pub(crate) fn live_consumer(
     state: &Arc<ConfigState>,
     scans: Arc<Inbox>,
 ) -> (Box<dyn Consumer>, Option<Arc<LocalActivity>>) {
+    tapped_consumer(path, hub, lineage, state, scans, None)
+}
+
+/// Observe, tap and evaluate in either mode. Only the output changes.
+fn tapped_consumer(
+    path: Option<AlertPath>,
+    hub: &Arc<Hub>,
+    lineage: Lineage,
+    state: &Arc<ConfigState>,
+    scans: Arc<Inbox>,
+    sockets: Option<Tap>,
+) -> (Box<dyn Consumer>, Option<Arc<LocalActivity>>) {
     let (rules, local) = LiveRules::new(Arc::clone(state), path, scans);
-    let consumer = Observed::new(rules)
+    let mut consumer = Observed::new(rules)
         .with_lineage(lineage)
         .with(Box::new(EventTap::new(Arc::clone(hub))));
+    if let Some(tap) = sockets {
+        consumer = consumer.with(Box::new(tap));
+    }
     (Box::new(consumer), local)
+}
+
+/// The one place the network worker gets its history and detection consumers.
+/// Without them those opt-ins report `store_incomplete` and `no_detector`.
+fn network_hooks() -> Hooks {
+    Hooks::default()
+}
+
+/// The network worker and its channels, only with `agent.network_monitor`.
+/// They must exist before the sensor and the consumer that write to them.
+fn start_network(
+    config: &Config,
+    boot_id: BootId,
+) -> Option<(Network, crate::network::Worker, Inputs, SocketTap, Tap)> {
+    let agent = config.agent();
+    if !agent.network_monitor {
+        return None;
+    }
+    let (network, worker) = Network::start(boot_id, config, network_hooks())
+        .map_err(|e| log::error!("network monitoring unavailable: {e}"))
+        .ok()?;
+    let (inputs, facts, tap) = Inputs::new();
+    let options = NetworkOptions {
+        udp: agent.udp_monitor,
+        accounting: agent.network_accounting,
+        events: true,
+    };
+    Some((network, worker, inputs, (options, facts), tap))
 }
 
 /// The file sensor with its counters and health path; none in test-hook
@@ -570,6 +624,7 @@ impl Reloader<'_> {
     fn apply(
         &self,
         hub: &Hub,
+        feed: Option<&Feed>,
         notifier: &Notifier,
         status: &str,
         stats: &PipelineStats,
@@ -580,7 +635,15 @@ impl Reloader<'_> {
         notifier.reloading(&format!("{status}; reloading the configuration"));
         let path = &self.options.config;
         let loaded = config_file::load(path, self.options.explicit_config);
+        // An opt-out in a valid file must not wait for, or depend on, the
+        // rules that come with it.
+        let file = feed.and(loaded.as_ref().ok()).map(|(file, _)| file.clone());
         let load_rules = |config: &Config, running: &rules::Rules| {
+            if let (Some(feed), Some(file)) = (feed, &file)
+                && feed.restrict(file)
+            {
+                log::info!("network collection narrowed; opting in again needs a restart");
+            }
             rules::load(config, Some(running), Path::new(access::PASSWD_FILE))
         };
         let outcome = reload::reload(self.state, path, loaded, load_rules, |config| {
@@ -597,6 +660,9 @@ impl Reloader<'_> {
         }
         if matches!(outcome, Outcome::Reloaded { .. }) && self.state.rules().has_skipped_local() {
             stats.raise_health(AgentAlert::LocalRulesSkipped);
+        }
+        if let (Outcome::Reloaded { .. }, Some(feed)) = (&outcome, feed) {
+            feed.refresh();
         }
         let text = match outcome {
             Outcome::Reloaded { .. } => format!("{status}; configuration reloaded"),
@@ -669,6 +735,12 @@ fn run_pipeline(
         euid == 0,
     );
     let namespaces = &host.namespaces;
+    let (network, sockets, tap) = match start_network(config, boot_id) {
+        Some((network, worker, inputs, sockets, tap)) => {
+            (Some((network, worker, inputs)), Some(sockets), Some(tap))
+        }
+        None => (None, None, None),
+    };
     // The sensors of this build (`sensors` module): the process sensor
     // when its program is embedded and the host can run it.
     let sensors::Registered {
@@ -677,7 +749,7 @@ fn run_pipeline(
         exec,
         health: sensor_health,
         requires,
-    } = sensors::registered(&host);
+    } = sensors::registered(&host, sockets);
     let mut requires = requires.to_vec();
     let file_health =
         file_sensor(host.namespaces.is_initial()).map(|(sensor, counters, health)| {
@@ -691,7 +763,7 @@ fn run_pipeline(
     let watch_homes = agent.scan_downloads || agent.watch_user_persistence;
     let real = !cfg!(any(test, feature = "test-hooks"));
     let monitor_host = real
-        && (watch_homes || agent.udp_monitor)
+        && (watch_homes || agent.udp_monitor || agent.network_monitor)
         && root_host(
             rustix::process::getuid().as_raw(),
             euid,
@@ -715,7 +787,28 @@ fn run_pipeline(
     let lineage = Lineage::new(sensor_health.seed.clone()).with_view(Arc::clone(&hub), boot_id);
     let tree_counters = lineage.stats();
     let scans = Arc::new(Inbox::default());
-    let (consumer, local) = live_consumer(path, &hub, lineage, reloader.state, Arc::clone(&scans));
+    // Answers and callers need both opt-ins; questions alone need only one.
+    let udp = (real && agent.udp_monitor).then(|| {
+        Arc::new(if network.is_some() && agent.dns_queries {
+            datagrams::Datagrams::with_dns_answers()
+        } else {
+            datagrams::Datagrams::default()
+        })
+    });
+    let feed = network.and_then(|(network, worker, inputs)| {
+        let sources = Sources {
+            exec: exec.clone(),
+            datagrams: udp.clone(),
+            host: monitor_host,
+            proc_root: proc_root.clone(),
+        };
+        // The dropped channel also stops the sensor's socket hooks.
+        Feed::start(network, worker, inputs, sources)
+            .map_err(|e| log::error!("network monitoring unavailable: {e}"))
+            .ok()
+    });
+    let scans_inbox = Arc::clone(&scans);
+    let (consumer, local) = tapped_consumer(path, &hub, lineage, reloader.state, scans_inbox, tap);
     let alert_stats = alerts
         .as_ref()
         .map(AlertService::stats)
@@ -738,13 +831,19 @@ fn run_pipeline(
             if let Some(socket) = socket {
                 socket.remove();
             }
+            let deadline = Instant::now() + SHUTDOWN_DEADLINE;
+            if let Some(feed) = feed {
+                feed.shutdown(deadline);
+            }
             if let Some(alerts) = alerts {
-                alerts.shutdown(Instant::now() + SHUTDOWN_DEADLINE);
+                alerts.shutdown(deadline);
             }
             return EXIT_STARTUP;
         }
     };
-    let udp = (real && agent.udp_monitor).then(Arc::<datagrams::Datagrams>::default);
+    if let Some(counters) = feed.as_ref().and_then(Feed::counters) {
+        pipeline.add_counters(counters);
+    }
     let udp_worker = udp.as_ref().and_then(|stats| {
         pipeline.add_counters(stats.clone());
         if !monitor_host
@@ -904,11 +1003,11 @@ fn run_pipeline(
         .unzip();
     let control = socket.and_then(|socket| {
         let path = socket.path().to_path_buf();
-        ControlServer::start_with_manual(
+        ControlServer::start_with_workers(
             socket,
             Arc::clone(&hub),
             alert_client,
-            manual,
+            (manual, feed.as_ref().map(Feed::network)),
             status,
             limits,
             euid,
@@ -988,7 +1087,7 @@ fn run_pipeline(
             }
             continue;
         }
-        let apply = || reloader.apply(&hub, notifier, &running, &stats);
+        let apply = || reloader.apply(&hub, feed.as_ref(), notifier, &running, &stats);
         let answer = if let Some((ticket, request)) = change {
             let result = policy::execute(
                 request,
@@ -1046,6 +1145,8 @@ fn run_pipeline(
     let manual_finished = manual_thread.is_none_or(|thread| thread.shutdown(others));
     let observer_finished = observer_thread.is_none_or(|thread| thread.shutdown(others));
     let udp_finished = udp_worker.is_none_or(|worker| worker.shutdown(others));
+    // After its sources and readers, before the store its history goes to.
+    let network_finished = feed.is_none_or(|feed| feed.shutdown(others));
     // Last: the consumer's queued alert writes are stored before it ends.
     let alerts_finished = alerts.is_none_or(|alerts| alerts.shutdown(deadline));
     if let Some(activity) = local {
@@ -1073,6 +1174,7 @@ fn run_pipeline(
         && observer_finished
         && scanner_finished
         && udp_finished
+        && network_finished
         && alerts_finished
     {
         EXIT_OK
@@ -1330,6 +1432,142 @@ mod tests {
             queued_exits(store, [2, 17, 33, 40], 4);
             queued_exits(store, [2, 16, 32, 40], 2);
         }
+    }
+
+    #[test]
+    fn socket_monitoring_starts_nothing_without_its_own_opt_in() {
+        let boot = BootId::from_bytes([1; 16]);
+        for text in ["", "agent.udp_monitor = true\nagent.dns_queries = true"] {
+            assert!(start_network(&Config::from_toml_str(text).unwrap(), boot).is_none());
+        }
+        for (udp, accounting) in [(false, false), (true, false), (false, true)] {
+            let text = format!(
+                "[agent]\nnetwork_monitor = true\nudp_monitor = {udp}\nnetwork_accounting = {accounting}"
+            );
+            let config = Config::from_toml_str(&text).unwrap();
+            let (.., worker, _inputs, (options, _facts), _tap) =
+                start_network(&config, boot).unwrap();
+            assert_eq!((options.udp, options.accounting), (udp, accounting));
+            assert!(options.events);
+            assert!(worker.shutdown(Instant::now() + crate::test_support::WAIT));
+        }
+    }
+
+    #[test]
+    fn a_valid_opt_out_narrows_even_when_the_rules_are_refused() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        use sha2::Digest;
+        use syte_common::{HostId, Sha256};
+
+        use crate::stage::CountingConsumer;
+        use crate::test_support::{TempDir, WAIT};
+
+        let tmp = TempDir::new("daemon-narrow");
+        let put = |name: &str, text: &str| {
+            let path = tmp.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let rule = "format: 1\nid: LNX-EXEC-0001\ntitle: T\ndescription: D\n\
+                    false_positives: [none known]\nseverity: low\nconfidence: low\n\
+                    event: process.exec\n";
+        let mut manifest = String::from(
+            "#pack-manifest 1\n#pack: default\n#version: 1\n#min_agent: 0.0.0\n\
+             #created: 2026-12-13\n#format_behavior: 1\n#format_yara: 1\n\n",
+        );
+        for (name, text) in [
+            ("behavior/execution/LNX-EXEC-0001.yaml", rule),
+            ("yara/check.yar", "rule demo { condition: false }"),
+        ] {
+            put(&format!("pack/{name}"), text);
+            let digest = Sha256::from_bytes(sha2::Sha256::digest(text.as_bytes()).into());
+            manifest.push_str(&format!("{digest} {} {name}\n", text.len()));
+        }
+        put("pack/pack.manifest", &manifest);
+        for dir in [
+            "",
+            "pack",
+            "pack/behavior",
+            "pack/behavior/execution",
+            "pack/yara",
+        ] {
+            let mode = fs::Permissions::from_mode(0o700);
+            fs::set_permissions(tmp.path().join(dir), mode).unwrap();
+        }
+        let write = |agent: &str| {
+            let rules = format!(
+                "[agent]\n{agent}\n[rules]\npackaged_dir = {:?}\nlocal_dir = {:?}\n",
+                tmp.path().join("pack"),
+                tmp.path().join("local")
+            );
+            put("agent.toml", &rules);
+        };
+        write("network_monitor = true\nudp_monitor = true");
+        let options = Options {
+            config: tmp.path().join("agent.toml"),
+            explicit_config: true,
+            check_config: false,
+            version: false,
+        };
+        let (config, origin) = config_file::load(&options.config, true).unwrap();
+        let rules = rules::load(&config, None, Path::new(access::PASSWD_FILE)).unwrap();
+        assert!(rules.pack().is_some());
+        let boot = BootId::from_bytes([1; 16]);
+        let (network, worker, inputs, _sockets, _tap) = start_network(&config, boot).unwrap();
+        let sources = Sources {
+            exec: Some(Arc::default()),
+            datagrams: None,
+            host: true,
+            proc_root: "/proc".into(),
+        };
+        let exec = sources.exec.clone().unwrap();
+        let feed = Feed::start(network.clone(), worker, inputs, sources).unwrap();
+        let state = Arc::new(ConfigState::new(config, origin, rules));
+        let reloader = Reloader {
+            options: &options,
+            state: &state,
+            requests: &Requests::default(),
+        };
+        let hub = Hub::new(1 << 20, SUBSCRIBERS_MAX_BYTES).unwrap();
+        let pipeline = Pipeline::start(
+            16,
+            vec![],
+            EventStamper::new(boot, HostId::from_bytes([2; 16])),
+            Box::new(CountingConsumer::new()),
+            Box::new(|| {}),
+        )
+        .unwrap();
+        let reload = || {
+            let notifier = Notifier::new(None);
+            reloader.apply(&hub, Some(&feed), &notifier, "test", &pipeline.stats())
+        };
+        let udp = || network.page(Default::default()).unwrap().coverage.udp;
+        assert!(udp());
+
+        // Nothing narrows on a file the agent does not accept as valid.
+        write("udp_monitor = maybe");
+        assert!(matches!(reload(), Outcome::Refused(_)));
+        assert!(udp() && !exec.udp().revoked);
+
+        write("network_monitor = true");
+        put("pack/pack.manifest", "#pack-manifest 1\n");
+        assert!(matches!(reload(), Outcome::Refused(_)));
+        assert!(state.current().agent().udp_monitor);
+        assert!(!udp() && exec.udp().revoked);
+
+        put("pack/pack.manifest", &manifest);
+        write("network_monitor = true\nudp_monitor = true");
+        assert!(matches!(reload(), Outcome::Reloaded { .. }));
+        assert!(!udp(), "opting in again needs a restart");
+        write("");
+        assert!(matches!(reload(), Outcome::Reloaded { .. }));
+        assert!(exec.tcp_status().revoked);
+        assert!(!network.page(Default::default()).unwrap().coverage.enabled);
+        assert!(feed.shutdown(Instant::now() + WAIT));
+        assert!(pipeline.shutdown(Instant::now() + WAIT).is_clean());
     }
 
     fn parse(args: &[&str]) -> Result<Options, String> {

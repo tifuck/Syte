@@ -34,7 +34,17 @@
 //!    and a reload applies all of its changes or none.
 //!
 //! Sensors, the queue, the consumer and the control thread keep running
-//! throughout: a reload touches none of them.
+//! throughout: a reload touches none of them, with one exception.
+//!
+//! # Network opt-outs
+//!
+//! With `agent.network_monitor` running, a file that passes step 2 narrows
+//! network collection at once, before its rules are read: readers, queued
+//! evidence, names and history lose access and the sensors are revoked
+//! (`daemon`, `network::Feed::restrict`). This is the only effect that
+//! stays when step 4 then refuses the reload: a user's opt-out must not
+//! depend on a rule file. The running configuration still shows the startup
+//! values, `network.list` the effective ones. Opting in needs a restart.
 //!
 //! # A removed file
 //!

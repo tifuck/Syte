@@ -784,6 +784,36 @@ PID 1's network namespace. `sensor.home.*` is absent when both home options are
 off. UDP monitoring supplies both `network.udp.*` and `network.dns.*`.
 Missing counters are unknown, not zeros.
 
+## Network monitoring
+
+`agent.network_monitor = true` adds the socket sources behind
+`network.list`. It starts two threads: `network-feed` joins the sources and
+`network` keeps the current records and traffic windows (`network` module).
+`network.list` has a check for each source with the age of its last admitted
+record. `live` means attached and no loss counted, not complete.
+
+- **TCP** needs the process sensor. Listen, accept and close also become
+  ordinary events, so rules can see them. `net.connect` is unchanged and is
+  still sent once.
+- **UDP** needs `udp_monitor` and the host namespaces listed above, but not
+  a working packet capture. The packet worker needs its own address checks
+  and only it supplies DNS names.
+- **Links.** A record cites its event only when both came from the same
+  kernel record: listen, accept and close, never an attempt. It names the
+  caller's executable only if that file was known before the operation and
+  `/proc` still shows it afterwards. Short-lived processes often have none.
+- **DNS callers** also need `network_accounting`, an explicit peer and local
+  address on the send, and proof that no send was missed. That proof takes
+  steady UDP traffic, so most questions have no requester.
+- **Opting out** in a valid `agent.toml` takes effect on reload, even if its
+  rules are refused. Accounting hooks stay attached until the restart, with
+  their counts dropped on arrival. Opting in needs a restart.
+- **Peer context** is read from [approved local files](NETWORK-SOURCES.md)
+  at start and on every accepted reload, for display only.
+
+`ctl status` adds six `network.socket.*` totals: attached TCP state hook and
+UDP hooks, records delivered, and those lost in the kernel, missed or refused.
+
 ## Process lineage (P1.3.4)
 
 The consumer updates one in-memory tree from each stamped event before

@@ -188,6 +188,13 @@ impl Datagrams {
         self.active.store(1, Ordering::Release);
     }
 
+    /// A verified capture window for answers, without a socket.
+    #[cfg(test)]
+    pub(crate) fn activate_dns(&self, netns: u64) {
+        self.state().dns.reset(Some(netns), 1);
+        self.active.store(1, Ordering::Release);
+    }
+
     #[cfg(test)]
     fn recent(&self) -> Vec<UdpObservation> {
         let mut state = self.state();
@@ -359,13 +366,6 @@ impl Datagrams {
 }
 
 // The live network worker, not an observations client, owns this stream.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "crate-local integration hooks for the optional network worker"
-    )
-)]
 impl Datagrams {
     /// Stamp legacy observations atomically, including active empty samples.
     /// Do not retain or serve a cached copy after legacy_epoch() changes.
@@ -428,6 +428,22 @@ impl Datagrams {
 
     pub(crate) fn dns_epoch(&self) -> Option<u64> {
         self.state().dns.epoch()
+    }
+
+    /// Questions and answers lost, refused or left without a unique match.
+    pub(crate) fn dns_losses(&self) -> u64 {
+        let state = self.state();
+        let c = &state.dns.counts;
+        [
+            c.unsupported,
+            c.unmatched,
+            c.ambiguous,
+            c.expired,
+            c.dropped,
+            c.gaps,
+        ]
+        .into_iter()
+        .fold(0, u64::saturating_add)
     }
 
     /// Single consumer. Pass the CLOCK_BOOTTIME watermark through which all
