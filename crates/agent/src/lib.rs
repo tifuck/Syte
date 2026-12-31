@@ -46,6 +46,7 @@ pub mod control;
 pub mod daemon;
 pub mod identity;
 pub mod logger;
+pub mod network_sources;
 pub mod pipeline;
 pub mod policy;
 pub mod probe;
