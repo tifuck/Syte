@@ -1,0 +1,44 @@
+.net-evidence { align-content: start; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.net-evidence .net-line, .net-evidence .net-app header {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.net-evidence .net-line h2, .net-evidence .net-app h3 { margin-right: auto; }
+.net-evidence .net-line input { flex: 1 1 180px; }
+.net-evidence [aria-pressed="true"] { background-color: var(--picked); }
+.net-evidence .net-results { padding: 0 var(--gap); font-size: 13px; }
+.net-evidence .net-results > p, .net-evidence .net-results > small { display: block; padding-block: 12px; }
+.net-evidence .net-results > details > summary { font-size: 14px; }
+.net-evidence .net-results > details > :not(summary), .net-evidence .net-app section,
+.net-evidence .net-name > *, .net-evidence .net-scope p { margin-bottom: 8px; }
+.net-evidence .shell-link, .net-evidence button + button { margin-right: 4px; }
+.net-evidence .net-name, .net-evidence .net-app { border-top: 1px solid var(--line); padding: var(--gap) 0 6px; }
+.net-evidence .net-name strong { display: block; font-size: 14px; }
+.net-evidence .net-app header { margin-bottom: 6px; }
+.net-evidence .net-app > p { font-size: 15px; }
+.net-evidence .net-app section { padding: 8px 0; }
+.net-evidence .net-plot { margin: 12px 0; }
+.net-evidence .net-band {
+  display: grid;
+  grid-template-columns: minmax(0, .8fr) minmax(0, 1fr) minmax(0, 1fr);
+  align-items: center;
+  column-gap: 24px;
+  padding: 6px 0;
+  border-top: 1px solid var(--line2);
+}
+.net-evidence meter { width: 100%; height: 10px; display: block; }
+.net-evidence meter::-webkit-meter-bar { border: none; background: var(--line); }
+.net-evidence .net-sent meter::-webkit-meter-optimum-value { background: var(--text); }
+.net-evidence .net-received meter::-webkit-meter-optimum-value { background: #a6ceff; }
+.net-evidence .net-received { color: #a6ceff; }
+.net-evidence > button { justify-self: start; }
+@media (max-width: 760px) {
+  .net-evidence .net-band { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; }
+  .net-evidence .net-band small { grid-column: 1 / -1; }
+  .net-evidence .net-line select { flex: 1 1 120px; }
+  .net-evidence .net-line button { flex: auto; }
+  .net-evidence h2 { flex-basis: 100%; }
+  .net-switch { font-size: 13px; padding-inline: 6px; }
+}

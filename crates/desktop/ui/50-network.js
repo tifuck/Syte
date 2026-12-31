@@ -120,16 +120,17 @@ const observationScreen = (() => {
     return `${prefix}${hundredths / 100n}${fraction ? '.' + fraction : ''} ${label}`;
   }
 
-  function byteSize(value) {
+  function byteSize(value, intervalNs) {
     if (value === undefined) return 'unknown';
-    const bytes = BigInt(value);
+    const bytes = BigInt(value) * (intervalNs ? 1000000000n : 1n);
     const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB'];
-    let scale = 1n, index = 0;
+    let scale = intervalNs ?? 1n, index = 0;
+    if (bytes > 0n && bytes * 100n < scale) return '<0.01 B/s';
     while (index < units.length - 1 && bytes >= scale * 1024n) {
       scale *= 1024n;
       index++;
     }
-    return scaled(bytes, scale, units[index]);
+    return scaled(bytes, scale, units[index] + (intervalNs ? '/s' : ''));
   }
 
   function elapsed(ns) {
@@ -177,7 +178,7 @@ const observationScreen = (() => {
     return item;
   }
 
-  function networkControls(ctx, sample) {
+  function networkControls(ctx, sample, datagrams) {
     const controls = el('div', 'obs-reports');
     const open = button('Recent activity', () => {
       if (ctx.signal.aborted) return;
@@ -223,7 +224,9 @@ const observationScreen = (() => {
       const losses = tcp ? ['missed', 'lost', 'invalid'] : ['dropped', 'invalid'];
       if (!tcp && Desktop.items(pipeline).some(row => row.name === 'network.udp.pauses')) losses.push('pauses');
       const counts = losses.map(name => [name, count((tcp ? 'sensor.process.tcp.' : 'network.udp.') + name)]);
-      const rows = tcp ? sample.tcp_flows : sample.udp_activity;
+      if (stale || ['inactive', 'paused'].includes(udp)) datagrams = undefined;
+      if (['disabled', 'paused'].includes(dns)) datagrams = datagrams?.map(({ query, ...packet }) => packet);
+      const rows = tcp ? sample.tcp_flows : datagrams;
       const summary = rows === undefined ? 'List not reported · activity unknown' :
         rows.length ? `${rows.length} shown · newest first` : 'No entries in this snapshot';
       report.replaceChildren(el('strong', '', `Last status · ${availability}`), el('div', '', summary));
@@ -260,12 +263,15 @@ const observationScreen = (() => {
       describe();
       note.textContent = tcp ? 'A close can be missed. The original connector may not own every byte. Per-socket counters at close are not wire totals.' :
         'UDP monitoring and DNS questions are opt-in. Local observations only; no process attribution, proof of delivery or response.';
-      const rows = tcp ? sample.tcp_flows : sample.udp_activity;
+      const rows = tcp ? sample.tcp_flows : datagrams;
       list.replaceChildren(...(rows ?? []).map(tcp ? flowRow : packetRow));
       panel.scrollTop = 0;
     }
 
-    const expiry = setTimeout(() => { if (panel.isConnected) describe(); }, Math.max(0, ctx.now + 60000 - Date.now()));
+    const expiry = setTimeout(() => {
+      datagrams = undefined;
+      if (panel.isConnected) show(tcp);
+    }, Math.max(0, ctx.now + 60000 - Date.now()));
     ctx.signal.addEventListener('abort', () => {
       clearTimeout(expiry);
       panel.closest('dialog')?.close();
@@ -547,6 +553,14 @@ const observationScreen = (() => {
   return screen => {
     const filters = { query: '', test: 'All', order: Object.keys(screen.orders)[0], group: false, open: false };
     Desktop.register(screen.route, async (root, ctx) => {
+      const network = screen.route === 'network';
+      if (network) {
+        const evidence = ctx.selected === 'evidence';
+        ctx.tools.append(button(evidence ? 'Socket holders' : 'Traffic & history', () => {
+          if (!ctx.signal.aborted) Desktop.go('network', evidence ? null : 'evidence');
+        }, 'net-switch'));
+        if (evidence) return networkEvidence.render(root, ctx, { key, byteSize, elapsed });
+      }
       const frame = el('div', `obs-view obs-${screen.route}`);
       const page = el('section', 'panel obs-page obs-message');
       const title = el('header');
@@ -560,7 +574,17 @@ const observationScreen = (() => {
         announce(loading.textContent);
         return;
       }
-      const sample = await Desktop.observations();
+      let sample, datagrams;
+      try {
+        ({ udp_activity: datagrams, ...sample } = await Desktop.observations());
+      } catch (error) {
+        if (ctx.signal.aborted) return;
+        if (!network) throw error;
+        loading.textContent = `${error.title}. ${error.message} Traffic and history use a separate read.`;
+        page.append(button('Retry', Desktop.refresh));
+        announce(loading.textContent);
+        return;
+      }
       if (ctx.signal.aborted) return;
       check(typeof sample?.boot_id === 'string' && decimal(sample.observed_ns) && decimal(sample.age_ns) &&
         typeof sample.stale === 'boolean' && typeof sample.incomplete === 'boolean' &&
@@ -615,7 +639,7 @@ const observationScreen = (() => {
         }
       };
       const { disclosure, state } = coverage(sample, screen, processes, rows, origin.stale());
-      const destination = screen.route === 'network' ? networkControls(ctx, sample) : null;
+      const destination = network ? networkControls(ctx, sample, datagrams) : null;
       if (!rows.length) {
         const message = state ? 'No records returned. Coverage is uncertain; refresh for another sample.' : screen.empty;
         if (destination) page.append(destination);

@@ -1,0 +1,216 @@
+// Test only: deterministic network.list replies, independent of the holder sample.
+document.addEventListener('DOMContentLoaded', () => {
+  'use strict';
+  const scenario = new URLSearchParams(location.search).get('case');
+  if (scenario !== 'obs-network') return;
+  const boot_id = '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0';
+  const earlier = '01234567-89ab-cdef-0123-456789abcdef';
+  const generation = '9007199254740993';
+  const now = 9007300000000000n;
+  const at = seconds => String(now - BigInt(seconds) * 1000000000n);
+  const wall = String(BigInt(Date.now()) * 1000000n);
+  const socket = { netns: '32', lifetime: '18446744073709551615' };
+  const process = { pid: 501, start_ns: '9007199254740993' };
+  const executable = '8:9007199254740994';
+  const connection = { protocol: 'tcp', local: '[2001:db8::1]:4321', remote: '[2001:db8::2]:443', direction: 'outbound' };
+  const udp = { protocol: 'udp', local: '192.0.2.1:4300', remote: '192.0.2.2:53', direction: 'outbound' };
+  const fact = { connection, socket, process, at: at(2), wall, phase: 'failed', actor: 'originator', errno: 111, started: at(4), cgroup: '7', ifindex: 5 };
+  const sent = { start: at(4), end: at(2), process, executable, socket, connection: udp, traffic: { source: 'syscall', sent: '4096' } };
+  const dns = { at: at(2), local: udp.local, remote: udp.remote, netns: socket.netns, question: 'example.com', qtype: 1, requester: process };
+  const context = { peer: '2001:db8::2', prefix: '2001:db8::', prefix_len: 32, source: 'Example local snapshot', generation,
+    country: 'Example', country_code: 'XX', asn: 64512, organization: '<Example> ASN', published: '1', expires: String(BigInt(wall) + 60000000000n) };
+  const page = {
+    boot_id, generation, wall, at: at(0), next_before: '9007199254740995',
+    records: [
+      { boot_id, seq: '53', fact, executable, event: { boot_id, event_id: '99' } },
+      { boot_id, seq: '52', fact: { at: at(4), wall, phase: 'attempt', actor: 'caller', socket, process, connection } },
+      { boot_id, seq: '51', fact: { at: at(5), wall, phase: 'listen', actor: 'caller', process, connection: { protocol: 'tcp', local: '[::]:443' } } },
+      { boot_id, seq: '50', fact: { at: at(6), wall, phase: 'accept', actor: 'caller', process, connection: { ...connection, direction: 'inbound' } } }
+    ],
+    traffic: [sent, { ...sent, connection: { ...udp, direction: 'inbound' }, traffic: { source: 'syscall', received: '1024' } },
+      { ...sent, start: at(20), end: at(16), traffic: { source: 'syscall', sent: '0', received: '2048' } },
+      { ...sent, start: at(16), end: at(12), traffic: { source: 'syscall', sent: '4096' } },
+      { start: at(6), end: at(1), socket, connection, traffic: { source: 'socket_counter', received: '18446744073709551615' } }],
+    dns: [dns, { ...dns, answer: '192.0.2.9', ttl_s: 30, expires: at(-28) }], context: [context],
+    coverage: { enabled: true, paused: false, udp: true, dns: true, detection: false, accounting: true, history_ms: 3600000,
+      checks: [{ name: 'network_monitor', state: 'degraded', reason: 'queue_loss', last_success_age_s: 9, required: false }] },
+    gaps: { cursor_lost: false, queue: '9007199254740998', ring: '0' }
+  };
+  const older = { ...page, records: [{ boot_id: earlier, seq: '99', executable, fact, event: { boot_id: earlier, event_id: '99' } }] };
+  delete older.next_before;
+  const bridge = window.webkit.messageHandlers.agent;
+  const post = bridge.postMessage;
+  let change, error, requests = 0, last;
+  const deliver = window.agentReply;
+  window.agentReply = reply => {
+    for (const row of reply.data ?? []) {
+      if (row?.body?.alert?.event_id === '5') row.body.alert.payload.evidence.events = [{ boot_id, event_id: '99' }];
+    }
+    deliver(reply);
+  };
+  bridge.postMessage = message => {
+    const { id, op, args } = JSON.parse(message);
+    if (op !== 'network.list') return post.call(bridge, message);
+    requests++;
+    last = args;
+    const data = JSON.parse(JSON.stringify(args.before ? older : page));
+    data.records = data.records.slice(0, args.limit ?? 64);
+    if (change) change(data);
+    window.agentReply({ id, ok: !error, error, data: error ? [] : [data] });
+  };
+
+  // Start on the holder list. Every mutation must replace the old result.
+  window.checkNetwork = async () => {
+    const q = selector => document.querySelector(selector);
+    const assert = (ok, why) => { if (!ok) throw new Error(why); };
+    const find = label => [...document.querySelectorAll('button')].find(b => b.textContent === label);
+    const click = label => {
+      const b = find(label);
+      assert(b && !b.hidden, `Missing ${label}`);
+      b.click();
+    };
+    const changeValue = (label, value) => {
+      const s = q(`select[aria-label="${label}"]`);
+      s.value = value;
+      s.dispatchEvent(new Event('change'));
+    };
+    const ready = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const has = s => q('.net-evidence').textContent.includes(s);
+    const clean = () => !has('example.com') && !has('192.0.2.') && !has('2001:db8') && !has(executable) && !q('.net-app');
+    const checkWidth = () => {
+      for (const node of [q('#topbar'), q('#main'), q('.net-evidence')]) assert(node.scrollWidth <= node.clientWidth + 1, `Overflow ${node.id || node.className}`);
+    };
+    assert(q('.obs-record') && requests === 0, 'Evidence read on the legacy screen');
+    click('Traffic & history');
+    await ready();
+    checkWidth();
+    assert(requests === 1 && has('Losses reported') && has('queue 9007199254740998') && has('ring 0') && has('traffic unknown') &&
+      has('Last successful check: 9 s ago') && has('3,600,000 ms'), 'Missing gaps, coverage or retention');
+    assert(q('.net-app').textContent.includes('Sent 8 KiB · Received 3 KiB') && has('Sent 2 KiB/s') && has('Received 512 B/s') &&
+      has('Sent 0 B/s') && has('Unattributed') && has('18446744073709551615') && has('Sent unknown') &&
+      document.querySelectorAll('.net-app').length === 2 && document.querySelectorAll('.net-band').length === 4, 'Invalid basis, totals or interval rates');
+    changeValue('Traffic window', '10');
+    assert(has('Sent 4 KiB · Received 1 KiB') && !has('Sent 0 B/s'), 'Incorrect interval filter');
+    changeValue('Direction', 'inbound');
+    assert(has('Sent unknown · Received 1 KiB') && !has('Unattributed'), 'Unknown became zero');
+    changeValue('Direction', '');
+    changeValue('Protocol', 'tcp');
+    assert(has('Unattributed') && !has(executable) && !has('View process'), 'Attributed a socket counter to an application');
+    changeValue('Protocol', '');
+    const input = q('.net-evidence input');
+    input.value = '501@9007199254740992';
+    input.dispatchEvent(new Event('input'));
+    assert(has('No matching evidence'), 'PID reuse');
+    input.value = executable;
+    input.dispatchEvent(new Event('input'));
+    assert(has(executable) && !has('Unattributed'), 'Application filter');
+    input.value = '';
+    input.dispatchEvent(new Event('input'));
+    click('DNS');
+    checkWidth();
+    assert(has('Question · A example.com') && has('Matched answer') && has('TTL 30 s') && has('Requester 501@9007199254740993'), 'Missing DNS evidence');
+    click('History');
+    q('.net-results details').open = true;
+    checkWidth();
+    assert(!has('example.com') && has('Errno 111') && has('Elapsed 2 s') && has('originator') && has('TCP Accepted') && has('TCP Listened') &&
+      has('ASN: 64512') && has('<Example> ASN') && !q('.net-results example') && has('2001:db8::/32') &&
+      has('Cited by TEST-5') && has('View process') && requests === 1, 'Missing outcomes, context or evidence links');
+    const detached = find('View process');
+    click('Older records');
+    await ready();
+    detached.click();
+    assert(last.before === page.next_before && has(earlier) && !has('View process') && !has('Open alert') && !has('Older records available') &&
+      document.activeElement.textContent === 'History', 'Opaque cursor, focus or earlier-run join');
+    click('Newest');
+    await ready();
+    assert(!last.before && has('Cited by TEST-5'), 'Newest failed');
+
+    for (const mutation of [
+      p => { p.next_before = '00'; }, p => { p.records[0].fact.actor = 'caller'; p.records[0].fact.phase = 'closed'; },
+      p => { p.records[0].fact.connection.remote = '[::]:80'; }, p => { p.records[0].seq = '52'; },
+      p => { p.coverage.accounting = false; }, p => { p.coverage.paused = true; }, p => { p.coverage.dns = false; },
+      p => { p.dns[0].question = '<bad>'; }, p => { p.dns[0].payload = 'extra'; }, p => { p.dns[1].expires = p.at; },
+      p => { p.dns[1].ttl_s = 1; }, p => { p.traffic[0].start = p.traffic[0].end; }, p => { p.traffic[0].traffic.sent = 1; },
+      p => { p.traffic.at(-1).process = process; }, p => { p.traffic = Array(65).fill(sent); }, p => { p.records = { items: [], truncated: true }; },
+      p => { p.context[0].expires = p.wall; }, p => { p.context[0].prefix = '2001:db8:1::'; }, p => { p.context[0].peer = '192.0.2.7'; }
+    ]) {
+      change = mutation;
+      const rejected = await Agent.network({}, { boot_id }).then(() => false, e => e.title === 'Invalid response');
+      assert(rejected, `Accepted malformed network reply: ${mutation}`);
+    }
+    change = null;
+    const before = requests;
+    for (const bad of [{ limit: 0 }, { limit: 65 }, { before: '01' }, { before: '1' }, { json: true }]) {
+      assert(await Agent.network(bad, { boot_id }).then(() => false, e => e.title === 'Invalid request'), 'Invalid arguments sent');
+    }
+    assert(before === requests, 'Unvalidated request crossed the bridge');
+    const empty = p => {
+      p.records = []; p.dns = []; p.traffic = [];
+      delete p.context;
+      delete p.next_before;
+    };
+    for (const [message, mutate] of [
+      ['History gap', p => { p.gaps.cursor_lost = true; }],
+      ['Network scope changed', p => { p.generation = '2'; }],
+      ['Invalid response', p => { p.records = page.records; }],
+      ['Invalid response', p => { p.next_before = page.next_before; }]
+    ]) {
+      change = mutate;
+      click('Older records');
+      await ready();
+      assert(has(message) && clean(), `Stale continuation: ${message}`);
+      change = null;
+      Desktop.go('network', 'evidence');
+      await ready();
+      click('History');
+    }
+    for (const [message, mutate, failed] of [
+      ['Monitoring off', p => { empty(p); Object.assign(p.coverage, { enabled: false, dns: false, udp: false, accounting: false, history_ms: 0 }); }],
+      ['Paused', p => { empty(p); p.coverage.paused = true; }],
+      ['Invalid response', p => { p.dns[1].expires = p.at; }],
+      ['Access denied', null, 'permission_denied'], ['Read unavailable', null, 'Agent refused the request or the data is unavailable'],
+      ['Incompatible response', null, 'Installed syte-ctl does not support this request'],
+      ['Incompatible response', null, 'unknown_request']
+    ]) {
+      click('DNS');
+      assert(has('example.com'), 'Missing initial DNS');
+      change = mutate;
+      error = failed;
+      click('Newest');
+      await ready();
+      assert(has(message) && clean(), `Stale fields: ${message}`);
+      change = error = null;
+      Desktop.go('network', 'evidence');
+      await ready();
+    }
+    change = p => {
+      p.coverage.history_ms = 0;
+      p.next_before = '50';
+      delete p.context;
+      p.traffic = [{ ...sent, start: at(202), traffic: { source: 'syscall', sent: '1' } }];
+    };
+    click('Newest');
+    await ready();
+    assert(has('Memory only') && has('Sent <0.01 B/s'), 'Rounded a nonzero rate to zero');
+    click('History');
+    assert(has('Peer country, ASN and organization unknown.') && !has('Example local snapshot'), 'Retained old address context');
+    change = p => { p.boot_id = earlier; };
+    assert(await Agent.network({}, { boot_id }).then(() => false, e => e.title === 'Stale snapshot'), 'New boot accepted');
+    change = null;
+    click('Newest');
+    await ready();
+    const clock = Date.now;
+    try {
+      Date.now = () => clock() + 29000;
+      click('DNS');
+      assert(has('Question') && !has('Matched answer'), 'Expired answer still visible');
+      Date.now = () => clock() + 60001;
+      click('History');
+      assert(clean() && has('Snapshot expired'), 'Stale view retained');
+    } finally { Date.now = clock; }
+    click('View sampled holders');
+    await ready();
+    assert(q('.obs-record') && !q('.net-evidence'), 'Lost legacy holders');
+    return true;
+  };
+});

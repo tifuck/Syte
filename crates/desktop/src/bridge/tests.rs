@@ -745,6 +745,145 @@ fn records_require_one_complete_bounded_descending_page() {
 }
 
 #[test]
+fn network_list_uses_the_network_cli_argv() {
+    let args = |args: Value| {
+        serde_json::from_value::<Operation>(json!({"op":"network.list","args":args}))
+            .unwrap()
+            .argv()
+            .unwrap()
+    };
+    assert_eq!(args(json!({})), ["network", "--limit", "64", "--json"]);
+    assert_eq!(
+        args(json!({"limit":1})),
+        ["network", "--limit", "1", "--json"]
+    );
+    let cursor = "18446744073709551615";
+    assert_eq!(
+        args(json!({"before":cursor,"limit":1})),
+        ["network", "--before", cursor, "--limit", "1", "--json"]
+    );
+}
+
+#[test]
+fn network_list_accepts_only_bounded_read_arguments() {
+    let args = |args: Value| {
+        serde_json::from_value::<Operation>(json!({"op":"network.list","args":args}))
+            .map_err(|_| INVALID)
+            .and_then(|request| request.argv())
+    };
+    for bad in [
+        json!({"before":null}),
+        json!({"before":1}),
+        json!({"before":"0"}),
+        json!({"before":"01"}),
+        json!({"before":"--json"}),
+        json!({"limit":0}),
+        json!({"limit":65}),
+        json!({"pause":true}),
+        json!({"protocol":"udp"}),
+    ] {
+        assert_eq!(args(bad), Err(INVALID));
+    }
+}
+
+fn network_page() -> Value {
+    json!({
+        "boot_id": BOOT, "generation":"2", "at":"20", "wall":"50", "next_before":"10",
+        "records":[{"boot_id":BOOT, "seq":"10", "fact":{
+            "at":"14", "wall":"44", "phase":"listen", "actor":"caller",
+            "process":{"pid":1,"start_ns":"3"}, "connection":{"protocol":"tcp","local":"[::]:443"}
+        }}],
+        "coverage":{"enabled":true,"paused":false,"udp":true,"dns":true,"accounting":true,
+                    "detection":false,"history_ms":0,"checks":[]},
+        "traffic":[{"start":"5","end":"15","process":{"pid":1,"start_ns":"3"},
+                    "connection":{"protocol":"udp","remote":"192.0.2.9:53"},
+                    "traffic":{"source":"syscall","sent":"18446744073709551615"}}],
+        "dns":[{"at":"18","local":"192.0.2.1:4567","remote":"192.0.2.9:53",
+                "question":"example.com","qtype":1,"netns":"7","answer":"192.0.2.2",
+                "ttl_s":1,"expires":"21"}],
+        "gaps":{"cursor_lost":false}
+    })
+}
+
+#[test]
+fn network_accepts_one_full_terminal_json_body_not_an_envelope() {
+    let op = Operation::Network(NetworkParams::default());
+    let mut page = network_page();
+    let label = "\u{061c}".repeat(syte_common::limits::NAME_MAX_BYTES / 2);
+    let context = json!({
+        "peer":"192.0.2.9", "prefix":"192.0.2.0", "prefix_len":24,
+        "source":label, "generation":"10", "published":"1", "expires":"51",
+        "country":label, "country_code":"XX", "asn":64496, "organization":label
+    });
+    let mut row = page["records"][0].clone();
+    row["fact"]["phase"] = json!("accept");
+    row["fact"]["connection"] =
+        json!({"protocol":"tcp", "direction":"inbound", "remote":"192.0.2.9:443"});
+    page["records"] = Value::Array(
+        (1..=64)
+            .rev()
+            .map(|seq| {
+                row["seq"] = json!(seq.to_string());
+                row.clone()
+            })
+            .collect(),
+    );
+    page["next_before"] = json!("1");
+    page["context"] = Value::Array(vec![context; 64]);
+    for key in ["traffic", "dns"] {
+        page[key] = Value::Array(vec![page[key][0].clone(); 64]);
+    }
+    // ctl terminal_json escapes unsafe characters and appends one LF.
+    let line = format!("{page}\n").replace('\u{061c}', "\\u061c");
+    assert!(line.len() < LINE_MAX_BYTES && line.len() < MAX_OUTPUT);
+    assert_eq!(
+        decode(&op, line.as_bytes()).unwrap(),
+        std::slice::from_ref(&page)
+    );
+    let envelope = json!({"v":1,"id":"1","type":"network","body":page});
+    assert_eq!(one(&op, &envelope), Err(PROTOCOL));
+}
+
+#[test]
+fn network_requires_one_exact_scoped_page_and_cursor_progress() {
+    let op = Operation::Network(NetworkParams {
+        before: Some(11),
+        limit: 1,
+    });
+    let page = network_page();
+    assert_eq!(one(&op, &page).unwrap(), std::slice::from_ref(&page));
+    assert_eq!(decode(&op, b""), Err(PROTOCOL));
+    assert_eq!(
+        decode(&op, format!("{page}\n{page}").as_bytes()),
+        Err(PROTOCOL)
+    );
+    for (field, value) in [
+        ("/coverage/paused", json!(true)),
+        ("/coverage/dns", json!(false)),
+        ("/coverage/accounting", json!(false)),
+        ("/dns/0/expires", json!("20")),
+        ("/traffic/0/traffic/source", json!("socket_counter")),
+        ("/records/0/fact/actor", json!("originator")),
+        ("/records/0/seq", json!("11")),
+        ("/next_before", json!("11")),
+        ("/gaps/cursor_lost", json!(true)),
+    ] {
+        let mut invalid = page.clone();
+        *invalid.pointer_mut(field).unwrap() = value;
+        assert_eq!(one(&op, &invalid), Err(PROTOCOL), "{field}");
+    }
+    let mut invalid = page.clone();
+    invalid["dns"][0]["payload"] = json!("unexpected");
+    assert_eq!(one(&op, &invalid), Err(PROTOCOL));
+    let mut oversized = page.clone();
+    let mut record = page["records"][0].clone();
+    record["seq"] = json!("9");
+    oversized["records"].as_array_mut().unwrap().push(record);
+    oversized["next_before"] = json!("9");
+    assert_eq!(one(&op, &oversized), Err(PROTOCOL));
+}
+
+#[test]
 fn observations_allow_only_the_fixed_sample_read() {
     let args = |args: Value| {
         serde_json::from_value::<Operation>(json!({"op":"observations","args":args}))

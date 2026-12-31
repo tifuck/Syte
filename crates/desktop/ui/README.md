@@ -40,6 +40,8 @@ aborts the previous `ctx.signal`. Treat inputs as read-only. Check
 remove timers/listeners on abort. Uncaught render errors become a retry view.
 Handle failures of individual optional reads locally so working regions remain
 usable. No background polling, command execution or mutations in screens.
+Network permits an explicit foreground-only **Follow traffic** read, one
+at a time, while the originating snapshot remains fresh.
 
 - `ctx.status`: validated status body. `Desktop.health(ctx.status)` shows
   the verdict and reasons from the bridge; absent `health_problems` means
@@ -142,6 +144,18 @@ usable. No background polling, command execution or mutations in screens.
   Rules shows `rule_health.ip_quality` separately from skipped local IOC
   files of all types. Missing counts mean not reported. The generation
   dates of loaded local IP lists are advisory, not an expiry policy.
+- `await Desktop.network(args, previous)` reads a bounded `NetworkPage`.
+  The `network.list` bridge operation runs `syte-ctl network` with
+  `--json`, not a subcommand. It receives one bare body. Keep protocol,
+  direction and process filters local: the CLI rejects them with `--json`.
+  Pass `{}` for newest, or `{before: previous.next_before}` with the
+  previous page's boot, generation, clock, scope, cursor and record keys.
+  `limit` is optional (1–64). A failed continuation never commits a prefix.
+  Validate scope independently of the sampled holder view. Use only the
+  current page, expire names and address context locally and clear on abort,
+  hidden document, errors, access loss or snapshot expiry. Empty and absent
+  fields differ. Measurements are deltas in the current-run traffic window,
+  not the raw counters in history. See [Traffic & history](../README.md#network--traffic--history).
 - `await Desktop.observations()` returns one validated sample body: arrays of
   `processes` and `sockets` (each socket has `connection` with `protocol`,
   `local` and optional `remote`), `gaps`, `socket_gaps`, `eligible`,

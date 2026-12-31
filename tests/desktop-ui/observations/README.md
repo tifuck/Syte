@@ -23,6 +23,48 @@ It throws on failure and changes filters. Repeat on both routes for `obs-key`,
 run `obs-reused`, `obs-tcp-states`, the recent activity, monitor coverage and
 destination cases below on Network. Reload for manual captures.
 
+## Traffic & history
+
+Test the native argument vector and decoder separately from the browser:
+
+```sh
+cargo test --offline --locked -p syte-desktop bridge::tests::network_
+```
+
+The IPC name is `network.list`. The CLI command is `syte-ctl network
+[--before <cursor>] --limit <1..64> --json`. Expect one bare NetworkPage
+line, not an envelope. The browser fixture replaces the bridge, so it
+cannot detect an incorrect CLI invocation. An older agent's `unknown_request`
+uses the generic refusal exit 1 (**Read unavailable**); an unsupported CLI
+command exits 2 (**Incompatible response**). Both should offer sampled holders.
+
+```sh
+out=$(mktemp -d)
+sh tests/desktop-ui/assemble.sh --network > "$out/network.html"
+```
+
+Use an offline browser with UTC and en-US. Open the file with
+`?case=obs-network`, wait for **Network** to show the sampled holders,
+then run `await window.checkNetwork()` on a fresh document at 1280×800,
+900×600 and 450×300. This supplement includes the older observation cases
+above. The new case checks interval rates, missing directions, zero bytes,
+exact large counts, unattributed counters, filters, earlier runs, opaque
+pagination, coverage, stale replies, DNS expiry, policy changes, disabled,
+paused, refused and unsupported reads. The local address context is synthetic,
+not a data source. No bridge request contacts a real CLI or agent.
+
+For the separate interaction check, reload and tab to **Traffic & history**.
+Press Enter. Check the paired bars and exact interval counts. Start **Follow
+traffic**, wait for the next five-second foreground read, then stop. Tab from
+Applications to History. Press Enter, tab to a record and expand with Enter.
+The failed record must link only to `TEST-5` via its cited event. On Older
+records there must be no current process or alert link. Check focus returns
+to History. Open DNS and follow **View requester**. In Settings use **Check
+network scope**. Only policy, gaps, check state, reason and age should appear,
+not the name. Check scroll reach, focus and wrapping, including after a
+resize, and watch for CSP errors or external requests. Installed WebKit,
+assistive technology and live opt-in behavior still need guest verification.
+
 ## Recent activity
 
 Run `window.checkObservations()` on Network for each case. At 450×300 and
