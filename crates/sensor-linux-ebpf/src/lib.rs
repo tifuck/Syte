@@ -9,11 +9,13 @@
 //! - [`exec`]: the production exec record (P1.3.1).
 //! - [`lifecycle`]: the fork and exit record (P1.3.2).
 //! - [`connect`]: the TCP connect record (P2.2.1).
+//! - [`udp`]: opt-in UDP socket operations, separate from packet samples.
 #![cfg_attr(not(test), no_std)]
 
 pub mod connect;
 pub mod exec;
 pub mod lifecycle;
+pub mod udp;
 
 use core::mem::{offset_of, size_of};
 

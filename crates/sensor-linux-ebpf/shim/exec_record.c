@@ -14,6 +14,7 @@
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_core_read.h>
+#include "udp.c"
 
 // Each struct is mirrored by the struct of the same name in
 // src/exec_sensor.rs (CamelCase, without the am_ prefix).

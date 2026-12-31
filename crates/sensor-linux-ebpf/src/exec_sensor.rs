@@ -48,6 +48,9 @@
 fn main() {}
 
 #[cfg(target_arch = "bpf")]
+mod udp_sensor;
+
+#[cfg(target_arch = "bpf")]
 mod program {
     use aya_ebpf::{
         EbpfContext,
