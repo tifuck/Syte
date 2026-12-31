@@ -116,6 +116,7 @@ fn processes_exclude_retained_exits_and_never_rebind_an_old_creator() {
     tree.observe(&exec(5, ProcessKey::new(3, 5), None, "same pid"));
     let rows: Vec<_> = tree.live_processes().collect();
     assert_eq!(rows.len(), 3);
+    assert!(tree.live_keys().eq(rows.iter().map(|row| row.key)));
     assert_eq!(rows[0].key, ProcessKey::new(3, 5));
     assert_eq!(rows[1].name.as_ref().unwrap().as_str(), Some("other"));
     assert_eq!(rows[2].key, child);
@@ -754,6 +755,65 @@ fn expiry_is_inclusive_batched_and_monotonic() {
     tree.observe(&exit(u64::MAX - 1, key(71)));
     tree.expire(MonoTime::from_nanos(u64::MAX));
     assert!(tree.get(key(71)).is_some());
+}
+
+fn connection(at: u64, actor: ProcessKey) -> Event {
+    event(
+        at,
+        actor,
+        EventPayload::NetConnect(syte_common::Connection {
+            protocol: syte_common::Protocol::Tcp,
+            direction: None,
+            local: None,
+            remote: Some("192.0.2.1:443".parse().unwrap()),
+        }),
+    )
+}
+
+#[test]
+fn a_key_only_connection_allows_a_strictly_later_seed_but_never_sees_its_image() {
+    let mut tree = ProcessTree::new(4, 64 * 1024);
+    let actor = key(3);
+    let handoff = MonoTime::from_nanos(30);
+    tree.observe(&connection(20, actor));
+    tree.observe(&connection(10, actor));
+    assert!(tree.get(actor).is_none());
+    for at in [19, 20] {
+        assert!(!tree.seed(
+            MonoTime::from_nanos(at),
+            actor,
+            snapshot(None, "old"),
+            image("old")
+        ));
+    }
+    assert!(tree.seed(handoff, actor, snapshot(None, "later"), image("later")));
+    let row = tree.live_processes().next().unwrap();
+    assert_eq!((row.key, row.observed_ns), (actor, handoff));
+    assert_eq!(row.name.unwrap().as_str(), Some("later"));
+    let before = MonoTime::from_nanos(20);
+    assert!(tree.get_at(actor, before).is_none());
+    let process = tree.get_at(actor, handoff).unwrap();
+    assert!(process.snapshot_at(before).is_none() && process.exec_at(before).is_none());
+    assert_eq!(process.exec_at(handoff), Some(&image("later")));
+    assert_eq!(tree.counters().seeds_rejected, 2);
+}
+
+#[test]
+fn bare_keys_preserve_live_precedence_after_expiry_and_count_toward_guard_overflow() {
+    let mut tree = ProcessTree::new(2, 64 * 1024);
+    let actor = key(2);
+    tree.observe(&connection(1, actor));
+    tree.observe(&exit(2, actor));
+    tree.expire(MonoTime::from_nanos(WINDOW_NS + 3));
+    tree.observe(&connection(WINDOW_NS + 4, actor));
+    assert!(tree.get(actor).is_none());
+    let handoff = MonoTime::from_nanos(WINDOW_NS + 5);
+    assert!(!tree.seed(handoff, actor, snapshot(None, "old"), image("old")));
+    tree.observe(&connection(3, key(3)));
+    assert_eq!(tree.counters().guard_overflow, 0);
+    tree.observe(&connection(3, key(4)));
+    assert_eq!(tree.counters().guard_overflow, 1);
+    assert!(!tree.seed(handoff, key(3), snapshot(None, "late"), image("late")));
 }
 
 #[test]

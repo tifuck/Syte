@@ -13,8 +13,9 @@
 //!   read blocked in the kernel, or a worker that died) can no longer be
 //!   published, so every later request is answered at once from the cache,
 //!   marked stale, and starts no second sample until that one ends.
-//! - Window: the whole published live list, which holds at most
-//!   [`OBSERVE_MAX_KEYS`] keys. When the longest answer (largest request
+//! - Window: up to [`OBSERVE_MAX_KEYS`] keys. A private key-only tail
+//!   lets successive samples rotate beyond the fixed `processes.list` page.
+//!   Every such sample is partial. When the longest answer (largest request
 //!   id and age) would not fit one response line, trim independent recent
 //!   network activity first. If still too large, keep the first processes
 //!   with their sockets, count one `limited` gap and start the next window
@@ -84,11 +85,14 @@ pub enum Ticket {
     Late,
 }
 
+/// First key to offer next, scoped to the publication's boot.
+type Cursor = Option<(BootId, ProcessKey)>;
+
 #[derive(Debug, Default)]
 struct State {
     /// The latest published sample, with `age_ns` 0 and `stale` false.
     sample: Option<Arc<ObservationSample>>,
-    /// Publication time of the last complete sample, even across later gaps.
+    /// Last complete, nonempty publication, even across later gaps.
     last_success: Option<Instant>,
     /// A refresh was asked for and the worker has not taken it yet.
     wanted: bool,
@@ -99,7 +103,7 @@ struct State {
     /// The last refresh finished without publishing.
     missed: bool,
     /// Where the next window starts in the live list.
-    next: usize,
+    next: Cursor,
 }
 
 /// The sampler shared by the worker and the control thread.
@@ -267,7 +271,7 @@ impl Observer {
             state.finished += 1;
             state.missed = sampled.is_none();
             if let Some((sample, next)) = sampled {
-                if !sample.incomplete {
+                if !sample.incomplete && !sample.processes.items().is_empty() {
                     state.last_success = Some(now);
                 }
                 state.sample = Some(Arc::new(sample));
@@ -280,27 +284,25 @@ impl Observer {
 
     /// One window from `start`, and where the next one starts; `None` if
     /// cancelled, past `deadline` or without a live list.
-    fn sample(&self, start: usize, deadline: Instant) -> Option<(ObservationSample, usize)> {
-        let (boot_id, partial, keys) = self.hub.with_processes(|list| {
-            let keys: Vec<ProcessKey> = list.processes.items().iter().map(|p| p.key).collect();
-            let partial = list.seeding || list.incomplete || list.processes.is_truncated();
-            (list.boot_id, partial, keys)
-        })?;
-        // shortcut: after a cut the next window starts at an index into a
-        // list that changes between samples, so it can skip or repeat a
-        // key; exact rotation would need a cursor by key.
-        let start = if start < keys.len() { start } else { 0 };
-        let window: Vec<ProcessKey> = keys
-            .iter()
-            .cycle()
-            .skip(start)
-            .take(keys.len().min(OBSERVE_MAX_KEYS))
-            .copied()
-            .collect();
-        let next = (start + window.len()) % keys.len().max(1);
+    fn sample(&self, start: Cursor, deadline: Instant) -> Option<(ObservationSample, Cursor)> {
+        let (boot_id, partial, mut keys) = self.hub.observation_keys()?;
+        let start = start
+            .filter(|(boot, _)| *boot == boot_id)
+            .map(|(_, key)| key);
+        let offset = if keys.len() > OBSERVE_MAX_KEYS {
+            // Order only on this worker. If the cursor exited, resume at
+            // its successor instead of restarting on each publication.
+            let order = |key: &ProcessKey| (key.pid(), key.start_ns());
+            keys.sort_unstable_by_key(order);
+            start.map(|key| keys.partition_point(|k| order(k) < order(&key)))
+        } else {
+            start.and_then(|key| keys.iter().position(|&k| k == key))
+        };
+        keys.rotate_left(offset.unwrap_or(0));
+        let window = &keys[..keys.len().min(OBSERVE_MAX_KEYS)];
         let observed_ns = crate::alerts::health_clock().0;
         let late = || self.stopped() || Instant::now() >= deadline;
-        let found = procfs::observe(&self.proc_root, &window, late)?;
+        let found = procfs::observe(&self.proc_root, window, late)?;
         let cancel_lookup = || {
             self.stopped() || deadline.saturating_duration_since(Instant::now()) <= PUBLISH_RESERVE
         };
@@ -333,8 +335,8 @@ impl Observer {
                 .then(|| List::from_items(stats.recent()))
         });
         let next = fit(&mut sample)
-            .and_then(|cut| window.iter().position(|&key| key == cut))
-            .map_or(next, |cut| (start + cut) % keys.len().max(1));
+            .or_else(|| keys.get(window.len()).copied())
+            .map(|key| (boot_id, key));
         Some((sample, next))
     }
 }
@@ -387,7 +389,7 @@ fn first(sample: &ObservationSample, n: usize) -> ObservationSample {
 }
 
 /// Fit holders first, then use any remaining space for the newest entries
-/// of each independent history. Only a process cut rotates the window.
+/// of each independent history. Only a process cut changes the next cursor.
 fn fit(sample: &mut ObservationSample) -> Option<ProcessKey> {
     if fits(sample) {
         return None;
@@ -551,9 +553,13 @@ fn body(
             tcp_state: s.tcp_state,
         })
         .collect();
+    let mut process_gaps = found.gaps;
+    if offered < eligible {
+        process_gaps.limited = process_gaps.limited.saturating_add(1);
+    }
     let incomplete = partial
-        || offered < eligible
-        || found.gaps.is_partial()
+        || processes.items().len() != offered
+        || process_gaps.is_partial()
         || found.socket_gaps.is_partial()
         || processes.is_truncated()
         || sockets.is_truncated();
@@ -569,7 +575,7 @@ fn body(
         sockets,
         tcp_flows: None,
         udp_activity: None,
-        gaps: gaps(found.gaps),
+        gaps: gaps(process_gaps),
         socket_gaps: gaps(found.socket_gaps),
     }
 }
