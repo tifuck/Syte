@@ -180,6 +180,7 @@ mod ids;
 mod kind;
 pub mod limits;
 mod line;
+mod network;
 mod payload;
 mod provenance;
 mod response;
@@ -223,6 +224,11 @@ pub use kind::{EventKind, Priority};
 pub use line::{
     Decoded, LineSplitter, SCHEMA_VERSION, SkipReason, Skipped, decode_event_line,
     encode_event_line,
+};
+pub use network::{
+    ByteSource, DnsEvidence, NETWORK_PAGE_SIZE, NetActor, NetPhase, NetworkCoverage, NetworkFact,
+    NetworkGaps, NetworkPage, NetworkParams, NetworkRecord, PeerContext, SocketKey, Traffic,
+    TrafficBucket,
 };
 pub use payload::{
     Alert, Category, Confidence, DedupeKey, Evidence, FileEvidence, KeyPart, ProcessEvidence,

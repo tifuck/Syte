@@ -23,8 +23,8 @@ use crate::payload::{closed_enum, is_name, open_enum};
 use crate::{
     ActionOutcome, BootId, Confidence, Connection, Event, EventId, EventKey, EventKind, FileId,
     HostId, LineError, List, LogLevel, ManualAction, MessageText, Mode, MonoTime, NameText,
-    ParseError, PathText, ProcessKey, RequestId, SCHEMA_VERSION, Severity, Sha256, TechniqueId,
-    Text, TitleText, User, UserId, WallTime, wire,
+    NetworkPage, NetworkParams, ParseError, PathText, ProcessKey, RequestId, SCHEMA_VERSION,
+    Severity, Sha256, TechniqueId, Text, TitleText, User, UserId, WallTime, wire,
 };
 
 /// A machine-readable name chosen by the agent: a sensor, counter or
@@ -238,6 +238,8 @@ requests! {
     /// `observations`: one `observations` sample of the live process list:
     /// cached, or refreshed on demand at most once per five seconds.
     Observations(ObservationsParams) => "observations", Read, One;
+    /// `network.list`: one `network` page of opt-in socket evidence.
+    NetworkList(NetworkParams) => "network.list", Read, One;
     /// `events.tail`: live events, optionally of some kinds only. Answer:
     /// `event` lines as events leave the pipeline and `lost` lines. Live
     /// only: past events are not replayed.
@@ -1247,7 +1249,7 @@ impl UdpObservation {
     }
 }
 
-fn valid_question_name(name: &NameText) -> bool {
+pub(crate) fn valid_question_name(name: &NameText) -> bool {
     !name.is_truncated()
         && name.len() <= 253
         && name.as_bytes().split(|&b| b == b'.').all(|label| {
@@ -1574,10 +1576,11 @@ pub struct RequestLine {
 }
 
 impl RequestLine {
-    /// Encodes the request as one line, `\n` included. Fails only if the
-    /// line would be longer than [`REQUEST_LINE_MAX_BYTES`], which the
-    /// limits on request fields rule out.
+    /// Encodes one line including `\n`, checking network parameters and [`REQUEST_LINE_MAX_BYTES`].
     pub fn encode(&self) -> Result<Vec<u8>, LineError> {
+        if matches!(&self.request, Request::NetworkList(params) if !params.valid()) {
+            return Err(LineError::InvalidBody);
+        }
         let line = Line {
             id: Some(self.id),
             ty: self.request.request_type().as_str(),
@@ -1743,6 +1746,8 @@ pub enum Response {
     Actions(ActionsPage),
     /// Wire type `observations`: the answer to `observations`.
     Observations(Box<ObservationSample>),
+    /// Wire type `network`: one page of `network.list`.
+    Network(Box<NetworkPage>),
     /// Wire type `incidents`: one page of `incidents.list`.
     Incidents(IncidentsPage),
     /// Wire type `incident`: the answer to `incidents.show`.
@@ -1787,6 +1792,7 @@ impl Response {
             Self::Allowlist(_) => "allowlist",
             Self::Actions(_) => "actions",
             Self::Observations(_) => "observations",
+            Self::Network(_) => "network",
             Self::Incidents(_) => "incidents",
             Self::Incident(_) => "incident",
             Self::AllowlistChanged(_) => "allowlist_changed",
@@ -1819,6 +1825,7 @@ impl Serialize for ResponseBody<'_> {
             Response::Allowlist(body) => body.serialize(s),
             Response::Actions(body) => body.serialize(s),
             Response::Observations(body) => body.serialize(s),
+            Response::Network(body) => body.serialize(s),
             Response::Incidents(body) => body.serialize(s),
             Response::Incident(body) => body.serialize(s),
             Response::AllowlistChanged(body) => body.serialize(s),
@@ -1848,10 +1855,11 @@ pub struct ResponseLine {
 }
 
 impl ResponseLine {
-    /// Encodes the message as one line, `\n` included. Fails only if the
-    /// line would be longer than [`LINE_MAX_BYTES`], which the limits on
-    /// event and alert values rule out.
+    /// Encodes one line including `\n`, checking network scope and [`LINE_MAX_BYTES`].
     pub fn encode(&self) -> Result<Vec<u8>, LineError> {
+        if matches!(&self.response, Response::Network(page) if !page.valid()) {
+            return Err(LineError::InvalidBody);
+        }
         let line = Line {
             id: self.id,
             ty: self.response.type_name(),
@@ -1878,6 +1886,13 @@ impl ResponseLine {
             "allowlist" => Response::Allowlist(read_body(text).map_err(invalid)?),
             "actions" => Response::Actions(read_body(text).map_err(invalid)?),
             "observations" => Response::Observations(read_body(text).map_err(invalid)?),
+            "network" => {
+                let page: Box<NetworkPage> = read_body(text).map_err(invalid)?;
+                if !page.valid() {
+                    return Err(LineError::InvalidBody);
+                }
+                Response::Network(page)
+            }
             "incidents" => Response::Incidents(read_body(text).map_err(invalid)?),
             "incident" => Response::Incident(read_body(text).map_err(invalid)?),
             "allowlist_changed" => Response::AllowlistChanged(read_body(text).map_err(invalid)?),
@@ -2667,6 +2682,10 @@ mod tests {
                 r#"{"v":1,"id":"15","type":"observations","body":{}}"#.to_owned(),
             ),
             (
+                line(30, Request::NetworkList(NetworkParams { before: Some(9), limit: 4 })),
+                r#"{"v":1,"id":"30","type":"network.list","body":{"before":"9","limit":4}}"#.to_owned(),
+            ),
+            (
                 line(
                     16,
                     Request::Scan(ScanParams {
@@ -3000,6 +3019,7 @@ mod tests {
                 | RequestType::AllowlistList
                 | RequestType::ActionsList
                 | RequestType::Observations
+                | RequestType::NetworkList
                 | RequestType::IncidentsList
                 | RequestType::IncidentsShow => (Role::Read, Reply::One),
                 RequestType::EventsTail | RequestType::AlertsTail => {
@@ -3051,6 +3071,13 @@ mod tests {
             ("allowlist.list", r#"{"before":"18446744073709551616"}"#),
             ("allowlist.list", r#"{"limit":1000}"#),
             ("observations", r#"{"pid":1}"#),
+            ("network.list", r#"{"pid":1}"#),
+            ("network.list", r#"{"before":9}"#),
+            ("network.list", r#"{"before":"0"}"#),
+            ("network.list", r#"{"before":"01"}"#),
+            ("network.list", r#"{"before":null}"#),
+            ("network.list", r#"{"limit":0}"#),
+            ("network.list", r#"{"limit":65}"#),
             ("rules.list", r#"{"offset":-1}"#),
             ("rules.list", r#"{"offset":4294967296}"#),
             ("rules.list", r#"{"limit":1}"#),
