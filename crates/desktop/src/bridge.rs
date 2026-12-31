@@ -84,17 +84,7 @@ impl Operation {
             Self::Config {} => vec!["config".into(), "show".into()],
             Self::UpdateStatus {} => vec!["update".into(), "status".into()],
             Self::Observations {} => vec!["observations".into()],
-            Self::Network(params) => {
-                if !params.valid() {
-                    return Err(INVALID);
-                }
-                let mut args = vec!["network".into()];
-                if let Some(before) = params.before {
-                    args.extend(["--before".into(), before.to_string()]);
-                }
-                args.extend(["--limit".into(), params.limit.to_string()]);
-                args
-            }
+            Self::Network(params) => return network_argv::argv(*params).ok_or(INVALID),
             Self::List {
                 since,
                 limit,
@@ -684,6 +674,7 @@ pub fn with_worker(run: impl FnOnce(Bridge) -> Result<()>) -> Result<()> {
     })
 }
 
+mod network_argv;
 mod records;
 #[path = "../../ctl/src/bin/session/spawn.rs"]
 mod spawn;

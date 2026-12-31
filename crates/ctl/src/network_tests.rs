@@ -8,6 +8,32 @@ use syte_common::{BootId, Direction, ErrorCode, NetworkPage, NetworkParams, Proc
 use crate::args::NetworkFilter;
 use crate::{EXIT_ERROR, EXIT_PROTOCOL, Failure, USAGE, network, output};
 
+#[path = "../../desktop/src/bridge/network_argv.rs"]
+mod desktop_network;
+
+#[test]
+fn desktop_network_argv_parses_as_the_same_unfiltered_json_page() {
+    for params in [
+        NetworkParams::default(),
+        NetworkParams {
+            before: Some(u64::MAX),
+            limit: 1,
+        },
+    ] {
+        let argv = desktop_network::argv(params).unwrap();
+        let options = crate::args::parse(argv.into_iter().map(Into::into)).unwrap();
+        assert_eq!(options.socket, crate::args::default_socket());
+        assert_eq!(
+            options.command,
+            crate::args::Command::Network {
+                params,
+                filter: NetworkFilter::default(),
+                json: true,
+            }
+        );
+    }
+}
+
 const BOOT: BootId = BootId::from_bytes([3; 16]);
 const KEY: ProcessKey = ProcessKey::new(42, 10);
 
