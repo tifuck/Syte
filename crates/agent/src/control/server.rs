@@ -89,6 +89,8 @@
 //!   most [`POLICY_WAIT`], then gets `busy` saying the outcome is
 //!   unknown. Another change in progress is `busy`; without a desk the
 //!   answer is `unavailable`.
+//! - `network.list` reads one bounded network page. Check its scope and
+//!   expiry again before writing any buffered bytes to a slow client.
 //! - `observations` is answered from the sampler ([`Observer`]): the
 //!   cached sample, or after the refresh it starts or one already
 //!   running, waiting without reading further requests at most until
@@ -112,6 +114,8 @@
 //! Requests on one connection are answered in order: each answer is
 //! appended to the connection's buffer before the next line is read, and a
 //! subscription's lines start only after the answers before it are sent.
+
+mod network;
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
@@ -157,6 +161,7 @@ use super::{Limits, MAX_CLIENTS, MAX_REQUESTS_PER_SECOND, OUT_SOFT_MAX_BYTES, PR
 use crate::alerts::{
     self, AlertClient, AlertFeed, AlertStats, ClientAnswer, ClientRequest, Pending, Refused,
 };
+use crate::network::{Network, PendingHistory, Permit};
 use crate::pipeline::PipelineStats;
 use crate::policy::{Desk, POLICY_WAIT, PolicyAnswer, PolicyRequest};
 use crate::reload::ConfigState;
@@ -415,6 +420,8 @@ impl StatusSource {
 enum Chunk {
     /// An answer encoded for this client.
     Owned(Vec<u8>),
+    /// Scope may change while the answer waits for socket space.
+    Network(Vec<u8>, Permit),
     /// A subscriber's head and a shared event body.
     Shared(Arc<[u8]>, Arc<[u8]>),
 }
@@ -422,7 +429,7 @@ enum Chunk {
 impl Chunk {
     fn len(&self) -> usize {
         match self {
-            Self::Owned(bytes) => bytes.len(),
+            Self::Owned(bytes) | Self::Network(bytes, _) => bytes.len(),
             Self::Shared(head, body) => head.len() + body.len(),
         }
     }
@@ -433,7 +440,9 @@ impl Chunk {
             bytes.get(off..).unwrap_or_default()
         }
         match self {
-            Self::Owned(bytes) => [IoSlice::new(tail(bytes, off)), IoSlice::new(&[])],
+            Self::Owned(bytes) | Self::Network(bytes, _) => {
+                [IoSlice::new(tail(bytes, off)), IoSlice::new(&[])]
+            }
             Self::Shared(head, body) if off < head.len() => {
                 [IoSlice::new(tail(head, off)), IoSlice::new(body)]
             }
@@ -464,6 +473,12 @@ enum Mode {
     Observe {
         id: RequestId,
         ticket: u64,
+        until: Instant,
+    },
+    /// Waiting for the low-priority network history reader.
+    Network {
+        id: RequestId,
+        pending: PendingHistory,
         until: Instant,
     },
     /// Waiting for the main thread's answer to a policy change.
@@ -576,10 +591,11 @@ impl Drop for ScanOp {
 
 /// What the loop shares with every client it serves.
 struct Ctx<'a> {
-    hub: &'a Hub,
+    hub: &'a Arc<Hub>,
     /// The `alerts` thread; `None` without an alert store.
     alerts: Option<&'a AlertClient>,
     manual: Option<&'a Manual>,
+    network: Option<&'a Network>,
     status: &'a StatusSource,
     counters: &'a Counters,
     limits: &'a Limits,
@@ -695,9 +711,11 @@ impl Client {
                 op.pending.is_none() && op.retry_at.is_none() && self.out_bytes < OUT_SOFT_MAX_BYTES
             }
             Mode::Scan(op) => op.report.is_some() && self.out_bytes < OUT_SOFT_MAX_BYTES,
-            Mode::Observe { .. } | Mode::Policy { .. } | Mode::Manual { .. } | Mode::Closing => {
-                false
-            }
+            Mode::Observe { .. }
+            | Mode::Network { .. }
+            | Mode::Policy { .. }
+            | Mode::Manual { .. }
+            | Mode::Closing => false,
         }
     }
 
@@ -708,6 +726,7 @@ impl Client {
             Mode::Subscribed(_) => true,
             Mode::Alerts(_)
             | Mode::Observe { .. }
+            | Mode::Network { .. }
             | Mode::Policy { .. }
             | Mode::Manual { .. }
             | Mode::Scan(_)
@@ -746,9 +765,9 @@ impl Client {
                     .flatten()
                     .min()
             }
-            Mode::Observe { until, .. } | Mode::Manual { until, .. } => {
-                [writing, Some(*until)].into_iter().flatten().min()
-            }
+            Mode::Observe { until, .. }
+            | Mode::Network { until, .. }
+            | Mode::Manual { until, .. } => [writing, Some(*until)].into_iter().flatten().min(),
             Mode::Policy { asked, .. } => [writing, Some(*asked + POLICY_WAIT)]
                 .into_iter()
                 .flatten()
@@ -762,6 +781,13 @@ impl Client {
     }
 
     fn service(&mut self, revents: PollFlags, ctx: &Ctx<'_>, now: Instant) {
+        if ctx.network.is_some() && self.out.iter().any(|(chunk, _)| {
+            matches!(chunk, Chunk::Network(_, permit) if permit.while_current(|| ()).is_none())
+        }) {
+            self.out.clear();
+            self.done = true;
+            return;
+        }
         if revents.intersects(PollFlags::ERR | PollFlags::NVAL) {
             self.done = true;
             return;
@@ -776,6 +802,7 @@ impl Client {
                 self.mode,
                 Mode::Alerts(_)
                     | Mode::Observe { .. }
+                    | Mode::Network { .. }
                     | Mode::Policy { .. }
                     | Mode::Manual { .. }
                     | Mode::Scan(_)
@@ -791,11 +818,15 @@ impl Client {
             self.process(ctx, now);
             self.step_alerts(ctx, now);
             self.step_observe(ctx, now);
+            self.step_network(ctx, now);
             self.step_policy(ctx, now);
             self.step_manual(ctx, now);
             self.step_scan(ctx, now);
             self.pull(ctx.hub, now);
             self.flush_batch(ctx.counters, now);
+            if self.done {
+                return;
+            }
         }
         self.check(ctx, now);
     }
@@ -813,6 +844,7 @@ impl Client {
                     Mode::Requests
                         | Mode::Alerts(_)
                         | Mode::Observe { .. }
+                        | Mode::Network { .. }
                         | Mode::Policy { .. }
                         | Mode::Manual { .. }
                         | Mode::Scan(_)
@@ -921,6 +953,7 @@ impl Client {
                     self.internal(line.id, "cannot encode the process list", now);
                 }
             }
+            Request::NetworkList(params) => self.start_network(line.id, params, ctx, now),
             Request::Observations(_) => {
                 let Some(observer) = ctx.status.observer.as_deref() else {
                     self.observation(line.id, None, ctx, now);
@@ -1191,7 +1224,21 @@ impl Client {
     fn flush(&mut self, now: Instant) {
         while let Some((front, _)) = self.out.front() {
             let slices = front.slices(self.out_off);
-            match (&self.stream).write_vectored(&slices) {
+            let write = || (&self.stream).write_vectored(&slices);
+            let result = match front {
+                Chunk::Network(_, permit) => {
+                    let Some(result) = permit.while_current(write) else {
+                        // A prefix may already be on the wire. Do not finish a
+                        // revoked line or append an error to that prefix.
+                        self.out.clear();
+                        self.done = true;
+                        return;
+                    };
+                    result
+                }
+                _ => write(),
+            };
+            match result {
                 Ok(0) => {
                     self.done = true;
                     return;
@@ -1281,7 +1328,11 @@ impl Client {
                     self.store_timed_out(id, ack, ctx, now);
                 }
             }
-            Mode::Observe { .. } | Mode::Policy { .. } | Mode::Manual { .. } | Mode::Scan(_) => {
+            Mode::Observe { .. }
+            | Mode::Network { .. }
+            | Mode::Policy { .. }
+            | Mode::Manual { .. }
+            | Mode::Scan(_) => {
                 if write_stalled {
                     self.time_out(ctx, "answers not read");
                 }
@@ -1332,7 +1383,11 @@ impl Client {
                 self.respond(&error_line(id, ErrorCode::Unavailable, MANUAL_UNKNOWN), now);
             }
             Mode::Scan(op) => self.respond(&end_line(op.id, EndReason::Shutdown), now),
-            Mode::Observe { .. } | Mode::Policy { .. } | Mode::Requests | Mode::Closing => {}
+            Mode::Observe { .. }
+            | Mode::Network { .. }
+            | Mode::Policy { .. }
+            | Mode::Requests
+            | Mode::Closing => {}
         }
         self.lines_pending = false;
     }
@@ -2532,6 +2587,7 @@ struct Server {
     hub: Arc<Hub>,
     alerts: Option<AlertClient>,
     manual: Option<Arc<Manual>>,
+    network: Option<Network>,
     status: StatusSource,
     limits: Limits,
     counters: Counters,
@@ -2623,6 +2679,7 @@ impl Server {
             hub,
             alerts,
             manual,
+            network,
             status,
             counters,
             limits,
@@ -2632,6 +2689,7 @@ impl Server {
             hub,
             alerts: alerts.as_ref(),
             manual: manual.as_deref(),
+            network: network.as_ref(),
             status: &*status,
             counters: &*counters,
             limits: &*limits,
@@ -2817,6 +2875,19 @@ impl ControlServer {
         limits: Limits,
         euid: u32,
     ) -> io::Result<Self> {
+        Self::start_with_workers(socket, hub, alerts, (manual, None), status, limits, euid)
+    }
+
+    /// Supply the manual and network workers independently after startup checks.
+    pub(crate) fn start_with_workers(
+        socket: ControlSocket,
+        hub: Arc<Hub>,
+        alerts: Option<AlertClient>,
+        (manual, network): (Option<Arc<Manual>>, Option<Network>),
+        status: StatusSource,
+        limits: Limits,
+        euid: u32,
+    ) -> io::Result<Self> {
         let stop: StopRequest = Arc::new(Mutex::new(None));
         let beat = Arc::new(Heartbeat::new());
         let mut server = Server {
@@ -2825,6 +2896,7 @@ impl ControlServer {
             hub: Arc::clone(&hub),
             alerts,
             manual,
+            network,
             status,
             limits,
             counters: Counters::default(),
