@@ -742,20 +742,29 @@ mod program {
         if FLOW_STATE.remove(&key).is_ok() {
             flow_count(flow_counts::MISSED);
         }
-        if let Err(index) = tcp_connect(key, old) {
+        let observed = read_connect(key);
+        let sent = match observed {
+            Ok(Some((record, _))) => send_connect(key, old, record),
+            Ok(None) => Ok(()),
+            Err(index) => Err(index),
+        };
+        if let Err(index) = sent {
             if let Some(n) = CONNECT_COUNTS.get_ptr_mut(index) {
                 // SAFETY: every `connect::counts` index exists and the
                 // per-CPU slot is only touched by this program on this CPU.
                 unsafe { *n += 1 };
             }
         }
+        // Independent admission, after the legacy ring and FLOW_STATE. Only
+        // this invocation can supply the optional record's timestamp.
+        tcp::attempt(key, old, observed);
         0
     }
 
-    /// Sends the record of a socket entering `SYN_SENT`; when it is not
-    /// sent, the index to count it under. Other protocols are ignored.
+    /// Other protocols are ignored. Keep the caller flags for the optional
+    /// stream's stricter worker filter without changing the connect ABI.
     #[inline(always)]
-    fn tcp_connect(key: u64, old: i32) -> Result<(), u32> {
+    fn read_connect(key: u64) -> Result<Option<(ConnectRecord, u32)>, u32> {
         use connect::counts;
         let sock = key as usize as *const c_void;
         // SAFETY (every shim call in this function): `sock` and `task` are
@@ -768,7 +777,7 @@ mod program {
             return Err(counts::UNREADABLE);
         }
         if peer.protocol != IPPROTO_TCP {
-            return Ok(());
+            return Ok(None);
         }
         // TCP enters SYN_SENT only in the context of the task that
         // connects, which is a process unless it is a kernel thread.
@@ -798,11 +807,19 @@ mod program {
             pid: pid_tgid as u32,
             remote_addr,
         };
+        Ok(Some((r, task_flags)))
+    }
+
+    #[inline(always)]
+    fn send_connect(key: u64, old: i32, r: ConnectRecord) -> Result<(), u32> {
+        use connect::counts;
+        let sock = key as usize as *const c_void;
         if EXEC_RECORDS.query(BPF_RB_AVAIL_DATA) > CONNECT_RING_SHARE {
             return Err(counts::OUTPUT);
         }
         EXEC_RECORDS.output(&r, 0).map_err(|_| counts::OUTPUT)?;
         let mut socket = 0;
+        // SAFETY: the shim only probe-reads the socket into writable storage.
         if old != CLOSE || unsafe { am_flow_socket(sock, &mut socket) } != 0 || socket == 0 {
             flow_count(flow_counts::INVALID);
         } else if FLOW_STATE

@@ -227,7 +227,7 @@ fn fexit<'a>(ebpf: &'a mut Ebpf, name: &str) -> Option<&'a mut FExit> {
 impl Maps {
     /// Older objects have none of these maps. The state hook is needed for
     /// lifetime tracking; missing FEXIT support affects only its own hooks.
-    pub(super) fn attach(ebpf: &mut Ebpf, options: TcpOptions) -> Option<Self> {
+    pub(super) fn attach(ebpf: &mut Ebpf, options: TcpOptions, connect: bool) -> Option<Self> {
         for name in ["TCP_STATE", "TCP_SERIAL", "TCP_SAMPLE"] {
             ebpf.map(name)?;
         }
@@ -238,16 +238,22 @@ impl Maps {
             return None;
         }
         let flags = abi::ACTIVE
+            | if connect { abi::WITH_CONNECT } else { 0 }
             | if options.events { abi::EVENTS } else { 0 }
             | if options.accounting {
                 abi::ACCOUNTING
             } else {
                 0
             };
-        policy.set(0, &flags, 0).ok()?;
         let state = raw_tracepoint(ebpf, STATE).ok()?;
         state.load().ok()?;
-        let state = Some(state.attach(CONNECT).ok()?);
+        let link = state.attach(CONNECT).ok()?;
+        // Never enable a producer in the legacy program if this hook failed.
+        if policy.set(0, &flags, 0).is_err() {
+            let _ = state.detach(link);
+            return None;
+        }
+        let state = Some(link);
         let btf = Btf::from_sys_fs().ok();
         let operations = std::array::from_fn(|i| {
             if i >= 2 && !options.accounting {
