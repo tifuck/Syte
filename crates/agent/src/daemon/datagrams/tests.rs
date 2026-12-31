@@ -657,6 +657,7 @@ fn ordered_aaaa_evidence_waits_for_both_streams_and_matches_the_direct_sender() 
         assert_eq!(rows[1].ttl_s, Some(10));
         assert_eq!(rows[1].expires.as_nanos(), REPLY + 10_000_000_000);
         for row in rows {
+            assert!(!row.ambiguous);
             assert_eq!(row.txid, 1);
             assert_eq!(row.question.as_bytes(), b"example.com");
             assert_eq!(row.qtype, 28);
@@ -766,10 +767,12 @@ fn incomplete_unknown_or_overlapping_sends_never_identify_a_requester() {
         let mut t = tracker();
         feed(&mut t, message(QUERY, false, ASK));
         feed(&mut t, message(&response(), true, REPLY));
+        let multiple = candidates.len() > 1;
         for s in candidates {
             t.send(s);
         }
         let rows = finish(&mut t, READY);
+        assert!(rows.iter().all(|r| r.ambiguous == multiple));
         assert_eq!(rows.len(), 2);
         assert!(
             rows.iter()
@@ -791,6 +794,7 @@ fn incomplete_unknown_or_overlapping_sends_never_identify_a_requester() {
     let rows = finish(&mut t, READY + 1);
     assert_eq!(rows.len(), 4);
     assert!(rows.iter().all(|r| r.requester.is_none()));
+    assert!(rows.iter().all(|r| r.ambiguous));
     assert_eq!(rows[1].answer, Some(Ipv4Addr::new(192, 0, 2, 1).into()));
     assert_eq!(rows[3].answer, Some(Ipv4Addr::new(192, 0, 2, 2).into()));
 }
@@ -812,6 +816,7 @@ fn a_late_reply_cannot_transfer_to_a_retry_after_the_first_question_was_drained(
     assert_eq!(retry.len(), 1);
     assert!(retry[0].answer.is_none() && retry[0].requester.is_none());
     assert_eq!(t.counts.ambiguous, 1);
+    assert!(retry[0].ambiguous);
 }
 
 #[test]
@@ -857,6 +862,98 @@ fn ttl_is_per_address_and_expires_even_before_a_delayed_read() {
     feed(&mut t, message(QUERY, false, READY));
     assert!(finish(&mut t, READY + dns::RETENTION).is_empty());
     assert_eq!(t.counts.expired, 2);
+}
+
+#[test]
+fn readiness_only_advances_an_idle_batch_and_never_bypasses_revalidation() {
+    let stats = Datagrams::default();
+    let woken = stats
+        .wait_for_batch(Instant::now() + INTERVAL, false, |left| {
+            assert!(left <= INTERVAL);
+            Ok(true)
+        })
+        .unwrap();
+    assert!(woken);
+    let mut pending = vec![
+        Some(message(QUERY, false, ASK)),
+        Some(message(QUERY, false, ASK + 1)),
+    ];
+    stats.failed(&mut pending, Failure::Recheck, Ok(0), FIRST_RETRY);
+    assert_eq!(losses(&stats), [2, 0, 2, 0, 0]);
+    assert!(stats.recent().is_empty());
+    assert_eq!(stats.queries.load(Ordering::Relaxed), 0);
+    let until = Instant::now() + Duration::from_millis(1);
+    assert!(
+        !stats
+            .wait_for_batch(until, woken, |_| panic!("busy batch polled again"))
+            .unwrap()
+    );
+    assert!(Instant::now() >= until);
+    assert!(
+        stats
+            .wait_for_batch(Instant::now() + INTERVAL, false, |_| Err(
+                io::ErrorKind::BrokenPipe.into()
+            ))
+            .is_err()
+    );
+}
+
+#[test]
+fn legacy_epochs_revoke_empty_samples_across_pause_recovery_and_shutdown() {
+    let stats = Datagrams::default();
+    assert!(stats.legacy_snapshot().is_none());
+    stats.active.store(1, Ordering::Release);
+    let (before, rows) = stats.legacy_snapshot().unwrap();
+    assert!(rows.is_empty());
+    assert_eq!(stats.legacy_epoch(), Some(before));
+    let mut pending = Vec::new();
+    stats.failed(&mut pending, Failure::Recheck, Ok(0), FIRST_RETRY);
+    assert_eq!(losses(&stats), [0; 5]);
+    assert!(stats.legacy_epoch().is_none());
+    assert!(stats.legacy_snapshot().is_none());
+    stats.active.store(1, Ordering::Release);
+    let after = stats.legacy_epoch().unwrap();
+    assert_ne!(before, after);
+    stats.restrict(true, false, false);
+    assert!(stats.legacy_epoch().is_none());
+    stats.active.store(1, Ordering::Release);
+    assert_ne!(stats.legacy_epoch(), Some(after));
+    stats.restrict(false, false, false);
+    assert!(stats.legacy_epoch().is_none());
+}
+
+#[test]
+fn legacy_caches_cannot_keep_rotated_or_expired_names() {
+    let stats = Datagrams::default();
+    stats.active.store(1, Ordering::Release);
+    let now = crate::alerts::boot_ns();
+    let q = message(QUERY, false, now);
+    for rotate in [false, true] {
+        stats.publish(std::iter::once(Some(q.clone())), 0, Scope::Questions, now);
+        let (epoch, rows) = stats.legacy_snapshot().unwrap();
+        assert!(rows[0].query.is_some());
+        if rotate {
+            let plain = parse(&loopback(&[]), &link(packet::IPV4)).unwrap();
+            stats.publish(
+                (0..RECENT).map(|_| Some(plain.clone())),
+                0,
+                Scope::Questions,
+                now,
+            );
+        } else {
+            stats.state().expire(now + dns::RETENTION);
+        }
+        assert_ne!(stats.legacy_epoch(), Some(epoch));
+        assert!(
+            stats
+                .legacy_snapshot()
+                .unwrap()
+                .1
+                .iter()
+                .all(|p| p.query.is_none())
+        );
+        assert_eq!(losses(&stats), [0; 5]);
+    }
 }
 
 #[test]

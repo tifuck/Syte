@@ -5,6 +5,9 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::ptr;
+use std::time::Duration;
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use crate::probe::{NsFile, read_ns_file};
 
@@ -120,6 +123,16 @@ impl Capture {
         })
     }
 
+    pub(super) fn readable(&self, timeout: Duration) -> io::Result<bool> {
+        let timeout = Timespec::try_from(timeout).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let mut fds = [PollFd::new(&self.fd, PollFlags::IN)];
+        match poll(&mut fds, Some(&timeout))? {
+            0 => Ok(false),
+            _ if fds[0].revents() == PollFlags::IN => Ok(true),
+            _ => Err(io::Error::other("UDP socket unavailable")),
+        }
+    }
+
     pub(super) fn revalidate(&self) -> io::Result<()> {
         if namespace(self.scope)? != self.netns || host::snapshot(&self.fd)? != self.locals {
             return Err(io::Error::other("local UDP addresses changed"));
@@ -182,5 +195,28 @@ impl Capture {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(counters[1].into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    #[test]
+    fn readiness_distinguishes_idle_data_and_failure_without_a_socket() {
+        let (reader, mut writer) = io::pipe().unwrap();
+        let capture = Capture {
+            fd: reader.into(),
+            locals: Vec::new(),
+            scope: Scope::Off,
+            netns: None,
+        };
+        assert!(!capture.readable(Duration::ZERO).unwrap());
+        writer.write_all(&[1]).unwrap();
+        assert!(capture.readable(Duration::ZERO).unwrap());
+        drop(writer);
+        assert!(capture.readable(Duration::ZERO).is_err());
     }
 }

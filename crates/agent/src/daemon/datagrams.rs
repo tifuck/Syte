@@ -57,6 +57,7 @@ struct State {
     // Startup ceiling, never raised on reload. No socket opens without the
     // daemon's UDP opt-in and start() also requires the DNS question opt-in.
     scope: Scope,
+    legacy_epoch: u64,
     queue: VecDeque<UdpObservation>,
     dns: dns::Tracker,
 }
@@ -64,8 +65,8 @@ struct State {
 impl State {
     fn expire(&mut self, now: u64) {
         for p in &mut self.queue {
-            if now.saturating_sub(p.at.as_nanos()) >= dns::RETENTION {
-                p.query = None;
+            if now.saturating_sub(p.at.as_nanos()) >= dns::RETENTION && p.query.take().is_some() {
+                self.legacy_epoch = self.legacy_epoch.saturating_add(1);
             }
         }
     }
@@ -202,8 +203,9 @@ impl Datagrams {
         if question {
             self.queries.fetch_add(1, Ordering::Relaxed);
         }
-        if queue.len() == RECENT {
-            queue.pop_back();
+        if queue.len() == RECENT && queue.pop_back().is_some_and(|old| old.query.is_some()) {
+            // No longer in the queue to invalidate cached copies at expiry.
+            state.legacy_epoch = state.legacy_epoch.saturating_add(1);
         }
         queue.push_front(packet);
         question
@@ -241,6 +243,8 @@ impl Datagrams {
     fn pause_locked(&self, state: &mut State) {
         self.enabled.store(0, Ordering::Relaxed);
         self.active.store(0, Ordering::Release);
+        // A sampler may still hold a prior copy even if this queue is empty.
+        state.legacy_epoch = state.legacy_epoch.saturating_add(1);
         state.queue.clear();
         state.dns.reset(None, 0);
     }
@@ -283,6 +287,28 @@ impl Datagrams {
         self.pause();
     }
 
+    // A quiet socket need not leave the next packet waiting a whole tick
+    // before the address check. A readiness wake consumes the next batch's
+    // budget even on a spurious wake. Never shorten a busy batch's cooldown.
+    fn wait_for_batch(
+        &self,
+        until: Instant,
+        busy: bool,
+        readable: impl FnOnce(Duration) -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        let left = until.saturating_duration_since(Instant::now());
+        if !busy && !left.is_zero() && !self.stop.load(Ordering::Relaxed) {
+            match readable(left) {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.wait(until);
+        Ok(false)
+    }
+
     fn wait(&self, until: Instant) {
         while !self.stop.load(Ordering::Relaxed) {
             let left = until.saturating_duration_since(Instant::now());
@@ -303,6 +329,26 @@ impl Datagrams {
     )
 )]
 impl Datagrams {
+    /// Stamp legacy observations atomically, including active empty samples.
+    /// Do not retain or serve a cached copy after legacy_epoch() changes.
+    pub(crate) fn legacy_snapshot(&self) -> Option<(u64, Vec<UdpObservation>)> {
+        let mut state = self.state();
+        let epoch = self.active_epoch(&mut state)?;
+        Some((epoch, state.queue.iter().cloned().collect()))
+    }
+
+    pub(crate) fn legacy_epoch(&self) -> Option<u64> {
+        self.active_epoch(&mut self.state())
+    }
+
+    fn active_epoch(&self, state: &mut State) -> Option<u64> {
+        state.expire(crate::alerts::boot_ns());
+        (self.active.load(Ordering::Acquire) == 1
+            && !self.stop.load(Ordering::Relaxed)
+            && state.legacy_epoch != u64::MAX)
+            .then_some(state.legacy_epoch)
+    }
+
     /// Construct only under a separate, affirmative network monitoring opt-in.
     /// start() still enforces the legacy DNS flag before opening a socket.
     pub(crate) fn with_dns_answers() -> Self {
@@ -435,6 +481,7 @@ fn collect(
 ) -> Result<(), (io::Error, Failure)> {
     let mut checked = Instant::now();
     let mut last_empty = crate::alerts::boot_ns();
+    let mut woken = false;
     while !stats.stop.load(Ordering::Relaxed) && stats.state().scope == scope {
         let start = Instant::now();
         let batch_start = crate::alerts::boot_ns();
@@ -463,7 +510,11 @@ fn collect(
         if empty {
             last_empty = batch_start;
         }
+        let busy = woken || !empty || !pending.is_empty();
         let recheck = !pending.is_empty() || checked.elapsed() >= Duration::from_secs(1);
+        // Readiness cannot order a packet against a topology change. Even
+        // an unrelated address change invalidates the locked filter snapshot;
+        // failed() must count and discard the entire unpublished batch.
         if recheck {
             socket.revalidate().map_err(|e| (e, Failure::Recheck))?;
             checked = Instant::now();
@@ -473,7 +524,9 @@ fn collect(
         record_checks(recheck, question, crate::alerts::boot_ns, |scope, now| {
             stats.history.record(scope, now);
         });
-        stats.wait(start + INTERVAL);
+        woken = stats
+            .wait_for_batch(start + INTERVAL, busy, |left| socket.readable(left))
+            .map_err(|e| (e, Failure::Capture))?;
     }
     Ok(())
 }

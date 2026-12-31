@@ -202,6 +202,9 @@ pub(crate) struct DnsEvidence {
     pub answer: Option<IpAddr>,
     pub ttl_s: Option<u32>,
     pub expires: MonoTime,
+    /// Conflicting transactions have no answer. Overlapping send candidates
+    /// can leave an exact packet pair but never identify a caller.
+    pub ambiguous: bool,
     pub requester: Option<ProcessKey>,
     pub lifetime: Option<u64>,
 }
@@ -225,7 +228,7 @@ impl Pending {
             && at.as_nanos() - self.at.as_nanos() < WINDOW
     }
 
-    fn caller(&self, sends: &[DnsSend]) -> Option<(ProcessKey, u64)> {
+    fn caller(&mut self, sends: &[DnsSend]) -> Option<(ProcessKey, u64)> {
         if self.overlap || self.ambiguous {
             return None;
         }
@@ -237,9 +240,12 @@ impl Pending {
                 && self.at.as_nanos() - s.at.as_nanos() <= SEND_SKEW
         });
         let send = candidates.next()?;
+        if candidates.next().is_some() {
+            self.overlap = true;
+            return None;
+        }
         let key = send.requester?;
-        (candidates.next().is_none()
-            && send.lifetime != 0
+        (send.lifetime != 0
             && key.pid() != 0
             && key.start_ns() != 0
             && key.start_ns() <= send.at.as_nanos())
@@ -459,7 +465,7 @@ impl Tracker {
             {
                 break;
             }
-            let Some(q) = self.pending.pop_front() else {
+            let Some(mut q) = self.pending.pop_front() else {
                 break;
             };
             let until = q.at.as_nanos().saturating_add(RETENTION);
@@ -467,7 +473,7 @@ impl Tracker {
                 self.counts.expired = self.counts.expired.saturating_add(1);
                 continue;
             }
-            let caller = sends_through.and_then(|_| q.caller(&self.sends));
+            let caller = q.caller(&self.sends).filter(|_| sends_through.is_some());
             if caller.is_none() {
                 self.counts.unattributed = self.counts.unattributed.saturating_add(1);
             }
@@ -483,13 +489,18 @@ impl Tracker {
                 answer: None,
                 ttl_s: None,
                 expires: MonoTime::from_nanos(until),
+                ambiguous: q.ambiguous || q.overlap,
                 requester: caller.map(|c| c.0),
                 lifetime: caller.map(|c| c.1),
             };
             rows.push(query.clone());
-            if q.ambiguous {
+            if query.ambiguous {
                 self.counts.ambiguous = self.counts.ambiguous.saturating_add(1);
-            } else if let Some((at, addresses)) = q.reply {
+            }
+            if q.ambiguous {
+                continue;
+            }
+            if let Some((at, addresses)) = q.reply {
                 for address in addresses {
                     let deadline = address.deadline(at);
                     if now >= deadline {
