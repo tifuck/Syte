@@ -1,0 +1,387 @@
+use super::*;
+use crate::{Decoded, EventId, LineError, RequestId, RequestLine, Response, ResponseLine};
+
+const BOOT: BootId = BootId::from_bytes([7; 16]);
+const NOW: MonoTime = MonoTime::from_nanos(100);
+const WALL: WallTime = WallTime::from_unix_nanos(1_000_000_000);
+
+fn attempt() -> NetworkFact {
+    NetworkFact {
+        at: NOW,
+        wall: WALL,
+        phase: NetPhase::Attempt,
+        socket: Some(SocketKey {
+            netns: 1,
+            lifetime: u64::MAX,
+        }),
+        connection: Connection {
+            protocol: Protocol::Tcp,
+            direction: Some(Direction::Outbound),
+            local: None,
+            remote: Some("192.0.2.4:443".parse().unwrap()),
+        },
+        process: Some(ProcessKey::new(7, 50)),
+        actor: NetActor::Caller,
+        cgroup: None,
+        ifindex: None,
+        started: None,
+        errno: None,
+        traffic: None,
+    }
+}
+
+fn record(seq: u64) -> NetworkRecord {
+    NetworkRecord {
+        boot_id: BOOT,
+        seq,
+        fact: attempt(),
+        event: None,
+        executable: None,
+    }
+}
+
+fn page() -> NetworkPage {
+    NetworkPage {
+        boot_id: BOOT,
+        at: NOW,
+        wall: WALL,
+        generation: 1,
+        next_before: None,
+        records: List::from_items([record(5)]),
+        traffic: List::new(),
+        dns: List::new(),
+        context: None,
+        coverage: NetworkCoverage {
+            enabled: true,
+            ..Default::default()
+        },
+        gaps: NetworkGaps::default(),
+    }
+}
+
+fn traffic() -> Traffic {
+    Traffic {
+        source: ByteSource::Syscall,
+        sent: Some(0),
+        received: None,
+        sent_packets: None,
+        received_packets: None,
+    }
+}
+
+fn question() -> DnsEvidence {
+    DnsEvidence {
+        at: NOW,
+        local: "[2001:db8::1]:40000".parse().unwrap(),
+        remote: "[2001:db8::2]:53".parse().unwrap(),
+        netns: Some(1),
+        question: NameText::from("example.com"),
+        qtype: 1,
+        answer: None,
+        ttl_s: None,
+        expires: None,
+        requester: attempt().process,
+    }
+}
+
+#[test]
+fn tcp_phases_need_matching_endpoints_actor_and_time() {
+    let mut f = attempt();
+    assert!(f.valid());
+    f.connection.direction = Some(Direction::Inbound);
+    assert!(!f.valid());
+    f.phase = NetPhase::Accept;
+    assert!(f.valid());
+    f.phase = NetPhase::Listen;
+    assert!(!f.valid());
+    f.connection.local = Some("[::]:443".parse().unwrap());
+    f.connection.remote = None;
+    f.connection.direction = None;
+    assert!(f.valid());
+    f.actor = NetActor::Unknown;
+    f.process = None;
+    assert!(!f.valid());
+    f.phase = NetPhase::Closed;
+    assert!(f.valid());
+    f.cgroup = Some(1);
+    assert!(!f.valid());
+    let mut f = attempt();
+    f.phase = NetPhase::Established;
+    assert!(!f.valid());
+    f.actor = NetActor::Originator;
+    f.started = Some(MonoTime::from_nanos(99));
+    assert!(f.valid());
+    f.errno = Some(111);
+    assert!(!f.valid());
+    f.phase = NetPhase::Failed;
+    assert!(f.valid());
+    f.errno = Some(0);
+    assert!(!f.valid());
+    f.errno = None;
+    for start in [0, 49, 101] {
+        f.started = Some(MonoTime::from_nanos(start));
+        assert!(!f.valid());
+    }
+    for bad in ["192.0.2.3:0", "[::]:9", "[::ffff:0.0.0.0]:80"] {
+        let mut f = attempt();
+        f.connection.remote = Some(bad.parse().unwrap());
+        assert!(!f.valid());
+    }
+    let mut row = record(1);
+    row.event = Some(EventKey {
+        boot_id: BootId::from_bytes([8; 16]),
+        event_id: EventId::new(4),
+    });
+    assert!(!row.valid());
+}
+
+#[test]
+fn udp_operations_are_directional_and_zero_is_not_unknown() {
+    let mut f = attempt();
+    f.phase = NetPhase::UdpSend;
+    assert!(!f.valid());
+    f.connection.protocol = Protocol::Udp;
+    f.traffic = Some(traffic());
+    assert!(f.valid());
+    let json = serde_json::to_string(&f).unwrap();
+    assert!(json.contains(
+        r#""phase":"udp_send","socket":{"netns":"1","lifetime":"18446744073709551615"}"#
+    ));
+    assert!(json.contains(r#""traffic":{"source":"syscall","sent":"0"}"#));
+    for bad in ["0", "\"00\"", "\"-1\""] {
+        let invalid = json.replace(r#""0""#, bad);
+        assert!(serde_json::from_str::<NetworkFact>(&invalid).is_err());
+    }
+    f.phase = NetPhase::UdpReceive;
+    f.connection.direction = Some(Direction::Inbound);
+    assert!(!f.valid());
+    let mut t = Traffic {
+        sent: None,
+        ..traffic()
+    };
+    assert!(!t.valid());
+    t.received = Some(8);
+    f.traffic = Some(t);
+    assert!(f.valid());
+    t.received_packets = Some(0);
+    assert!(!t.valid());
+    f.traffic = None;
+    f.connection.direction = None;
+    f.connection.remote = None;
+    for phase in [NetPhase::UdpOpen, NetPhase::UdpClose] {
+        f.phase = phase;
+        assert!(f.valid());
+    }
+    f.socket = None;
+    assert!(!f.valid());
+}
+
+#[test]
+fn no_sender_claim_from_socket_counters() {
+    let mut f = attempt();
+    f.phase = NetPhase::Transfer;
+    assert!(!f.valid());
+    f.actor = NetActor::Originator;
+    f.traffic = Some(traffic());
+    assert!(!f.valid());
+    let t = Traffic {
+        source: ByteSource::SocketCounter,
+        received: Some(u64::MAX),
+        ..traffic()
+    };
+    f.traffic = Some(t);
+    assert!(f.valid());
+    let mut bucket = TrafficBucket {
+        start: MonoTime::from_nanos(50),
+        end: NOW,
+        socket: f.socket,
+        connection: f.connection,
+        process: f.process,
+        executable: None,
+        traffic: t,
+    };
+    assert!(!bucket.valid());
+    bucket.process = None;
+    assert!(bucket.valid());
+    let mut p = page();
+    p.traffic = List::from_items([bucket]);
+    assert!(!p.valid());
+    p.coverage.accounting = true;
+    assert!(p.valid());
+}
+
+#[test]
+fn dns_requires_canonical_questions_complete_answers_and_active_scope() {
+    let mut d = question();
+    assert!(d.valid_at(NOW));
+    assert!(!d.valid_at(MonoTime::from_nanos(300_000_000_100)));
+    d.question = NameText::from("Example.com");
+    assert!(!d.valid());
+    d = question();
+    d.answer = Some("192.0.2.4".parse().unwrap());
+    assert!(!d.valid());
+    d.ttl_s = Some(1);
+    d.expires = Some(MonoTime::from_nanos(1_000_000_101));
+    assert!(!d.valid());
+    d.expires = Some(MonoTime::from_nanos(1_000_000_100));
+    assert!(d.valid_at(NOW));
+    assert!(!d.valid_at(d.expires.unwrap()));
+    let mut p = page();
+    p.dns = List::from_items([d.clone()]);
+    p.coverage.dns = true;
+    assert!(!p.valid());
+    p.coverage.udp = true;
+    assert!(p.valid());
+    p.coverage.paused = true;
+    assert!(!p.valid());
+    d.qtype = 28;
+    assert!(!d.valid());
+    d.answer = Some("2001:db8::1".parse().unwrap());
+    assert!(d.valid());
+    d.netns = None;
+    assert!(!d.valid());
+}
+
+#[test]
+fn pages_are_bounded_ordered_exclusive_and_retention_scoped() {
+    let mut p = page();
+    let mut params = NetworkParams {
+        before: Some(6),
+        limit: 1,
+    };
+    p.next_before = Some(5);
+    assert!(p.valid_for(&params));
+    params.before = Some(5);
+    assert!(!p.valid_for(&params));
+    let mut older = page();
+    older.records = List::from_items([record(4)]);
+    assert!(older.continues(&p, &params));
+    older.generation += 1;
+    assert!(!older.continues(&p, &params));
+    older.generation = p.generation;
+    older.gaps.cursor_lost = true;
+    assert!(!older.continues(&p, &params));
+    params.before = None;
+    p.records = List::from_items([record(6), record(5)]);
+    assert!(p.valid());
+    assert!(!p.valid_for(&params));
+    p.records = List::from_items([record(4), record(5)]);
+    assert!(!p.valid());
+    p.records = List::from_items((1..=65).rev().map(record));
+    p.next_before = None;
+    assert!(!p.valid());
+    let mut old = record(1);
+    old.boot_id = BootId::from_bytes([9; 16]);
+    old.fact.wall = WallTime::from_unix_nanos(999_000_000);
+    p.records = List::from_items([old]);
+    assert!(!p.valid());
+    p.coverage.history_ms = 1;
+    assert!(!p.valid());
+    p.coverage.history_ms = 2;
+    p.next_before = Some(777);
+    assert!(p.valid());
+    p.gaps.cursor_lost = true;
+    assert!(!p.valid());
+}
+
+#[test]
+fn v1_network_wire_is_additive_but_rejects_out_of_scope_data() {
+    let request =
+        RequestLine::decode(br#"{"v":1,"id":"1","type":"network.list","body":{}}"#).unwrap();
+    assert_eq!(
+        request.request,
+        crate::Request::NetworkList(NetworkParams::default())
+    );
+    let mut p = page();
+    p.gaps.ring = Some(u64::MAX);
+    let line = |p| ResponseLine {
+        id: Some(RequestId::new(1)),
+        response: Response::Network(Box::new(p)),
+    };
+    let expected = line(p.clone());
+    let json = String::from_utf8(expected.encode().unwrap()).unwrap();
+    assert!(json.starts_with(r#"{"v":1,"id":"1","type":"network","body":{"boot_id":"#));
+    assert!(json.contains(r#""at":"100","wall":"1000000000","generation":"1","records":["#));
+    assert!(json.contains(r#""gaps":{"cursor_lost":false,"ring":"18446744073709551615"}"#));
+    let future = json.replacen(r#""body":{"#, r#""body":{"future":1,"#, 1);
+    assert_eq!(
+        ResponseLine::decode(future.as_bytes()),
+        Ok(Decoded::Message(expected))
+    );
+    let denied = json.replace(r#""enabled":true"#, r#""enabled":false"#);
+    assert_eq!(
+        ResponseLine::decode(denied.as_bytes()),
+        Err(LineError::InvalidBody)
+    );
+    p.coverage.enabled = false;
+    assert_eq!(line(p).encode(), Err(LineError::InvalidBody));
+}
+
+#[test]
+fn reload_can_narrow_but_never_expand_live_scope() {
+    let enabled = Config::from_toml_str(
+        "[agent]\nnetwork_monitor = true\nnetwork_accounting = true\nnetwork_detection = true\nudp_monitor = true\ndns_queries = true\n[store]\nnetwork_history_ms = 60000",
+    ).unwrap();
+    let restricted =
+        Config::from_toml_str("agent.network_monitor = true\nstore.network_history_ms = 2000")
+            .unwrap();
+    let legacy =
+        Config::from_toml_str("agent.udp_monitor = true\nagent.dns_queries = true").unwrap();
+    let mut scope = NetworkCoverage::from(&enabled);
+    assert!(scope.enabled && scope.udp && scope.dns && scope.accounting && scope.detection);
+    assert_eq!(scope.history_ms, 60_000);
+    assert!(scope.restrict(&restricted));
+    assert_eq!(scope, NetworkCoverage::from(&restricted));
+    assert!(!scope.restrict(&enabled));
+    assert_eq!(scope.history_ms, 2_000);
+    assert!(scope.restrict(&legacy));
+    assert_eq!(scope, NetworkCoverage::default());
+    assert!(!scope.restrict(&enabled));
+    assert_eq!(scope, NetworkCoverage::default());
+}
+
+#[test]
+fn full_pages_fit_one_line_and_display_matches_expire() {
+    let label = NameText::from("\\".repeat(256).as_str());
+    let mut item = PeerContext {
+        peer: "192.0.2.4".parse().unwrap(),
+        prefix: "192.0.2.0".parse().unwrap(),
+        prefix_len: 24,
+        source: label.clone(),
+        generation: 9,
+        published: WALL,
+        expires: WallTime::from_unix_nanos(2_000_000_000),
+        country: Some(label.clone()),
+        country_code: None,
+        asn: Some(64496),
+        organization: Some(label),
+    };
+    assert!(!item.valid_at(item.expires));
+    item.prefix_len = 32;
+    assert!(!item.valid_at(WALL));
+    item.prefix = item.peer;
+    assert!(item.valid_at(WALL));
+    let mut p = page();
+    p.coverage.udp = true;
+    p.coverage.dns = true;
+    p.coverage.accounting = true;
+    p.context = Some(List::from_items(vec![item; NETWORK_PAGE_SIZE]));
+    p.records = List::from_items((1..=64).rev().map(record));
+    p.dns = List::from_items(vec![question(); NETWORK_PAGE_SIZE]);
+    let bucket = TrafficBucket {
+        start: MonoTime::from_nanos(2),
+        end: NOW,
+        socket: attempt().socket,
+        connection: attempt().connection,
+        process: attempt().process,
+        executable: None,
+        traffic: traffic(),
+    };
+    p.traffic = List::from_items(vec![bucket; NETWORK_PAGE_SIZE]);
+    let line = ResponseLine {
+        id: Some(RequestId::new(u64::MAX)),
+        response: Response::Network(Box::new(p)),
+    };
+    let encoded = line.encode().unwrap();
+    assert_eq!(ResponseLine::decode(&encoded), Ok(Decoded::Message(line)));
+}

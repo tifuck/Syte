@@ -33,6 +33,44 @@ The types describe the wire format, not which events a sensor produces:
   Live `Exec.fileless` requires zero links at exec and verified `/proc`
   evidence. Startup tree hints are not exec events. `net.connect` records
   a TCP attempt, not delivery or success.
+- `network.rs`: separate opt-in evidence, not events or sampled holders.
+  The read-only v1 `network.list` request (`NetworkParams`) accepts an
+  optional exclusive positive decimal `before` and numeric `limit` (1–64,
+  default 64). One `network` reply (`NetworkPage`) gives `boot_id`, `at`,
+  `wall`, `generation`, optional `next_before`, `records`, `traffic`, `dns`,
+  optional `context`, `coverage` and `gaps`. Each evidence list holds at
+  most 64 entries, never truncated. All `u64` fields are decimal strings;
+  `at` and other monotonic times use BOOTTIME nanoseconds, `wall` uses
+  Unix nanoseconds. Optional fields are omitted, not zero-filled.
+  - `NetworkRecord` is `boot_id`, `seq`, `fact`, optional `event` and
+    `executable`. `seq` descends within each run. In memory `next_before`
+    is the last `seq`; in persistent history it is a separate store cursor.
+    Check `valid_for(&params)` and, when paging, `continues(&previous,
+    &params)`. Discard cached results on access loss, pause, boot or policy
+    generation change. A lost cursor is a gap, not an end-of-history claim.
+  - `NetworkFact` carries `at`, `wall`, `phase`, `connection`, `actor` and
+    optional `socket` (`netns`, opaque `lifetime`), `process`, `cgroup`,
+    `ifindex`, `started`, positive `errno`, `traffic`. Phases: `listen`,
+    `accept`, `attempt`, `established`, `failed`, `closed`, `udp_open`,
+    `udp_send`, `udp_receive`, `udp_close`, `transfer`. Actors: `caller`,
+    `originator` (not a sender claim) or `unknown`. Call `valid()` before
+    admission. No history or holder record is a live detector input.
+  - `Traffic` has `source` (`socket_counter` or `syscall`), optional `sent`,
+    `received`, `sent_packets`, `received_packets`. `TrafficBucket` gives
+    `start`, `end`, `connection`, `traffic` deltas and optional `socket`,
+    `process`, `executable`. Never combine sources or attribute socket
+    deltas to an application from its earlier connection alone.
+  - `DnsEvidence` has `at`, `local`, `remote` in question direction,
+    `question`, `qtype`, optional `netns`, `requester` and, for matched
+    answers, `answer`, `ttl_s`, `expires`. Current run only. `valid_at(now)`
+    expires evidence at five minutes or answer expiry, whichever is first.
+    Neither names nor optional `PeerContext` rows belong in stored records.
+    Context is display-only by peer address; omit without approved local data.
+  - `NetworkCoverage` gives `enabled`, `udp`, `dns`, `accounting`,
+    `detection`, `history_ms`, `paused`, and up to 16 `checks`
+    (`CoverageCheck`). Opt-ins are not proof of live coverage. `NetworkGaps`
+    reports `cursor_lost` and optional counts `tracking`, `ring`, `invalid`,
+    `queue`, `history`, `traffic`, `dns`, `store`; missing means unknown.
 - `bounded.rs`: `Text` (paths, names, arguments: bounded, truncation flag,
   exact bytes with non-UTF-8 as hex), `Argv` and `List`.
 - `limits.rs`: every size limit, in one place.
@@ -94,9 +132,17 @@ The types describe the wire format, not which events a sensor produces:
   is the product name in one place; `CONFIG_PATH` the file and
   `SOCKET_PATH` the default control socket, both derived from it. The module
   docs give the conventions for new keys and what a reader of the file
-  must check. `Config::agent()` exposes four default-off, restart-only
+  must check. `Config::agent()` exposes default-off, restart-only
   booleans: `udp_monitor`, `dns_queries` (requires `udp_monitor`),
-  `scan_downloads` and `watch_user_persistence`.
+  `network_monitor`, `network_accounting`, `network_detection`,
+  `scan_downloads` and `watch_user_persistence`. Accounting, live audit
+  detection and nonzero `Config::store().network_history_ms.get()` require
+  `network_monitor`. `NetworkHistoryMs` ranges from 0 (default, no disk
+  history) to 604800000 (seven days). For the new stream initialize
+  `NetworkCoverage::from(&config)` at startup; on each accepted reload call
+  `coverage.restrict(&file)` with the requested config, not the merged one.
+  Invalidate affected queues, caches and cursors on narrowing. Expanding
+  access or retention requires restart. Legacy UDP settings remain independent.
   `ResponseConfig` adds three reloadable fields: `pre_exec_list`
   (`String`), `pre_exec_timeout_ms` (`u16`) and `pre_exec_max_bytes` (`u64`).
   [Validation](../../docs/architecture/OVERVIEW.md#configuration) checks syntax and limits,
