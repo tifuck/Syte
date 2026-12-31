@@ -187,7 +187,7 @@ pub(crate) struct DnsSend {
 /// row may be used after its scope epoch changes. Deliberately no Debug.
 #[cfg_attr(
     not(test),
-    allow(dead_code, reason = "DTO consumed by the optional live network worker")
+    allow(dead_code, reason = "the matcher's own tests check the transaction")
 )]
 #[derive(Clone)]
 pub(crate) struct DnsEvidence {

@@ -21,6 +21,9 @@
 //! `sensor.process.attached` tracks live exec coverage; `fork.attached`,
 //! `exit.attached` and `connect.attached` (outbound TCP `net.connect`,
 //! P2.2.1) under the same prefix track the other hooks.
+//! With `agent.network_monitor` the same sensor also reports socket operations
+//! ([`SocketTap`]). Those hooks are optional too; the network worker reports
+//! their state (`network` module).
 //! A failed optional hook leaves the others running. Each failure, including
 //! running unprivileged or failing to load or attach, logs an error and
 //! raises a stored health alert (`agent:sensor-failed`, [`HealthRelay`]). A
@@ -63,11 +66,14 @@
 use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use syte_common::{Counter, EventKind, Ident, Sensor, SensorContext, SensorError};
+use syte_common::{Counter, EventKind, Ident, NetworkFact, Sensor, SensorContext, SensorError};
 use syte_engine::alert::AgentAlert;
-use syte_sensor_linux::exec::{ExecCounters, ExecCountersSnapshot, ExecSensor, ProcessAttachment};
+use syte_sensor_linux::exec::{
+    ExecCounters, ExecCountersSnapshot, ExecSensor, NetworkOptions, ProcessAttachment,
+};
 
 use crate::pipeline::{CounterSource, PipelineStats};
 use crate::probe::features::{BTF_CAPABILITY, RING_BUFFER_CAPABILITY};
@@ -223,10 +229,14 @@ impl Sensor for Promised {
     }
 }
 
+/// Where and how the process sensor also reports socket operations. Present
+/// only with `agent.network_monitor`; without it no further hook attaches.
+pub type SocketTap = (NetworkOptions, SyncSender<NetworkFact>);
+
 /// The sensors of this build: the test hooks' in test-hook builds, else
 /// the process sensor when its program is embedded and `host` allows it
 /// (module docs).
-pub fn registered(host: &Host) -> Registered {
+pub fn registered(host: &Host, sockets: Option<SocketTap>) -> Registered {
     let mock = test_hooks::sensors();
     if !mock.is_empty() {
         return Registered {
@@ -237,11 +247,11 @@ pub fn registered(host: &Host) -> Registered {
             requires: &[],
         };
     }
-    register(EXEC_OBJECT, host)
+    register(EXEC_OBJECT, host, sockets)
 }
 
 /// The process sensor for `object` (bytes and digest), or none.
-fn register(object: Option<(&[u8], &str)>, host: &Host) -> Registered {
+fn register(object: Option<(&[u8], &str)>, host: &Host, sockets: Option<SocketTap>) -> Registered {
     let Some((bytes, digest)) = object else {
         log::warn!(
             "process sensor not built in (no exec-sensor object embedded at build time): \
@@ -293,6 +303,10 @@ fn register(object: Option<(&[u8], &str)>, host: &Host) -> Registered {
                 ..HealthRelay::default()
             });
             let relay = Arc::clone(&health);
+            let sensor = match sockets {
+                Some((options, tx)) => sensor.with_network(options, tx),
+                None => sensor,
+            };
             let sensor = sensor.on_attach(move |report| relay.process_attached(report));
             let counters = sensor.counters();
             Registered {
@@ -453,7 +467,7 @@ fn push(out: &mut Vec<Counter>, name: &str, value: u64) {
 /// Register only; the placeholder object must never be loaded.
 #[cfg(test)]
 pub(crate) fn with_embedded_object(host: &Host) -> Registered {
-    register(Some((b"\x7fELF", "00")), host)
+    register(Some((b"\x7fELF", "00")), host, None)
 }
 
 #[cfg(test)]
@@ -635,7 +649,7 @@ mod tests {
     #[test]
     fn registration_alone_raises_nothing() {
         assert!(
-            !register(None, &initial())
+            !register(None, &initial(), None)
                 .health
                 .pending
                 .load(Ordering::Acquire)
@@ -650,7 +664,7 @@ mod tests {
 
     #[test]
     fn a_build_without_the_object_registers_nothing_and_says_so() {
-        let registered = register(None, &initial());
+        let registered = register(None, &initial(), None);
         assert!(registered.sensors.is_empty());
         assert!(registered.exec.is_none());
         assert!(registered.health.seed.is_none());
@@ -705,6 +719,37 @@ mod tests {
     }
 
     #[test]
+    fn socket_events_need_the_monitoring_tap_and_add_their_own_counters() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let options = NetworkOptions {
+            events: true,
+            ..NetworkOptions::default()
+        };
+        let object = Some((&b"\x7fELF"[..], "00"));
+        let with = register(object, &initial(), Some((options, tx)));
+        let extra = [
+            EventKind::NetListen,
+            EventKind::NetAccept,
+            EventKind::NetClose,
+        ];
+        let without = with_embedded_object(&initial());
+        for kind in extra {
+            assert!(with.sensors[0].kinds().contains(&kind));
+            assert!(!without.sensors[0].kinds().contains(&kind));
+        }
+        let kinds = with.sensors[0].kinds();
+        let connects = kinds.iter().filter(|k| **k == EventKind::NetConnect);
+        assert_eq!(connects.count(), 1);
+        assert_eq!(names(with.counters[0].as_ref()).len(), 55);
+        drop(with);
+        // The sensor held the only sender.
+        assert!(matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
     fn other_or_unknown_namespaces_keep_the_promised_sensor_out_and_raise_health() {
         let other = || NsState::NonInitial { ino: 4_026_532_900 };
         let unknown = || NsState::Unknown("unreadable".to_owned());
@@ -735,7 +780,7 @@ mod tests {
                 "{namespaces:?}"
             );
             // Nothing was promised without the object: no health signal.
-            let without = register(None, &host);
+            let without = register(None, &host, None);
             assert!(without.sensors.is_empty());
             assert_eq!(
                 names(without.counters[0].as_ref()),
@@ -792,7 +837,7 @@ mod tests {
             assert_eq!(counters[0], ("sensor.process.built_in".to_owned(), 1));
             assert_eq!(counters[1], ("sensor.process.attached".to_owned(), 0));
             // Without the object nothing is required or raised.
-            let without = register(None, &host);
+            let without = register(None, &host, None);
             assert!(without.requires.is_empty());
             assert!(!without.health.pending.load(Ordering::Acquire));
         }

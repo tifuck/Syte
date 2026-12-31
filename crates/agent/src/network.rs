@@ -2,17 +2,21 @@
 //! holders and packet history. A worker is the only producer of records and
 //! live detector inputs. Readers never replay either into the worker.
 
+mod context;
+mod feed;
+mod health;
 mod history;
 mod journal;
 mod traffic;
 
+pub(crate) use feed::{Feed, Inputs, Sources, Tap};
 pub(crate) use history::PendingHistory;
 pub use history::{HistoryRead, Retained};
 
 use std::collections::VecDeque;
 use std::io;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -22,8 +26,11 @@ use syte_common::{
     WallTime,
 };
 
+use self::context::Context;
+use self::health::{Health, Source};
 use self::journal::Journal;
 use crate::alerts::health_clock;
+use crate::daemon::datagrams::Datagrams;
 
 const INBOX_MAX: usize = 256;
 const SECOND: u64 = 1_000_000_000;
@@ -78,6 +85,9 @@ pub(crate) struct Permit {
     generation: u64,
     expires: u64,
     wall_expires: Option<u64>,
+    // Set only when names or peer context are part of the value.
+    names: Option<u64>,
+    context: Option<u64>,
 }
 
 impl Permit {
@@ -87,6 +97,8 @@ impl Permit {
             generation: scope.generation,
             expires: u64::MAX,
             wall_expires: None,
+            names: scope.names,
+            context: None,
         }
     }
 
@@ -100,6 +112,12 @@ impl Permit {
             || self
                 .wall_expires
                 .is_some_and(|end| wall.as_unix_nanos() >= end)
+            || self
+                .names
+                .is_some_and(|epoch| shared.names_epoch() != Some(epoch))
+            || self
+                .context
+                .is_some_and(|epoch| lock(&shared.context).epoch() != epoch)
         {
             return None;
         }
@@ -109,6 +127,10 @@ impl Permit {
 
 struct Scope {
     settings: NetworkCoverage,
+    // The last valid file, for reporting only. Never widens `settings`.
+    requested: NetworkCoverage,
+    // The packet window that names in this view belong to ([`Names`]).
+    names: Option<u64>,
     udp_verified: bool,
     restricted: bool,
     generation: u64,
@@ -123,6 +145,15 @@ impl Scope {
 
     fn udp(&self) -> bool {
         self.settings.udp && self.udp_verified
+    }
+
+    fn for_names(&self, epoch: u64) -> Self {
+        Self {
+            settings: self.settings.clone(),
+            requested: self.requested.clone(),
+            names: Some(epoch),
+            ..*self
+        }
     }
 
     fn coverage(&self, hooks: &Hooks) -> NetworkCoverage {
@@ -184,6 +215,16 @@ impl Scope {
     }
 }
 
+/// The effective opt-ins at one moment, before any source verification.
+#[derive(Clone, Copy)]
+struct Policy {
+    generation: u64,
+    active: bool,
+    udp: bool,
+    dns: bool,
+    accounting: bool,
+}
+
 enum Input {
     Fact(NetworkFact, Option<EventKey>, Option<FileId>),
     Dns(DnsEvidence),
@@ -193,7 +234,17 @@ enum Input {
 struct Inbox {
     pending: VecDeque<(u64, Input)>,
     gaps: NetworkGaps,
+    // Last admission per source on the boot clock, 0 if none.
+    seen: [u64; Source::COUNT],
     stopped: bool,
+}
+
+/// Names from one uninterrupted packet window. A pause or loss there revokes
+/// them without discarding socket evidence, which has a source of its own.
+struct Names {
+    epoch: Option<u64>,
+    since: MonoTime,
+    journal: Journal,
 }
 
 struct Shared {
@@ -203,7 +254,37 @@ struct Shared {
     inbox: Mutex<Inbox>,
     wake: Condvar,
     journal: Mutex<Journal>,
+    names: Mutex<Names>,
+    // Unset for a caller that supplies its own names through `try_dns`.
+    packets: OnceLock<Option<Arc<Datagrams>>>,
+    context: Mutex<Context>,
+    health: Mutex<Vec<Health>>,
     control: Mutex<Weak<crate::control::tap::Hub>>,
+}
+
+impl Shared {
+    fn names_epoch(&self) -> Option<u64> {
+        match self.packets.get() {
+            None => Some(0),
+            Some(source) => source.as_ref()?.dns_epoch(),
+        }
+    }
+
+    /// The names of the current packet window, dropping any earlier ones.
+    fn names(&self) -> MutexGuard<'_, Names> {
+        let epoch = self.names_epoch();
+        let mut names = lock(&self.names);
+        if names.epoch != epoch {
+            names.epoch = epoch;
+            names.since = health_clock().0;
+            names.journal.clear();
+        }
+        names
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Cheaply cloned ingress and read handle. Keep the returned [`Worker`] alive.
@@ -242,6 +323,8 @@ impl Network {
             hooks,
             scope: RwLock::new(Scope {
                 settings: NetworkCoverage::from(config),
+                requested: NetworkCoverage::from(config),
+                names: None,
                 udp_verified: false,
                 restricted: false,
                 generation: 0,
@@ -251,8 +334,27 @@ impl Network {
             inbox: Mutex::default(),
             wake: Condvar::new(),
             journal: Mutex::default(),
+            names: Mutex::new(Names {
+                epoch: Some(0),
+                since: MonoTime::from_nanos(0),
+                journal: Journal::default(),
+            }),
+            packets: OnceLock::new(),
+            context: Mutex::default(),
+            health: Mutex::default(),
             control: Mutex::default(),
         }))
+    }
+
+    fn policy(&self) -> Policy {
+        let scope = self.0.scope.read().unwrap_or_else(PoisonError::into_inner);
+        Policy {
+            generation: scope.generation,
+            active: scope.active(),
+            udp: scope.settings.udp,
+            dns: scope.settings.dns,
+            accounting: scope.settings.accounting,
+        }
     }
 
     /// Current network policy generation, also carried by pages and tickets.
@@ -268,6 +370,7 @@ impl Network {
     /// Expanding an opt-in requires a new worker after restart.
     pub fn restrict(&self, file: &Config) -> bool {
         self.change(|s| {
+            s.requested = NetworkCoverage::from(file);
             let changed = s.settings.restrict(file);
             s.restricted |= changed;
             changed
@@ -322,11 +425,14 @@ impl Network {
         inbox.stopped = scope.stopped;
         inbox.pending.clear();
         inbox.gaps = NetworkGaps::default();
+        inbox.seen = Default::default();
         self.0
             .journal
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        lock(&self.0.names).journal.clear();
+        lock(&self.0.context).revoke();
         self.0.wake.notify_one();
         // Even clients stalled on an earlier response must promptly discard
         // any unsent pages. Do not wait for the socket to become writable.
@@ -362,6 +468,12 @@ impl Network {
     /// the requester; neither this worker nor a client joins by address.
     pub fn try_dns(&self, dns: DnsEvidence) -> bool {
         self.enqueue(Input::Dns(dns))
+    }
+
+    /// As [`Self::try_dns`], only while the packet window that produced the
+    /// row is still the current one.
+    fn try_names(&self, epoch: u64, dns: DnsEvidence) -> bool {
+        self.0.names_epoch() == Some(epoch) && self.try_dns(dns)
     }
 
     /// Report measured loss **increments**. Omitted counters remain unknown.
@@ -410,7 +522,7 @@ impl Network {
                     && image.is_none_or(|i| f.process.is_some() && i.object() != 0)
             }
             Input::Dns(d) => {
-                if !scope.udp() || !scope.settings.dns {
+                if !scope.udp() || !scope.settings.dns || self.0.names_epoch().is_none() {
                     return false;
                 }
                 d.at >= scope.since && d.valid_at(at)
@@ -424,6 +536,9 @@ impl Network {
         if inbox.pending.len() >= INBOX_MAX {
             bump(&mut inbox.gaps.queue);
             return false;
+        }
+        for source in Source::of(&input).into_iter().flatten() {
+            inbox.seen[source as usize] = at.as_nanos();
         }
         inbox.pending.push_back((scope.generation, input));
         self.0.wake.notify_one();
@@ -460,10 +575,30 @@ impl Network {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         journal.expire(&scope, now);
-        if let Some((generation, input)) = next
-            && generation == scope.generation
-        {
-            journal.record(&self.0, &scope, input, now);
+        let next = next.filter(|(generation, _)| *generation == scope.generation);
+        let name = match next {
+            Some((_, Input::Dns(d))) => Some(d),
+            Some((_, input)) => {
+                journal.record(&self.0, &scope, input, now);
+                None
+            }
+            None => None,
+        };
+        drop(journal);
+        if !scope.settings.dns {
+            return;
+        }
+        let mut names = self.0.names();
+        let Some(epoch) = names.epoch else { return };
+        let scope = scope.for_names(epoch);
+        names.journal.expire(&scope, now);
+        if let Some(d) = name {
+            if d.at < names.since {
+                // Queued before the packet window was replaced.
+                bump(&mut lock(&self.0.inbox).gaps.dns);
+            } else {
+                names.journal.record(&self.0, &scope, Input::Dns(d), now);
+            }
         }
     }
 
@@ -496,16 +631,50 @@ impl Network {
                 return None;
             }
         }
-        let gaps = self.0.inbox.lock().ok()?.gaps;
+        let (gaps, seen) = {
+            let inbox = self.0.inbox.lock().ok()?;
+            (inbox.gaps, inbox.seen)
+        };
         let mut journal = self.0.journal.lock().ok()?;
-        journal.page(
-            &self.0,
-            &scope,
-            params,
-            gaps,
-            health_clock(),
-            history.map(|(_, rows)| rows),
-        )
+        let mut names = self.0.names();
+        let now = health_clock();
+        let rows = history.map(|(_, rows)| rows);
+        let (mut page, mut permit) = journal.page(&self.0, &scope, params, gaps, now, rows)?;
+        drop(journal);
+        if page.coverage.dns
+            && let Some(epoch) = names.epoch
+        {
+            let (found, until) = names.journal.page(
+                &self.0,
+                &scope.for_names(epoch),
+                NetworkParams::default(),
+                NetworkGaps::default(),
+                now,
+                None,
+            )?;
+            merge(&mut page.gaps, found.gaps);
+            if !found.dns.items().is_empty() {
+                page.dns = found.dns;
+                permit.names = until.names;
+                permit.expires = permit.expires.min(until.expires);
+            }
+        }
+        page.coverage.dns &= names.epoch.is_some();
+        drop(names);
+        let mut health = lock(&self.0.health).clone();
+        if scope.active() {
+            let mut context = lock(&self.0.context);
+            context.attach(scope.generation, &mut page, &mut permit);
+            health.push(context.health(scope.generation));
+        }
+        page.coverage.checks = health::overlay(
+            &page.coverage,
+            &scope.requested,
+            &health,
+            &seen,
+            now.0.as_nanos(),
+        );
+        page.valid_for(&params).then_some((page, permit))
     }
 }
 
