@@ -36,9 +36,9 @@ use syte_common::{
     AlertsTailParams, AllowlistRemoveParams, BootId, CONFIG_PATH, Config, ConfigReloadParams,
     ConfigShowParams, Cursor, EndReason, ErrorCode, EventKey, EventsTailParams,
     INCIDENTS_PAGE_SIZE, IncidentsListParams, IncidentsShowParams, KindFilter, Mode, NAME,
-    ObservationsParams, PageSize, PathText, ProcessesListParams, Request, RequestType,
-    RespondParams, RespondResult, Response, ResponseLine, RulesResetParams, SCHEMA_VERSION,
-    ScanFile, ScanParams, ScanSummary, SkipReason, StatusParams,
+    NetworkParams, ObservationsParams, PageSize, PathText, ProcessesListParams, Request,
+    RequestType, RespondParams, RespondResult, Response, ResponseLine, RulesResetParams,
+    SCHEMA_VERSION, ScanFile, ScanParams, ScanSummary, SkipReason, StatusParams,
 };
 use syte_trusted_files::config_file::{self, LoadError, Origin};
 
@@ -143,6 +143,16 @@ commands:
                                   sockets and both gap counts; optional recent
                                   TCP flows and UDP activity are independent.
                                   Refreshed at most every 5 s, stale samples flagged
+  network [--before <cursor>] [--limit <n>] [--json]
+          [--protocol <tcp|udp>] [--direction <inbound|outbound>]
+          [--process <boot>/<pid>@<start_ns>]
+                                  opt-in evidence, not current socket holders;
+                                  newest page first (1 to 64, default 64);
+                                  --before excludes the supplied cursor;
+                                  start fresh if the cursor is lost.
+                                  Traffic and DNS are current-run windows.
+                                  Filters apply to text only, after paging;
+                                  --json prints the whole validated page
   allowlist list [--before <id>] [--json]
                                   up to 8 stored entries, newest id first
   actions list [--before <seq>] [--json]
@@ -357,6 +367,11 @@ fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
             Request::Observations(ObservationsParams {}),
             *json,
         ),
+        Command::Network {
+            params,
+            filter,
+            json,
+        } => network(&options.socket, *params, filter, *json).and_then(|shown| print(&shown)),
         Command::Processes { json } => processes(&options, *json),
         Command::EventsTail {
             kinds,
@@ -483,6 +498,36 @@ fn snapshot(options: &Options, request: Request, json: bool) -> Result<u8, Failu
     })?;
     text.push('\n');
     print(&text)
+}
+
+/// One page only. No retries, cached evidence or substitution of sampled holders.
+fn network(
+    socket: &Path,
+    params: NetworkParams,
+    filter: &args::NetworkFilter,
+    json: bool,
+) -> Result<String, Failure> {
+    let mut conn = Conn::connect_until(socket, Instant::now() + status_timeout())?;
+    conn.send(Request::NetworkList(params))?;
+    let (raw, item) = conn.next_item()?.ok_or_else(Failure::closed)?;
+    let Item::Message(line) = item else {
+        return Err(unreadable(&raw));
+    };
+    let Response::Network(page) = line.response else {
+        return Err(Failure::unexpected(&line.response));
+    };
+    if !page.valid_for(&params) {
+        return Err(Failure::new(
+            EXIT_PROTOCOL,
+            "network page does not match the requested limit or cursor".into(),
+        ));
+    }
+    if json {
+        output::terminal_json(&page)
+            .map_err(|e| Failure::new(EXIT_ERROR, format!("cannot encode the network page: {e}")))
+    } else {
+        Ok(output::network(&page, filter))
+    }
 }
 
 fn processes(options: &Options, json: bool) -> Result<u8, Failure> {
@@ -1767,7 +1812,7 @@ fn respond(options: &Options, params: &RespondParams, json: bool) -> Result<u8, 
         ActionOutcome::Failed { .. } => EXIT_ACTION_FAILED,
     };
     let shown = if json {
-        output::respond_json(&result).map_err(|e| {
+        output::terminal_json(&result).map_err(|e| {
             Failure::new(EXIT_ERROR, format!("cannot encode the manual action: {e}"))
         })?
     } else {
@@ -2100,6 +2145,9 @@ fn permission_message(path: &str) -> String {
          the agent's admin group (`{NAME}` unless agent.toml sets control.admin_group)"
     )
 }
+
+#[cfg(test)]
+mod network_tests;
 
 #[cfg(test)]
 mod tests {

@@ -10,10 +10,11 @@ use std::path::PathBuf;
 
 use syte_common::limits::{KIND_FILTER_MAX, PAGE_MAX_ITEMS};
 use syte_common::{
-    AlertsListParams, AlertsTailParams, AllowlistAddParams, BootId, Cursor, EventId, EventKey,
-    EventKind, INCIDENTS_PAGE_SIZE, Ident, IncidentsListParams, ManualAction, MessageText, Mode,
-    NameText, PageSize, RecordsParams, RespondParams, RulesListParams, RulesSetParams, SOCKET_PATH,
-    Severity, Text, WallTime,
+    AlertsListParams, AlertsTailParams, AllowlistAddParams, BootId, Cursor, Direction, EventId,
+    EventKey, EventKind, INCIDENTS_PAGE_SIZE, Ident, IncidentsListParams, ManualAction,
+    MessageText, Mode, NETWORK_PAGE_SIZE, NameText, NetworkParams, PageSize, ProcessKey, Protocol,
+    RecordsParams, RespondParams, RulesListParams, RulesSetParams, SOCKET_PATH, Severity, Text,
+    WallTime,
 };
 
 /// What to do.
@@ -28,6 +29,12 @@ pub enum Command {
     Processes { json: bool },
     /// `observations [--json]`: one sample of the live process list.
     Observations { json: bool },
+    /// `network`: one page of independent network evidence.
+    Network {
+        params: NetworkParams,
+        filter: NetworkFilter,
+        json: bool,
+    },
     /// `rules list [--offset <n>] [--json]`.
     RulesList { params: RulesListParams, json: bool },
     /// `allowlist list [--before <id>] [--json]`.
@@ -168,6 +175,14 @@ pub enum Command {
     Version,
 }
 
+/// Local display filters. Never change the page, cursor or scope sent over IPC.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetworkFilter {
+    pub protocol: Option<Protocol>,
+    pub direction: Option<Direction>,
+    pub process: Option<(BootId, ProcessKey)>,
+}
+
 /// The parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
@@ -256,6 +271,7 @@ fn parse_command(args: &mut impl Iterator<Item = OsString>) -> Result<Command, S
                 _ => Command::Observations { json },
             })
         }
+        "network" => parse_network(args),
         "scan" => parse_scan(args),
         "events" => {
             let sub = args.next().ok_or("`events` needs a subcommand: tail")?;
@@ -433,6 +449,72 @@ fn parse_records_list(
         ));
     }
     parse_records(args, name)
+}
+
+fn parse_network(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let (mut before, mut limit, mut protocol, mut direction, mut process) =
+        (None, None, None, None, None);
+    let mut json = false;
+    while let Some(arg) = args.next() {
+        match text(&arg)? {
+            "--json" => json = true,
+            "--before" => once(&mut before, args, "--before", "a cursor")?,
+            "--limit" => once(&mut limit, args, "--limit", "a number")?,
+            "--protocol" => once(&mut protocol, args, "--protocol", "tcp or udp")?,
+            "--direction" => once(&mut direction, args, "--direction", "inbound or outbound")?,
+            "--process" => once(&mut process, args, "--process", "<boot>/<pid>@<start_ns>")?,
+            other => return Err(unknown("network", other)),
+        }
+    }
+    let mut params = NetworkParams::default();
+    if let Some(value) = before {
+        params.before = Some(
+            decimal(&value)
+                .filter(|n| *n != 0 && n.to_string() == value)
+                .ok_or("--before takes a positive decimal cursor")?,
+        );
+    }
+    if let Some(value) = limit {
+        params.limit = decimal(&value)
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|n| (1..=NETWORK_PAGE_SIZE).contains(&usize::from(*n)))
+            .ok_or_else(|| format!("--limit takes 1 to {NETWORK_PAGE_SIZE}"))?;
+    }
+    if json && (protocol.is_some() || direction.is_some() || process.is_some()) {
+        return Err(
+            "network --json returns the whole page; display filters require text output".into(),
+        );
+    }
+    let protocol = match protocol.as_deref() {
+        None => None,
+        Some("tcp") => Some(Protocol::Tcp),
+        Some("udp") => Some(Protocol::Udp),
+        _ => return Err("--protocol takes tcp or udp".into()),
+    };
+    let direction = direction
+        .map(|s| Direction::from_name(&s).map_err(|_| "--direction takes inbound or outbound"))
+        .transpose()?;
+    let process = process
+        .map(|s| network_process(&s).ok_or("--process takes <boot>/<pid>@<start_ns>"))
+        .transpose()?;
+    Ok(Command::Network {
+        params,
+        filter: NetworkFilter {
+            protocol,
+            direction,
+            process,
+        },
+        json,
+    })
+}
+
+fn network_process(value: &str) -> Option<(BootId, ProcessKey)> {
+    let (boot, key) = value.split_once('/')?;
+    let boot = boot.parse::<BootId>().ok()?;
+    let (pid, start) = key.split_once('@')?;
+    let pid = u32::try_from(decimal(pid)?).ok()?;
+    let key = ProcessKey::new(pid, decimal(start)?);
+    (pid != 0 && format!("{boot}/{key}") == value).then_some((boot, key))
 }
 
 /// The options of `allowlist list` and `actions list` (`name`).
@@ -1113,6 +1195,65 @@ mod tests {
 
     fn parse_str(args: &[&str]) -> Result<Options, String> {
         parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn network_limits_and_lifetime_filters() {
+        let boot = BootId::from_bytes([8; 16]);
+        let process = format!("{boot}/42@70");
+        assert_eq!(
+            parse_str(&["network", "--json"]).unwrap().command,
+            Command::Network {
+                params: NetworkParams::default(),
+                filter: NetworkFilter::default(),
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_str(&[
+                "network",
+                "--limit",
+                "1",
+                "--before",
+                "18446744073709551615",
+                "--protocol",
+                "tcp",
+                "--direction",
+                "inbound",
+                "--process",
+                &process,
+            ])
+            .unwrap()
+            .command,
+            Command::Network {
+                params: NetworkParams {
+                    before: Some(u64::MAX),
+                    limit: 1
+                },
+                filter: NetworkFilter {
+                    protocol: Some(Protocol::Tcp),
+                    direction: Some(Direction::Inbound),
+                    process: Some((boot, ProcessKey::new(42, 70))),
+                },
+                json: false,
+            }
+        );
+        for args in [
+            &["network", "--limit", "0"][..],
+            &["network", "--limit", "65"],
+            &["network", "--before", "0"],
+            &["network", "--before", "01"],
+            &["network", "--limit", "1", "--limit", "64"],
+            &["network", "--protocol", "udp", "--json"],
+            &["network", "--direction", "either"],
+            &["network", "--protocol", "raw"],
+            &["network", "--process", "42"],
+            &["network", "--process", "42@70"],
+            &["network", "--process", &format!("{boot}/0@70")],
+            &["network", "--process", &format!("{boot}/4294967296@70")],
+        ] {
+            assert!(parse_str(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]
