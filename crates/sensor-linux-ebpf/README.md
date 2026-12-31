@@ -63,6 +63,28 @@ Programs and record layouts:
   every LRU eviction. Missing establishment is not a failure. Byte counts
   belong to the socket at close, not necessarily to the connecting task.
   These observations do not change `net.connect` or enter the event ring.
+- `src/tcp.rs` and `src/tcp_sensor.rs`: opt-in TCP lifetime observations,
+  independent of `FLOW_EVENTS` and the original connect program. `tcp_state`
+  attaches to the same raw tracepoint. Outbound tracking starts on `CLOSE`
+  to `SYN_SENT`; only `SYN_SENT` to `CLOSE` is explicit failure. Positive
+  `sk_err` is an observed socket error, not a syscall return. Successful
+  `inet_listen` and `inet_accept` returns supply the listener or new socket
+  and the actual caller. A handshake is never an accept. These FEXIT hooks
+  need BTF, trampolines and `bpf_get_func_ret`; a missing hook leaves a gap.
+  A socket operation does not guarantee the caller got a descriptor.
+  Kernel and IO workers are excluded from starts.
+  `TCP_STATE` is an unpinned, userspace-unreadable 16,384-entry hash, not an
+  LRU. Full maps refuse new associations. `TCP_EVENTS` (1 MiB) carries only
+  120-byte `TCP_ABI` records, with socket namespace inode, a per-load serial
+  (per-CPU sequence plus CPU, high bit clear), caller key, optional cgroup,
+  boot times and IPv4/IPv6 endpoints. No interface or container is inferred.
+  With accounting, successful `tcp_sendmsg`/`tcp_recvmsg` returns permit a
+  socket counter sample at most once per second per CPU and serial bucket
+  (256 buckets); collisions can defer samples. Terminal reads are separate.
+  With event output enabled, listen, accept and close also use the ordered
+  process ring while at most one quarter is unread. `TCP_COUNTS` separates
+  admissions, removals, refusals, known misses, invalid transitions, each
+  ring's losses, field read failures and filtered starts.
 - `shim/exec_record.c`: its CO-RE C shim, one read function per path
   (start, parent, `real_cred` ids and capabilities, exe inode, argument
   range, session, terminal, descriptor table, open file, socket family),
@@ -100,8 +122,9 @@ Check a saved listing without building or loading anything:
 - `sh scripts/ebpf-build.sh --check-sensor-listing <listing>`:
   `SENSOR_FIELDS` in `sched_process_exec`, `FORK_FIELDS` in
   `sched_process_fork`, `EXIT_FIELDS` in `sched_process_exit` and
-  `CONNECT_FIELDS` in `inet_sock_set_state`. Each
-  read must appear in its own program and section. The check requires
+  `CONNECT_FIELDS` in `inet_sock_set_state`, plus the TCP fields for
+  `tcp_state`, `tcp_listen_ok`, `tcp_accept_ok`, `tcp_sent` and `tcp_received`.
+  Each read must appear in its own program and section. The check requires
   inlined reads: an out-of-line shim alone does not prove who calls it.
   `sh scripts/tests/ebpf-build-test.sh` tests that boundary.
 
@@ -139,7 +162,7 @@ The verifier accepted them on Rocky 9 (kernel 5.14.0-741.22.1.el9_9) in
 the P1.1.1 VM run (`tests/integration/README.md`, exec-spike.sh).
 
 The production `exec-sensor` object contains the exec, fork, exit and
-outbound TCP programs. A build check does not verify runtime attachment.
+TCP programs. A build check does not verify runtime attachment.
 The CI `ebpf` job and the release workflow build it with the same tools
 and both checks above (P0.2.11).
 

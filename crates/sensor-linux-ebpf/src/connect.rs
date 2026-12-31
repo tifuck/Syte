@@ -303,24 +303,30 @@ pub mod tracking {
             }
             self.socket = socket;
             self.state = new;
-            match (old, new) {
-                (SYN_SENT, CLOSE) => Step::Failed,
-                (SYN_SENT | SYN_RECV, ESTABLISHED) if socket != 0 => {
-                    self.established_ns = now;
-                    Step::Established
-                }
-                (SYN_SENT, SYN_RECV)
-                | (SYN_RECV, FIN_WAIT1)
-                | (ESTABLISHED, FIN_WAIT1 | CLOSE_WAIT)
-                | (FIN_WAIT1, FIN_WAIT2 | CLOSING)
-                | (CLOSE_WAIT, LAST_ACK) => Step::Keep,
-                // Linux normally switches the original sock to CLOSE when
-                // handing off to a separate timewait socket. Never follow it.
-                (FIN_WAIT1 | FIN_WAIT2 | CLOSING, TIME_WAIT)
-                | (SYN_RECV | ESTABLISHED | FIN_WAIT1 | FIN_WAIT2, CLOSE)
-                | (CLOSE_WAIT | LAST_ACK | CLOSING, CLOSE) => Step::Closed,
-                _ => Step::Invalid,
+            let next = step(old, new, socket);
+            if next == Step::Established {
+                self.established_ns = now;
             }
+            next
+        }
+    }
+
+    #[inline(always)]
+    pub fn step(old: i32, new: i32, socket: u64) -> Step {
+        match (old, new) {
+            (SYN_SENT, CLOSE) => Step::Failed,
+            (SYN_SENT | SYN_RECV, ESTABLISHED) if socket != 0 => Step::Established,
+            (SYN_SENT, SYN_RECV)
+            | (SYN_RECV, FIN_WAIT1)
+            | (ESTABLISHED, FIN_WAIT1 | CLOSE_WAIT)
+            | (FIN_WAIT1, FIN_WAIT2 | CLOSING)
+            | (CLOSE_WAIT, LAST_ACK) => Step::Keep,
+            // Linux normally switches the original sock to CLOSE when
+            // handing off to a separate timewait socket. Never follow it.
+            (FIN_WAIT1 | FIN_WAIT2 | CLOSING, TIME_WAIT)
+            | (SYN_RECV | ESTABLISHED | FIN_WAIT1 | FIN_WAIT2, CLOSE)
+            | (CLOSE_WAIT | LAST_ACK | CLOSING, CLOSE) => Step::Closed,
+            _ => Step::Invalid,
         }
     }
 }

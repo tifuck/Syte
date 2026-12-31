@@ -41,16 +41,37 @@ fields() {
 	type=sock fields __sk_common.skc_family __sk_common.skc_v6_daddr sk_protocol sk_socket
 	type=tcp_sock fields bytes_sent bytes_received
 	type=task_struct fields flags group_leader start_boottime
+	for hook in tcp_state:raw_tp tcp_listen_ok:fexit/inet_listen tcp_accept_ok:fexit/inet_accept \
+		tcp_sent:fexit/tcp_sendmsg tcp_received:fexit/tcp_recvmsg; do
+		printf '%s\n' "Disassembly of section ${hook#*:}:" "0000000000000000 <${hook%%:*}>:"
+		type=sock fields __sk_common.skc_family __sk_common.skc_num __sk_common.skc_net.net \
+			__sk_common.skc_rcv_saddr __sk_common.skc_v6_rcv_saddr __sk_common.skc_v6_daddr \
+			sk_protocol sk_socket
+		type=net fields ns.inum
+		case $hook in
+		tcp_state:*)
+			type=sock fields sk_err
+			type=task_struct fields flags group_leader start_boottime
+			type=tcp_sock fields bytes_sent bytes_received
+			;;
+		tcp_*_ok:*)
+			type=task_struct fields flags group_leader start_boottime
+			type=socket fields sk
+			;;
+		*) type=tcp_sock fields bytes_sent bytes_received ;;
+		esac
+	done
 	# A shared shim with the right field but no call from any program.
 	printf '%s\n' 'Disassembly of section .text:' '0000000000000000 <am_exec_start>:'
 	type=task_struct fields group_leader start_boottime
 } >"$tmp/full"
 
 sh scripts/ebpf-build.sh --check-sensor-listing "$tmp/full" >/dev/null
-for scope in sensor fork exit connect; do
+for scope in sensor fork exit connect tcp_state tcp_listen_ok tcp_accept_ok; do
 	case $scope in
 	sensor) program=sched_process_exec ;;
 	connect) program=inet_sock_set_state ;;
+	tcp_*) program=$scope ;;
 	*) program=sched_process_$scope ;;
 	esac
 	awk -v name="<$program>:" '
@@ -71,4 +92,15 @@ for field in sock::sk_socket tcp_sock::bytes_sent tcp_sock::bytes_received; do
 	fi
 	grep -Fxq "ebpf-build: no CO-RE record for $field (connect)" "$tmp/error"
 done
-echo 'PASS: complete sensor listing, program-local and flow fields'
+for scope in tcp_state tcp_sent tcp_received; do
+	awk -v name="<$scope>:" '
+		/^[0-9a-f]+ </ { omit = ($2 == name) }
+		!omit || !/net::ns.inum /
+	' "$tmp/full" >"$tmp/missing"
+	if sh scripts/ebpf-build.sh --check-sensor-listing "$tmp/missing" >/dev/null 2>"$tmp/error"; then
+		echo "FAIL: $scope borrowed a namespace read" >&2
+		exit 1
+	fi
+	grep -Fxq "ebpf-build: no CO-RE record for net::ns ($scope)" "$tmp/error"
+done
+echo 'PASS: complete sensor listing, program-local, flow and TCP fields'
