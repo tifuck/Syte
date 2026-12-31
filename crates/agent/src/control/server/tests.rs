@@ -20,6 +20,7 @@ use crate::test_support::{self, TempDir, WAIT, join_within};
 struct Fixture {
     _pipeline: Pipeline,
     status: StatusSource,
+    network: Option<Network>,
     hub: Arc<Hub>,
     alerts: Option<AlertClient>,
     /// Dropped after `alerts`: the service ends once no client is left.
@@ -60,6 +61,7 @@ impl Fixture {
         Self {
             _pipeline: pipeline,
             status,
+            network: None,
             hub: Arc::new(Hub::new(1 << 20, 1 << 22).unwrap()),
             alerts: None,
             _service: None,
@@ -129,6 +131,7 @@ impl Fixture {
             hub: &self.hub,
             alerts: self.alerts.as_ref(),
             manual: None,
+            network: self.network.as_ref(),
             status: &self.status,
             counters: &self.counters,
             limits: &self.limits,
@@ -389,6 +392,7 @@ fn every_request_is_checked_against_the_role() {
             | RequestType::AllowlistList
             | RequestType::ActionsList
             | RequestType::Observations
+            | RequestType::NetworkList
             | RequestType::EventsTail
             | RequestType::AlertsList
             | RequestType::AlertsGet
@@ -1353,6 +1357,187 @@ fn publish_own_process(hub: &Hub, boot_id: BootId) {
         incomplete: false,
         processes: List::from_items([own]),
     }));
+}
+
+#[test]
+fn network_list_checks_access_boot_and_revokes_buffered_answers() {
+    use syte_common::{Config, Connection, Direction, NetActor, NetPhase, NetworkFact, Protocol};
+
+    let mut fx = Fixture::new();
+    let input = request(9, "network.list", r#"{"limit":1}"#);
+    let (mut c, w, mut r) = pair_with_writer(Access::None);
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::PermissionDenied);
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::Unavailable);
+
+    let config =
+        Config::from_toml_str("agent.network_monitor = true\nagent.network_detection = true")
+            .unwrap();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let hooks = crate::network::Hooks {
+        detection: Some(tx),
+        ..Default::default()
+    };
+    let (network, worker) = Network::start(fx.status.boot_id, &config, hooks).unwrap();
+    let (at, wall) = alerts::health_clock();
+    let fact = NetworkFact {
+        at,
+        wall,
+        phase: NetPhase::Attempt,
+        socket: None,
+        connection: Connection {
+            protocol: Protocol::Tcp,
+            direction: Some(Direction::Outbound),
+            local: None,
+            remote: Some("192.0.2.1:443".parse().unwrap()),
+        },
+        process: None,
+        actor: NetActor::Unknown,
+        cgroup: None,
+        ifindex: None,
+        started: None,
+        errno: None,
+        traffic: None,
+    };
+    assert!(network.try_send(fact.clone()));
+    rx.recv_timeout(WAIT).unwrap();
+    fx.network = Some(network.clone());
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    let reply = read_line(&mut r);
+    assert_eq!(reply.id, Some(RequestId::new(9)));
+    let Response::Network(page) = reply.response else {
+        panic!("expected network page")
+    };
+    assert_eq!(page.boot_id, fx.status.boot_id);
+    assert_eq!(page.records.items()[0].fact, fact);
+    let (page, permit) = network.snapshot(Default::default(), None).unwrap();
+    let bytes = ResponseLine {
+        id: Some(RequestId::new(10)),
+        response: Response::Network(Box::new(page)),
+    }
+    .encode()
+    .unwrap();
+    c.push(Chunk::Network(bytes, permit), Instant::now());
+    c.advance(1);
+    network.pause(true);
+    c.flush(Instant::now());
+    assert!(c.done && c.out.is_empty());
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    let Response::Network(page) = read_line(&mut r).response else {
+        panic!("expected paused page")
+    };
+    assert!(page.coverage.paused && page.records.items().is_empty());
+    fx.status.boot_id = BootId::from_bytes([6; 16]);
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::Unavailable);
+    assert!(worker.shutdown(Instant::now() + WAIT));
+}
+
+#[test]
+fn network_list_durable_cursor_never_replays_or_crosses_revocation() {
+    use crate::network::{Hooks, Retained};
+    use syte_common::{
+        Config, Connection, NetActor, NetPhase, NetworkFact, NetworkRecord, Protocol,
+    };
+
+    let mut fx = Fixture::new();
+    let config = Config::from_toml_str(
+        "agent.network_monitor = true\nagent.network_detection = true\nstore.network_history_ms = 60000",
+    ).unwrap();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (live, inputs) = mpsc::sync_channel(1);
+    let hooks = Hooks {
+        detection: Some(live),
+        history: Some(tx),
+        store: None,
+    };
+    let (network, worker) = Network::start(fx.status.boot_id, &config, hooks).unwrap();
+    fx.network = Some(network.clone());
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    let input = request(9, "network.list", r#"{"before":"99","limit":1}"#);
+    let (at, wall) = alerts::health_clock();
+    let old = NetworkRecord {
+        boot_id: BootId::from_bytes([8; 16]),
+        seq: 4,
+        fact: NetworkFact {
+            at,
+            wall,
+            phase: NetPhase::Closed,
+            socket: None,
+            connection: Connection {
+                protocol: Protocol::Tcp,
+                direction: None,
+                local: Some("[2001:db8::1]:1234".parse().unwrap()),
+                remote: None,
+            },
+            process: None,
+            actor: NetActor::Unknown,
+            cgroup: None,
+            ifindex: None,
+            started: None,
+            errno: None,
+            traffic: None,
+        },
+        event: None,
+        executable: None,
+    };
+    let page = || Retained {
+        records: List::from_items([old.clone()]),
+        next_before: Some(87),
+        cursor_lost: false,
+    };
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    assert!(matches!(c.mode, Mode::Network { .. }));
+    assert_eq!(c.interest(), PollFlags::empty());
+    let pending = rx.try_recv().unwrap();
+    assert!(pending.current());
+    assert_eq!(pending.params.before, Some(99));
+    assert_eq!(pending.coverage.history_ms, 60000);
+    assert_eq!(pending.since, None);
+    pending.finish(page());
+    c.service(PollFlags::empty(), &fx.ctx(), Instant::now());
+    let Response::Network(reply) = read_line(&mut r).response else {
+        panic!("expected retained row")
+    };
+    assert_eq!(reply.records.items(), std::slice::from_ref(&old));
+    assert_eq!(reply.next_before, Some(87));
+    assert_eq!(reply.boot_id, fx.status.boot_id);
+    assert!(inputs.try_recv().is_err());
+    assert!(
+        network
+            .page(Default::default())
+            .unwrap()
+            .records
+            .items()
+            .is_empty()
+    );
+
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    let pending = rx.try_recv().unwrap();
+    pending.finish(page());
+    network.pause(true);
+    c.service(PollFlags::empty(), &fx.ctx(), Instant::now());
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::Unavailable);
+    network.pause(false);
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    let pending = rx.try_recv().unwrap();
+    assert!(pending.since.is_some());
+    pending.finish(page());
+    c.service(PollFlags::empty(), &fx.ctx(), Instant::now());
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::Unavailable);
+
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    let Mode::Network { until, .. } = c.mode else {
+        panic!("not pending")
+    };
+    c.service(PollFlags::empty(), &fx.ctx(), until);
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::Busy);
+    assert_eq!(fx.counters.store_timeouts.load(Ordering::Relaxed), 1);
+    assert!(!rx.try_recv().unwrap().current());
+    assert!(worker.shutdown(Instant::now() + WAIT));
 }
 
 #[test]
@@ -2520,6 +2705,7 @@ fn server(fx: &Fixture, dir: &test_support::TempDir, euid: u32, admin_gid: Optio
         hub: Arc::new(Hub::new(1 << 20, 1 << 22).unwrap()),
         alerts: None,
         manual: None,
+        network: fx.network.clone(),
         status: fx.status.clone(),
         limits: Limits::default(),
         counters: Counters::default(),

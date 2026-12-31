@@ -16,6 +16,7 @@
 //!   counters for `ctl status`.
 //! - [`sensors`]: the sensors this build runs (the process sensor when
 //!   its eBPF program is embedded) and their counters.
+//! - [`network`]: opt-in socket evidence, traffic windows and live-only taps.
 //! - [`identity`]: boot id and the persisted host id.
 //! - [`probe`]: startup probes of kernel state: the initial pid and time
 //!   namespaces.
@@ -46,6 +47,7 @@ pub mod control;
 pub mod daemon;
 pub mod identity;
 pub mod logger;
+pub mod network;
 pub mod network_sources;
 pub mod pipeline;
 pub mod policy;

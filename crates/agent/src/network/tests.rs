@@ -1,0 +1,558 @@
+use syte_common::{
+    ByteSource, Connection, Direction, EventId, NameText, NetActor, ProcessKey, SocketKey, Traffic,
+};
+
+use super::*;
+
+const BOOT: BootId = BootId::from_bytes([7; 16]);
+const ON: &str = "[agent]\nnetwork_monitor = true\n";
+const ALL: &str = "[agent]\nnetwork_monitor = true\nnetwork_accounting = true\nnetwork_detection = true\nudp_monitor = true\ndns_queries = true\n[store]\nnetwork_history_ms = 60000";
+
+fn config(text: &str) -> Config {
+    Config::from_toml_str(text).unwrap()
+}
+
+fn make(text: &str) -> Network {
+    Network::new(
+        BOOT,
+        &config(text),
+        Hooks::default(),
+        MonoTime::from_nanos(1),
+    )
+}
+
+fn attempt() -> NetworkFact {
+    let (at, wall) = health_clock();
+    NetworkFact {
+        at,
+        wall,
+        phase: NetPhase::Attempt,
+        socket: Some(SocketKey {
+            netns: 5,
+            lifetime: 6,
+        }),
+        connection: Connection {
+            protocol: Protocol::Tcp,
+            direction: Some(Direction::Outbound),
+            local: Some("192.0.2.1:40000".parse().unwrap()),
+            remote: Some("192.0.2.4:443".parse().unwrap()),
+        },
+        process: Some(ProcessKey::new(7, 1)),
+        actor: NetActor::Caller,
+        cgroup: Some(7),
+        ifindex: None,
+        started: None,
+        errno: None,
+        traffic: None,
+    }
+}
+
+fn measured(n: u64, source: ByteSource) -> Traffic {
+    Traffic {
+        source,
+        sent: Some(n),
+        received: None,
+        sent_packets: None,
+        received_packets: None,
+    }
+}
+
+fn udp(n: u64) -> NetworkFact {
+    let mut f = attempt();
+    f.phase = NetPhase::UdpSend;
+    f.connection.protocol = Protocol::Udp;
+    f.traffic = Some(measured(n, ByteSource::Syscall));
+    f
+}
+
+fn question() -> DnsEvidence {
+    DnsEvidence {
+        at: health_clock().0,
+        local: "[2001:db8::1]:40000".parse().unwrap(),
+        remote: "[2001:db8::2]:53".parse().unwrap(),
+        netns: Some(5),
+        question: NameText::from("example.com"),
+        qtype: 1,
+        answer: None,
+        ttl_s: None,
+        expires: None,
+        requester: None,
+    }
+}
+
+// Exercise the production queue and consumer deterministically without sleeping.
+fn drain(net: &Network) {
+    loop {
+        let next = net.0.inbox.lock().unwrap().pending.pop_front();
+        if next.is_none() {
+            break;
+        }
+        net.consume(next, health_clock());
+    }
+}
+
+fn page(net: &Network) -> NetworkPage {
+    net.page(Default::default()).unwrap()
+}
+
+#[test]
+fn requires_exact_opt_ins_and_verified_udp_scope() {
+    let disabled = make("agent.udp_monitor = true\nagent.dns_queries = true");
+    assert!(!disabled.try_send(attempt()));
+    assert!(!disabled.set_udp_verified(true));
+    assert!(!disabled.try_dns(question()));
+    assert!(!page(&disabled).coverage.enabled);
+    let tcp = make(ON);
+    assert!(!tcp.try_send(udp(9)));
+    assert!(!tcp.set_udp_verified(true));
+    assert!(!tcp.try_dns(question()));
+    let net = make(&format!("{ON}udp_monitor = true"));
+    assert!(!net.try_send(udp(9)));
+    assert!(!page(&net).coverage.udp);
+    assert!(net.set_udp_verified(true));
+    assert!(!net.try_dns(question()));
+    assert!(net.try_send(udp(7)));
+    let mut transfer = udp(8);
+    transfer.phase = NetPhase::Transfer;
+    assert!(!net.try_send(transfer));
+    drain(&net);
+    let snapshot = page(&net);
+    assert!(snapshot.coverage.udp && !snapshot.coverage.accounting);
+    assert!(snapshot.records.items()[0].fact.traffic.is_none());
+    assert!(snapshot.traffic.items().is_empty());
+    assert!(
+        snapshot
+            .coverage
+            .checks
+            .items()
+            .iter()
+            .all(|check| check.state.as_str() != "live")
+    );
+    assert!(net.set_udp_verified(false));
+    assert!(page(&net).records.items().is_empty());
+}
+
+#[test]
+fn malformed_facts_future_times_and_wrong_boot_never_enter() {
+    let net = make(ON);
+    let mut f = attempt();
+    f.actor = NetActor::Unknown;
+    assert!(!net.try_send(f));
+    let mut f = attempt();
+    f.at = MonoTime::from_nanos(u64::MAX);
+    assert!(!net.try_send(f));
+    let mut f = attempt();
+    f.wall = WallTime::from_unix_nanos(u64::MAX);
+    assert!(!net.try_send(f));
+    let mut f = attempt();
+    f.process = None;
+    f.cgroup = None;
+    f.actor = NetActor::Unknown;
+    assert!(!net.try_linked(f, None, Some(FileId::new(4, 8))));
+    let key = EventKey {
+        boot_id: BootId::from_bytes([8; 16]),
+        event_id: EventId::new(4),
+    };
+    assert!(!net.try_linked(attempt(), Some(key), None));
+    assert_eq!(page(&net).gaps.invalid, Some(5));
+    assert!(net.0.inbox.lock().unwrap().pending.is_empty());
+}
+
+#[test]
+fn loss_updates_saturate_and_full_queue_does_not_wait() {
+    let net = make(ON);
+    for _ in 0..INBOX_MAX {
+        assert!(net.try_send(attempt()));
+    }
+    assert!(!net.try_send(attempt()));
+    net.gaps(NetworkGaps {
+        tracking: Some(u64::MAX),
+        ..Default::default()
+    });
+    net.gaps(NetworkGaps {
+        tracking: Some(1),
+        ring: Some(0),
+        ..Default::default()
+    });
+    let report = page(&net);
+    assert_eq!(report.gaps.queue, Some(1));
+    assert_eq!(report.gaps.tracking, Some(u64::MAX));
+    assert_eq!(report.gaps.ring, Some(0));
+    assert_eq!(report.gaps.dns, None);
+    assert!(report.context.is_none());
+}
+
+#[test]
+fn pagination_deduplicates_and_reports_lost_continuations() {
+    let net = make(ON);
+    let duplicate = attempt();
+    for i in 1..=4 {
+        let mut f = duplicate.clone();
+        f.socket.as_mut().unwrap().lifetime = i;
+        assert!(net.try_send(f.clone()));
+        f.wall = health_clock().1;
+        assert!(net.try_send(f));
+    }
+    drain(&net);
+    let mut params = NetworkParams {
+        before: None,
+        limit: 2,
+    };
+    let first = net.page(params).unwrap();
+    assert_eq!(first.next_before, Some(3));
+    params.before = first.next_before;
+    let second = net.page(params).unwrap();
+    assert!(second.continues(&first, &params));
+    assert_eq!(second.next_before, None);
+    assert_eq!(second.records.items()[1].seq, 1);
+    assert!(net.pause(true));
+    assert!(net.pause(false));
+    assert!(net.try_send(attempt()));
+    drain(&net);
+    let reset = net.page(params).unwrap();
+    assert!(!reset.continues(&first, &params));
+    assert!(reset.gaps.cursor_lost && reset.records.items().is_empty());
+    assert_eq!(page(&net).records.items()[0].seq, 5);
+    params.before = Some(0);
+    assert!(net.page(params).is_none());
+}
+
+#[test]
+fn questions_and_matched_answers_expire_independently() {
+    let net = make(ALL);
+    net.set_udp_verified(true);
+    let mut d = question();
+    assert!(net.try_dns(d.clone()));
+    d.answer = Some("192.0.2.34".parse().unwrap());
+    d.ttl_s = Some(1);
+    assert!(!net.try_dns(d.clone()));
+    d.expires = Some(MonoTime::from_nanos(d.at.as_nanos() + SECOND));
+    d.requester = Some(ProcessKey::new(9, 1));
+    assert!(net.try_dns(d.clone()));
+    drain(&net);
+    let snapshot = page(&net);
+    assert_eq!(snapshot.dns.items()[0], d);
+    assert_eq!(snapshot.dns.items()[1].requester, None);
+    let wall = snapshot.wall;
+    net.consume(None, (d.expires.unwrap(), wall));
+    assert_eq!(page(&net).dns.items().len(), 1);
+    net.consume(
+        None,
+        (MonoTime::from_nanos(d.at.as_nanos() + MEMORY_NS), wall),
+    );
+    assert!(page(&net).dns.items().is_empty());
+}
+
+fn bucket_page(net: &Network, at: u64) -> NetworkPage {
+    let scope = net.0.scope.read().unwrap();
+    net.0
+        .journal
+        .lock()
+        .unwrap()
+        .page(
+            &net.0,
+            &scope,
+            Default::default(),
+            Default::default(),
+            (MonoTime::from_nanos(at), health_clock().1),
+            None,
+        )
+        .unwrap()
+        .0
+}
+
+fn record(net: &Network, f: NetworkFact, image: Option<FileId>) {
+    let now = (f.at, f.wall);
+    let generation = net.generation();
+    net.consume(Some((generation, Input::Fact(f, None, image))), now);
+}
+
+#[test]
+fn operation_windows_separate_keys_images_peers_directions_and_namespaces() {
+    let net = make(ALL);
+    net.set_udp_verified(true);
+    let mut f = udp(5);
+    let sec = f.at.as_nanos() / SECOND * SECOND + SECOND;
+    let image = FileId::new(4, 10);
+    f.at = MonoTime::from_nanos(sec + 1);
+    record(&net, f.clone(), Some(image));
+    record(&net, f.clone(), Some(image));
+    for i in 2..=8 {
+        let mut next = f.clone();
+        next.at = MonoTime::from_nanos(sec + i);
+        let mut file = Some(image);
+        match i {
+            2 => next.traffic.as_mut().unwrap().sent = Some(7),
+            3 => file = Some(FileId::new(4, 11)),
+            4 => next.process = Some(ProcessKey::new(7, 2)),
+            5 => next.connection.remote = Some("192.0.2.6:80".parse().unwrap()),
+            6 => next.socket.as_mut().unwrap().netns = 3,
+            7 => {
+                next.phase = NetPhase::UdpReceive;
+                next.connection.direction = Some(Direction::Inbound);
+                let t = next.traffic.as_mut().unwrap();
+                t.received = t.sent.take();
+            }
+            _ => {
+                file = None;
+                next.actor = NetActor::Unknown;
+                next.process = None;
+                next.cgroup = None;
+            }
+        }
+        record(&net, next, file);
+    }
+    assert!(bucket_page(&net, sec + 9).traffic.items().is_empty());
+    let snapshot = bucket_page(&net, sec + SECOND);
+    let rows = snapshot.traffic.items();
+    assert_eq!(rows.len(), 7);
+    assert_eq!(rows[6].traffic.sent, Some(12));
+    assert_eq!(rows[6].traffic.sent_packets, None);
+    assert_eq!(rows[1].traffic.received, Some(5));
+    assert_eq!((rows[0].process, rows[0].executable), (None, None));
+    assert!(
+        rows.iter()
+            .all(|b| b.end.as_nanos() - b.start.as_nanos() == SECOND)
+    );
+    f.at = MonoTime::from_nanos(sec + SECOND + 1);
+    record(&net, f.clone(), Some(image));
+    f.at = MonoTime::from_nanos(sec + SECOND + 2);
+    f.traffic.as_mut().unwrap().sent = Some(u64::MAX);
+    record(&net, f, Some(image));
+    let history = bucket_page(&net, sec + 2 * SECOND);
+    assert_eq!(history.traffic.items().len(), 8);
+    assert_eq!(history.traffic.items()[0].traffic.sent, Some(5));
+    assert_eq!(history.gaps.traffic, Some(1));
+    assert!(
+        bucket_page(&net, sec + 62 * SECOND)
+            .traffic
+            .items()
+            .is_empty()
+    );
+}
+
+#[test]
+fn socket_counter_deltas_need_a_baseline_and_never_name_a_sender() {
+    let net = make(&format!("{ON}network_accounting = true"));
+    let mut f = attempt();
+    f.at = MonoTime::from_nanos(10);
+    f.phase = NetPhase::Established;
+    f.actor = NetActor::Originator;
+    f.traffic = Some(measured(100, ByteSource::SocketCounter));
+    record(&net, f.clone(), Some(FileId::new(4, 8)));
+    f.phase = NetPhase::Transfer;
+    f.at = MonoTime::from_nanos(30);
+    f.traffic = Some(measured(160, ByteSource::SocketCounter));
+    record(&net, f.clone(), None);
+    f.at = MonoTime::from_nanos(20);
+    record(&net, f.clone(), None);
+    f.at = MonoTime::from_nanos(40);
+    f.traffic = Some(measured(7, ByteSource::SocketCounter));
+    record(&net, f.clone(), None);
+    f.at = MonoTime::from_nanos(45);
+    f.traffic = Some(measured(160, ByteSource::SocketCounter));
+    record(&net, f.clone(), None);
+    f.at = MonoTime::from_nanos(50);
+    f.phase = NetPhase::Closed;
+    f.connection.remote = Some("192.0.2.3:443".parse().unwrap());
+    record(&net, f.clone(), None);
+    f.at = MonoTime::from_nanos(60);
+    f.socket.as_mut().unwrap().netns = 4;
+    record(&net, f, None);
+    let snapshot = bucket_page(&net, 100);
+    let buckets = snapshot.traffic.items();
+    assert_eq!(buckets.len(), 1);
+    let b = &buckets[0];
+    assert_eq!((b.start.as_nanos(), b.end.as_nanos()), (10, 30));
+    assert_eq!((b.process, b.executable), (None, None));
+    assert_eq!(b.traffic, measured(60, ByteSource::SocketCounter));
+    assert_eq!(snapshot.gaps.traffic, Some(5));
+}
+
+#[test]
+fn reads_and_writes_on_one_tcp_connection_preserve_both_measurements() {
+    let net = make(&format!("{ON}network_accounting = true"));
+    let mut f = attempt();
+    f.phase = NetPhase::Transfer;
+    f.traffic = Some(measured(12, ByteSource::Syscall));
+    f.at = MonoTime::from_nanos(10);
+    record(&net, f.clone(), None);
+    f.at = MonoTime::from_nanos(20);
+    f.traffic = Some(Traffic {
+        sent: None,
+        received: Some(15),
+        ..f.traffic.unwrap()
+    });
+    record(&net, f, None);
+    let snapshot = bucket_page(&net, SECOND);
+    let rows = snapshot.traffic.items();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (rows[0].traffic.sent, rows[0].traffic.received),
+        (None, Some(15))
+    );
+    assert_eq!(
+        (rows[1].traffic.sent, rows[1].traffic.received),
+        (Some(12), None)
+    );
+    assert!(snapshot.gaps.traffic.is_none());
+}
+
+#[test]
+fn durable_rows_obey_effective_scope_retention_and_cursor_progress() {
+    let net = make(ALL);
+    let snapshot = |fact: NetworkFact, next: u64| {
+        let row = NetworkRecord {
+            boot_id: BOOT,
+            seq: 4,
+            fact,
+            event: None,
+            executable: None,
+        };
+        let rows = Retained {
+            records: List::from_items([row]),
+            next_before: Some(next),
+            cursor_lost: false,
+        };
+        net.snapshot(
+            NetworkParams {
+                before: Some(80),
+                limit: 1,
+            },
+            Some((0, rows)),
+        )
+    };
+    assert!(snapshot(attempt(), 79).is_some());
+    assert!(snapshot(attempt(), 80).is_none());
+    assert!(snapshot(udp(1), 79).is_none());
+    let mut expired = attempt();
+    expired.wall = WallTime::from_unix_nanos(expired.wall.as_unix_nanos() - 60 * SECOND);
+    assert!(snapshot(expired, 79).is_none());
+    assert!(page(&net).records.items().is_empty());
+}
+
+#[test]
+fn mixed_sources_do_not_double_count_and_udp_counters_do_not_invent_peers() {
+    let net = make(ALL);
+    net.set_udp_verified(true);
+    let mut f = attempt();
+    let start = f.at.as_nanos();
+    f.phase = NetPhase::Transfer;
+    f.traffic = Some(measured(19, ByteSource::Syscall));
+    record(&net, f.clone(), None);
+    f.actor = NetActor::Originator;
+    for delta in 1..=2 {
+        f.at = MonoTime::from_nanos(start + delta);
+        f.traffic = Some(measured(19 * delta, ByteSource::SocketCounter));
+        record(&net, f.clone(), None);
+    }
+    f.connection.protocol = Protocol::Udp;
+    f.socket.as_mut().unwrap().lifetime += 1;
+    for delta in 3..=4 {
+        f.at = MonoTime::from_nanos(start + delta);
+        f.traffic = Some(measured(19 * delta, ByteSource::SocketCounter));
+        record(&net, f.clone(), None);
+    }
+    let snapshot = bucket_page(&net, start + SECOND);
+    assert_eq!(snapshot.traffic.items().len(), 1);
+    assert_eq!(
+        snapshot.traffic.items()[0].traffic,
+        measured(19, ByteSource::Syscall)
+    );
+    assert_eq!(snapshot.gaps.traffic, Some(4));
+}
+
+#[test]
+fn full_taps_do_not_block_history_or_silently_lose_data() {
+    let (detection, _live) = mpsc::sync_channel(1);
+    let (store, _pending) = mpsc::sync_channel(1);
+    let hooks = Hooks {
+        detection: Some(detection),
+        store: Some(store),
+        history: None,
+    };
+    let net = Network::new(BOOT, &config(ALL), hooks, health_clock().0);
+    let mut f = attempt();
+    for lifetime in 1..=1026 {
+        f.socket.as_mut().unwrap().lifetime = lifetime;
+        assert!(net.try_send(f.clone()));
+        drain(&net);
+    }
+    let snapshot = page(&net);
+    assert_eq!(snapshot.records.items().len(), 64);
+    assert_eq!(snapshot.gaps.history, Some(2));
+    assert_eq!(snapshot.gaps.store, Some(1025));
+    assert_eq!(snapshot.gaps.queue, Some(1025));
+    let missing = net
+        .page(NetworkParams {
+            before: Some(2),
+            limit: 8,
+        })
+        .unwrap();
+    assert!(missing.gaps.cursor_lost && missing.next_before.is_none());
+}
+
+#[test]
+fn pause_and_file_revocation_invalidate_queued_live_and_store_tickets() {
+    let (detection, rx) = mpsc::sync_channel(4);
+    let (store, stored) = mpsc::sync_channel(4);
+    let hooks = Hooks {
+        detection: Some(detection),
+        store: Some(store),
+        history: None,
+    };
+    let net = Network::new(BOOT, &config(ALL), hooks, health_clock().0);
+    assert!(net.set_udp_verified(true));
+    let f = udp(32);
+    let key = EventKey {
+        boot_id: BOOT,
+        event_id: EventId::new(8),
+    };
+    let image = FileId::new(1, 9);
+    assert!(net.try_linked(f.clone(), Some(key), Some(image)));
+    assert!(net.try_dns(question()));
+    drain(&net);
+    let snapshot = page(&net);
+    let stored_row = stored.try_recv().unwrap().take().unwrap();
+    assert_eq!(stored_row, snapshot.records.items()[0]);
+    assert_eq!(
+        (stored_row.event, stored_row.executable),
+        (Some(key), Some(image))
+    );
+    assert!(stored.try_recv().is_err(), "names must not reach the store");
+    let Live::Fact(ticket) = rx.try_recv().unwrap() else {
+        panic!("expected fact")
+    };
+    assert_eq!(ticket.generation(), snapshot.generation);
+    assert_eq!(ticket.take().unwrap().fact, f);
+    let Live::Dns(name) = rx.try_recv().unwrap() else {
+        panic!("expected name")
+    };
+    assert!(rx.try_recv().is_err(), "page reads must not replay inputs");
+    assert!(net.try_send(attempt()));
+    drain(&net);
+    assert!(net.try_send(udp(4)));
+    let pending = net.0.inbox.lock().unwrap().pending.pop_front();
+    assert!(net.try_dns(question()));
+    assert!(net.pause(true));
+    assert!(net.0.inbox.lock().unwrap().pending.is_empty());
+    assert!(name.take().is_none());
+    assert!(stored.try_recv().unwrap().take().is_none());
+    assert!(!net.try_send(attempt()));
+    assert!(net.pause(false));
+    net.consume(pending, health_clock());
+    assert!(page(&net).records.items().is_empty());
+    assert!(!net.try_dns(question()));
+    assert!(net.set_udp_verified(true));
+    assert!(net.try_dns(question()));
+    drain(&net);
+    assert!(net.restrict(&config(ON)));
+    assert!(!net.restrict(&config(ALL)));
+    assert!(!net.try_dns(question()));
+    assert!(!net.try_send(udp(2)));
+    let final_page = page(&net);
+    assert!(final_page.dns.items().is_empty() && !final_page.coverage.accounting);
+    assert_eq!(final_page.coverage.history_ms, 0);
+    assert!(net.restrict(&Config::default()));
+    assert!(!net.try_send(attempt()));
+}
