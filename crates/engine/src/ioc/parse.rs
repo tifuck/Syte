@@ -32,7 +32,7 @@ const PACK_LICENSES: &[&str] = &[
 ];
 
 /// The licence of in-house content (ADR-0009).
-const IN_HOUSE_LICENSE: &str = "MIT OR Apache-2.0";
+pub(super) const IN_HOUSE_LICENSE: &str = "MIT OR Apache-2.0";
 
 /// Label index meaning "no label".
 pub(crate) const NO_LABEL: u32 = u32::MAX;
@@ -546,17 +546,7 @@ fn parse(
         return (None, Entries::None);
     }
 
-    // The header: `#` and a lowercase letter, from line 2, contiguous.
-    let mut header = Header::default();
-    while let Some(&(number, raw)) = lines.peek() {
-        if !is_header_line(trim_bytes(raw)) {
-            break;
-        }
-        lines.next();
-        if let Some(text) = check_line(number, raw, diags) {
-            header.read(number, trim(text), text, diags);
-        }
-    }
+    let header = read_header(&mut lines, diags);
     let Some(header) = check_header(source, path, &header, diags) else {
         return (None, Entries::None);
     };
@@ -596,6 +586,76 @@ fn parse(
         diags.push(Code::I103, None, "the list has no entries".to_owned());
     }
     (header.info, entries)
+}
+
+// The header: `#` and a lowercase letter, from line 2, contiguous.
+fn read_header<'a>(
+    lines: &mut std::iter::Peekable<Lines<'a>>,
+    diags: &mut Diagnostics,
+) -> Header<'a> {
+    let mut header = Header::default();
+    while let Some(&(number, raw)) = lines.peek() {
+        if !is_header_line(trim_bytes(raw)) {
+            break;
+        }
+        lines.next();
+        if let Some(text) = check_line(number, raw, diags) {
+            header.read(number, trim(text), text, diags);
+        }
+    }
+    header
+}
+
+/// Strict, separately approved network input. The ordinary parser still
+/// rejects domain lists. Never include raw input in a network diagnostic.
+pub(super) struct NetworkFile<'a> {
+    pub id: &'a str,
+    pub ip: bool,
+    pub entries: Vec<&'a str>,
+}
+
+pub(super) fn network_file<'a>(bytes: &'a [u8], day: &str) -> Option<NetworkFile<'a>> {
+    let mut diags = Diagnostics::new("");
+    let mut lines = Lines {
+        rest: bytes,
+        number: 0,
+    }
+    .peekable();
+    if trim(check_line(1, lines.next()?.1, &mut diags)?) != MAGIC || bytes.ends_with(b"\r") {
+        return None;
+    }
+    let header = read_header(&mut lines, &mut diags);
+    let id = header.get("id")?.text;
+    let ip = match header.get("type")?.text {
+        "ip" => true,
+        "domain" => false,
+        _ => return None,
+    };
+    if diags.errors() != 0
+        || check_id(Source::Local, "", id).is_err()
+        || header.get("source")?.text != "in-house"
+        || header.get("license")?.text != IN_HOUSE_LICENSE
+        || header.get("date")?.text != day
+        || header.values.iter().flatten().count() != 5
+    {
+        return None;
+    }
+    let mut entries = Vec::new();
+    for (number, raw) in lines {
+        let line = trim(check_line(number, raw, &mut diags)?);
+        if is_header_line(line.as_bytes()) {
+            return None;
+        }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.splitn(2, [' ', '\t']);
+        entries.push(parts.next()?);
+        if let Some(label) = parts.next() {
+            check_label(trim(label)).ok()?;
+        }
+    }
+    (!entries.is_empty()).then_some(NetworkFile { id, ip, entries })
 }
 
 fn trim_bytes(line: &[u8]) -> &[u8] {
@@ -953,7 +1013,7 @@ pub(crate) const fn mask6(prefix: u8) -> u128 {
 }
 
 /// An IP entry's indicator: an address or a network (IOC-LISTS.md 4.3).
-fn parse_net(token: &str) -> Result<Net, String> {
+pub(super) fn parse_net(token: &str) -> Result<Net, String> {
     let (addr_text, prefix_text) = match token.split_once('/') {
         Some((addr, prefix)) => (addr, Some(prefix)),
         None => (token, None),
