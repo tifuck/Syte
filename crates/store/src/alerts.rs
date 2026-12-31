@@ -1,8 +1,9 @@
 //! Alerts with the events they cite.
 
 use std::num::NonZeroU32;
+use std::time::Duration;
 
-use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use syte_common::{Alert, Event, EventKey, EventPayload, Severity, User, WallTime};
 
 use crate::sql::{confidence_rank, severity_rank, u64_from_sql, u64_to_sql};
@@ -421,6 +422,18 @@ pub(crate) fn alert_seq(tx: &Transaction<'_>, key: EventKey) -> Result<Option<i6
         .optional()?)
 }
 
+/// Leave room for two in-place retries to start within the agent's one
+/// second window. Only acquiring the insert/update lock gets a short wait.
+/// Restore the normal timeout even on BUSY, before any changes can commit.
+fn begin_alert_write(conn: &mut Connection) -> Result<Transaction<'_>> {
+    conn.busy_timeout(Duration::from_millis(200))?;
+    // Keep the exclusive borrow at this boundary, but allow the timeout
+    // to be reset through the same connection on both success and failure.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate);
+    conn.busy_timeout(crate::open::BUSY_TIMEOUT)?;
+    Ok(tx?)
+}
+
 impl Store {
     /// Stores an alert and the cited events the caller still holds, in one
     /// transaction: all of it or nothing.
@@ -482,9 +495,7 @@ impl Store {
         let first_seen = u64_to_sql(evidence.first_seen.unwrap_or(alert.ts_wall).as_unix_nanos());
         let last_seen = u64_to_sql(evidence.last_seen.unwrap_or(alert.ts_wall).as_unix_nanos());
 
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = begin_alert_write(&mut self.conn)?;
         if alert_seq(&tx, key)?.is_some() {
             return Err(Error::DuplicateAlert(key));
         }
@@ -732,9 +743,7 @@ impl Store {
     ) -> Result<Option<AlertChange>> {
         let boot = &key.boot_id.as_bytes()[..];
         let id = u64_to_sql(key.event_id.get());
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = begin_alert_write(&mut self.conn)?;
         let row: Option<(i64, i64, Option<i64>, String)> = tx
             .prepare_cached(GET_FOR_UPDATE)?
             .query_row(params![boot, id], |row| {
@@ -920,6 +929,34 @@ pub(crate) mod tests {
             d.starts_with(&format!("SEARCH {table} USING INDEX {index} "))
                 && terms.iter().all(|term| d.contains(term))
         })
+    }
+
+    #[test]
+    fn acquiring_an_alert_lock_restores_the_other_operations_timeout() {
+        let tmp = TempDir::new();
+        let dir = tmp.path().join("state");
+        let mut store = Store::open(&dir).unwrap();
+        let mut other = Store::open(&dir).unwrap();
+        let normal = |store: &Store| {
+            let ms: u32 = store
+                .conn
+                .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+                .unwrap();
+            assert_eq!(
+                Duration::from_millis(u64::from(ms)),
+                crate::open::BUSY_TIMEOUT
+            );
+        };
+        let lock = begin_alert_write(&mut other.conn).unwrap();
+        assert!(begin_alert_write(&mut store.conn).is_err());
+        normal(&store);
+        drop(lock);
+        normal(&other);
+        begin_alert_write(&mut store.conn)
+            .unwrap()
+            .commit()
+            .unwrap();
+        normal(&store);
     }
 
     #[test]

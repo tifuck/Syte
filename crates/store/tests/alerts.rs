@@ -7,6 +7,7 @@ use std::fs;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::slice;
+use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use support::TempDir;
@@ -135,6 +136,46 @@ fn stores_and_gets_an_alert_with_its_events() {
         f.store.get_alert(key(1)).unwrap().is_none(),
         "events are not alerts"
     );
+}
+
+#[test]
+fn busy_inserts_and_updates_leave_time_for_both_retries() {
+    let mut f = fixture();
+    let alert = alert_event(1, Severity::High, &[]);
+    let mut other = raw(&f.dir);
+    let two = NonZeroU32::new(2).unwrap();
+    let seen = WallTime::from_unix_nanos(2);
+    let mut contend = |write: &mut dyn FnMut() -> Result<u64, Error>| {
+        let lock = other
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let start = Instant::now();
+        for _ in 0..2 {
+            let Error::Database(db) = write().unwrap_err() else {
+                panic!("expected SQLite lock contention");
+            };
+            assert_eq!(
+                db.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+        }
+        drop(lock);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        write().unwrap()
+    };
+    let insert = contend(&mut || {
+        f.store
+            .store_alert_bounded(&alert, &[], u64::MAX)
+            .map(AlertSeq::get)
+    });
+    assert_eq!(insert, 1);
+    let update = contend(&mut || {
+        f.store
+            .update_alert_bounded(key(1), two, seen, u64::MAX)
+            .map(|change| change.unwrap().changed.get())
+    });
+    assert_eq!(update, 2);
+    assert_eq!(f.store.last_change().unwrap().get(), 2);
 }
 
 #[test]

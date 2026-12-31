@@ -226,29 +226,58 @@ fn generated_fixtures_show_matches_clean_files_and_skips_and_raise_alerts() {
     assert_eq!(summary.findings_queued, Some(0));
     assert_eq!(summary.findings_dropped, Some(0));
 
-    // Both matches became alerts with the file as evidence.
-    let rules = poll("the scan alerts", || {
+    // Different files can hit the same rule. Compare every committed
+    // finding with its path and digest, including the extra match as root.
+    let mut expected = Vec::new();
+    for (name, rule, bytes) in [
+        ("bad.bin", "ioc:demo-hashes", KNOWN_BAD),
+        ("marker.sh", "yara:demo:marker", MARKER),
+        ("locked.sh", "yara:demo:marker", MARKER),
+    ] {
+        if name != "locked.sh" || root {
+            expected.push((
+                dir.join(name).display().to_string(),
+                rule.to_owned(),
+                hex(bytes),
+            ));
+        }
+    }
+    expected.sort();
+    let stored = poll("the scan alerts", || {
         let lines = ask(
             &tmp.socket(),
             Request::AlertsList(syte_common::AlertsListParams::default()),
         );
-        let mut rules: Vec<String> = lines
-            .iter()
-            .filter_map(|l| match &l.response {
-                Response::Alert(item) => item.alert.alert().map(|a| a.rule_id.to_string()),
-                _ => None,
-            })
-            .filter(|id| id.starts_with("ioc:") || id.starts_with("yara:"))
-            .collect();
-        rules.sort();
-        rules.dedup();
-        if rules.len() == 2 {
-            Ok(rules)
+        let mut found = Vec::new();
+        for line in lines {
+            let Response::Alert(item) = line.response else {
+                continue;
+            };
+            let alert = item.alert.alert().unwrap();
+            let rule = alert.rule_id.to_string();
+            if !rule.starts_with("ioc:") && !rule.starts_with("yara:") {
+                continue;
+            }
+            assert_eq!(alert.count.get(), 1);
+            assert!(item.alert.proc.is_none());
+            assert!(alert.evidence.events.items().is_empty());
+            let [file] = alert.evidence.files.items() else {
+                panic!("expected one scan file")
+            };
+            found.push((
+                file.path.to_string(),
+                rule,
+                file.sha256.unwrap().to_string(),
+            ));
+        }
+        found.sort();
+        if found.len() >= expected.len() {
+            Ok(found)
         } else {
-            Err(format!("{rules:?}"))
+            Err(format!("{found:?}"))
         }
     });
-    assert_eq!(rules, ["ioc:demo-hashes", "yara:demo:marker"]);
+    assert_eq!(stored, expected);
 
     // The scanner thread stops with the agent.
     agent.signal(Signal::TERM);
