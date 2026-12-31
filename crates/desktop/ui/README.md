@@ -145,6 +145,9 @@ at a time, while the originating snapshot remains fresh.
   files of all types. Missing counts mean not reported. The generation
   dates of loaded local IP lists are advisory, not an expiry policy.
 - `await Desktop.network(args, previous)` reads a bounded `NetworkPage`.
+  The `network.list` bridge operation runs `syte-ctl network` with
+  `--json`, not a subcommand. It receives one bare body. Keep protocol,
+  direction and process filters local: the CLI rejects them with `--json`.
   Pass `{}` for newest, or `{before: previous.next_before}` with the
   previous page's boot, generation, clock, scope, cursor and record keys.
   `limit` is optional (1–64). A failed continuation never commits a prefix.

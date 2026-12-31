@@ -236,11 +236,14 @@ an empty environment and the system default socket:
   verification, a manifest version and a check time.
   The bridge validates the record before replacing unrecognized error text
   from older CLIs with a fixed reason.
-- `network.list`, `{before?, limit?}`: `network list [--before <cursor>]
-  --limit <1..64> --json`. One exact [NetworkPage](../common/README.md)
-  body, including coverage and gaps. The default limit is 64. Use the
-  returned positive decimal `next_before` unchanged; it is not necessarily
-  a record sequence. This call does not change `observations`.
+- `network.list`, `{before?, limit?}`: `syte-ctl network [--before <cursor>]
+  --limit <1..64> --json`. The CLI prints one [NetworkPage](../common/README.md)
+  body per line, without the IPC envelope. The default limit is 64. Use
+  the returned positive decimal `next_before` unchanged; it is not
+  necessarily a record sequence. Display filters are local. An older
+  agent's `unknown_request` shares CLI exit 1 with other refusals; the
+  bridge cannot distinguish them. Exit 2 indicates unsupported CLI usage.
+  Both leave the separate `observations` read available.
 - `observations`, `{}`: `observations --json`. One sample of at most 512
   processes and 4096 socket holders with both gap groups, `eligible`,
   `offered`, `stale` and `age_ns`. A cut list, a missing counter or more

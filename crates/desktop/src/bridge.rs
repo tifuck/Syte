@@ -88,7 +88,7 @@ impl Operation {
                 if !params.valid() {
                     return Err(INVALID);
                 }
-                let mut args = vec!["network".into(), "list".into()];
+                let mut args = vec!["network".into()];
                 if let Some(before) = params.before {
                     args.extend(["--before".into(), before.to_string()]);
                 }

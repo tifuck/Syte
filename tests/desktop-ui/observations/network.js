@@ -169,6 +169,7 @@ document.addEventListener('DOMContentLoaded', () => {
       ['Paused', p => { empty(p); p.coverage.paused = true; }],
       ['Invalid response', p => { p.dns[1].expires = p.at; }],
       ['Access denied', null, 'permission_denied'], ['Read unavailable', null, 'Agent refused the request or the data is unavailable'],
+      ['Incompatible response', null, 'Installed syte-ctl does not support this request'],
       ['Incompatible response', null, 'unknown_request']
     ]) {
       click('DNS');

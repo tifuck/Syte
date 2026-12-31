@@ -25,6 +25,19 @@ destination cases below on Network. Reload for manual captures.
 
 ## Traffic & history
 
+Test the native argument vector and decoder separately from the browser:
+
+```sh
+cargo test --offline --locked -p syte-desktop bridge::tests::network_
+```
+
+The IPC name is `network.list`. The CLI command is `syte-ctl network
+[--before <cursor>] --limit <1..64> --json`. Expect one bare NetworkPage
+line, not an envelope. The browser fixture replaces the bridge, so it
+cannot detect an incorrect CLI invocation. An older agent's `unknown_request`
+uses the generic refusal exit 1 (**Read unavailable**); an unsupported CLI
+command exits 2 (**Incompatible response**). Both should offer sampled holders.
+
 ```sh
 out=$(mktemp -d)
 sh tests/desktop-ui/assemble.sh --network > "$out/network.html"
