@@ -201,12 +201,13 @@ Interfaces and limits:
   delivery counts. A missing wrapper affects its own coverage. A successful
   operation identifies the caller, not a prior holder. Protocol release
   identifies no process. Only an explicit peer is recorded; no inference
-  from a connected socket or a DNS name. The common schema has no bind
-  phase and requires peers for sends and receives. `unrepresented` counts
-  omitted raw records (including binds and peerless transfers); `unknown_peer`
-  overlaps that count. Never report a bind as an open. The lower-level
-  `with_udp(active, publish)` opts into raw `UdpFacts` **including bytes**
-  and preserves these operations for a bounded nonblocking callback.
+  from a connected socket or a DNS name. A send or receive without one keeps
+  the peer absent, and a bind is neither an open nor a listener.
+  `unknown_peer` counts such sends and receives, forwarded or not.
+  `unrepresented` counts raw records omitted by the common schema, such as
+  multicast endpoints. The lower-level `with_udp(active, publish)` opts into
+  raw `UdpFacts` **including bytes** and preserves those operations for a
+  bounded nonblocking callback.
   The local endpoint is a socket snapshot, possibly wildcard, not proof
   of a particular interface, route, bridge, tunnel or forwarding path.
 

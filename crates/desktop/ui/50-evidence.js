@@ -6,10 +6,12 @@ const networkEvidence = (() => {
   const stamp = ns => new Date(Number(BigInt(ns) / 1000000n)).toLocaleString();
   const phases = {
     listen: 'Listened', accept: 'Accepted', attempt: 'Attempted', established: 'Established', failed: 'Failed',
-    closed: 'Closed', udp_open: 'Opened', udp_send: 'Sent', udp_receive: 'Received', udp_close: 'Closed', transfer: 'Transfer'
+    closed: 'Closed', udp_open: 'Opened', udp_bind: 'Bound', udp_send: 'Sent', udp_receive: 'Received', udp_close: 'Closed', transfer: 'Transfer'
   };
   const source = t => t.source === 'syscall' ? 'Successful operations' : 'Socket counters';
-  const endpoints = c => `Local ${c.local ?? 'unknown'} · Peer ${c.remote ?? 'unknown'}`;
+  // A direction without a peer is an unknown peer. Binds and listeners have none.
+  const peer = c => c.remote ? `Peer ${c.remote}` : c.direction ? 'Unknown peer' : 'No peer reported';
+  const endpoints = c => `Local ${c.local ?? 'unknown'} · ${peer(c)}`;
   const transport = c => `${c.protocol.toUpperCase()} · ${c.direction ?? 'no direction reported'}`;
   const counters = t => `Bytes sent: ${t.sent ?? 'unknown'} · Received: ${t.received ?? 'unknown'} · ` +
     `Packets sent: ${t.sent_packets ?? 'unknown'} · Received: ${t.received_packets ?? 'unknown'}`;
@@ -57,7 +59,7 @@ const networkEvidence = (() => {
     const { fact: f, event, boot_id } = row;
     const c = f.connection;
     const actor = f.process ? `${f.actor} ${key(f.process)}` : 'unknown process';
-    const record = detail(`${stamp(f.wall)} · ${c.protocol.toUpperCase()} ${phases[f.phase]} · ${c.remote ?? c.local ?? 'Unknown endpoint'} · ${actor}`,
+    const record = detail(`${stamp(f.wall)} · ${c.protocol.toUpperCase()} ${phases[f.phase]} · ${c.remote ?? (c.direction ? 'Unknown peer' : c.local ?? 'Unknown endpoint')} · ${actor}`,
       el('p', 'mono', `${transport(c)} · ${endpoints(c)}`),
       el('p', '', `Image ID ${row.executable ?? 'unknown'} · Cgroup ${f.cgroup ?? 'unknown'} · Interface index ${f.ifindex ?? 'unknown'}`),
       el('p', '', `Socket namespace ${f.socket?.netns ?? 'unknown'} · Lifetime ${f.socket?.lifetime ?? 'unknown'} · Errno ${f.errno ?? 'not reported'}`),
@@ -306,7 +308,7 @@ const networkEvidence = (() => {
           'DNS off. Requires separate UDP and DNS opt-ins.';
       } else {
         for (const row of page.records) if (match(row.fact.connection, row.fact.process, row.executable)) body.push(history(row, view));
-        note = `${onOlder ? 'Older page' : 'Newest page'} by admission. Attempts do not establish success. An originator is not a current owner. Missing outcomes are unknown.`;
+        note = `${onOlder ? 'Older page' : 'Newest page'} by admission. Attempts do not establish success. An originator is not a current owner. A UDP bind is neither a listener nor inbound traffic. Missing outcomes are unknown.`;
       }
       const focused = results.contains(document.activeElement);
       results.replaceChildren(el('p', 'muted', note), ...body);

@@ -639,6 +639,34 @@ mod tests {
     }
 
     #[test]
+    fn binds_and_unknown_peers_round_trip_only_within_udp_scope() {
+        let tmp = TempDir::new();
+        let mut db = store(&tmp);
+        let full = NetworkCoverage {
+            udp: true,
+            accounting: true,
+            ..scope()
+        };
+        let mut unknown = large(1);
+        unknown.fact.connection.remote = None;
+        let mut bind = large(2);
+        bind.fact.phase = NetPhase::UdpBind;
+        bind.fact.traffic = None;
+        bind.fact.connection.remote = None;
+        bind.fact.connection.direction = None;
+        let rows = [unknown, bind];
+        assert!(rows.iter().all(NetworkRecord::valid));
+        assert!(db.append_network(&rows, &scope(), NOW, CAP).is_err());
+        assert_eq!(
+            db.append_network(&rows, &full, NOW, CAP).unwrap(),
+            NetworkAppend::Stored { removed: 0 }
+        );
+        let [unknown, bind] = rows;
+        assert_eq!(list(&db, &full, NOW).records.items(), [bind, unknown]);
+        assert!(list(&db, &scope(), NOW).records.items().is_empty());
+    }
+
+    #[test]
     fn caps_keep_the_newest_prefix_and_report_each_eviction() {
         for (make, byte_bound) in [(record as fn(u64) -> NetworkRecord, false), (large, true)] {
             let tmp = TempDir::new();

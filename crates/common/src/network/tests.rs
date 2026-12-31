@@ -177,6 +177,91 @@ fn udp_operations_are_directional_and_zero_is_not_unknown() {
 }
 
 #[test]
+fn udp_binds_need_a_local_endpoint_and_caller_but_no_peer_or_traffic() {
+    let mut f = attempt();
+    f.phase = NetPhase::UdpBind;
+    f.connection = Connection {
+        protocol: Protocol::Udp,
+        direction: None,
+        local: Some("[::]:5500".parse().unwrap()),
+        remote: None,
+    };
+    assert!(f.valid());
+    let json = serde_json::to_string(&f).unwrap();
+    assert!(json.contains(r#""phase":"udp_bind""#));
+    assert!(json.contains(r#""connection":{"protocol":"udp","local":"[::]:5500"}"#));
+    assert_eq!(serde_json::from_str::<NetworkFact>(&json).unwrap(), f);
+    for change in [
+        (|f| f.connection.local = None) as fn(&mut NetworkFact),
+        |f| f.connection.local = Some("[::]:0".parse().unwrap()),
+        |f| f.connection.remote = Some("[2001:db8::2]:53".parse().unwrap()),
+        |f| f.connection.direction = Some(Direction::Inbound),
+        |f| f.connection.protocol = Protocol::Tcp,
+        |f| (f.actor, f.process) = (NetActor::Unknown, None),
+        |f| f.actor = NetActor::Originator,
+        |f| f.traffic = Some(traffic()),
+        |f| f.errno = Some(98),
+    ] {
+        let mut bad = f.clone();
+        change(&mut bad);
+        assert!(!bad.valid(), "{bad:?}");
+    }
+}
+
+#[test]
+fn an_unknown_udp_peer_is_absent_and_needs_a_socket_and_direction() {
+    let mut f = attempt();
+    f.phase = NetPhase::UdpSend;
+    f.connection.protocol = Protocol::Udp;
+    f.connection.remote = None;
+    f.traffic = Some(traffic());
+    assert!(f.valid());
+    let json = serde_json::to_string(&f).unwrap();
+    assert!(json.contains(r#""connection":{"protocol":"udp","direction":"outbound"}"#));
+    assert_eq!(serde_json::from_str::<NetworkFact>(&json).unwrap(), f);
+    for placeholder in ["0.0.0.0:0", "0.0.0.0:53", "[::]:0", "192.0.2.4:0"] {
+        let mut bad = f.clone();
+        bad.connection.remote = Some(placeholder.parse().unwrap());
+        assert!(!bad.valid());
+    }
+    let bucket = TrafficBucket {
+        start: MonoTime::from_nanos(60),
+        end: NOW,
+        socket: f.socket,
+        connection: f.connection.clone(),
+        process: f.process,
+        executable: None,
+        traffic: traffic(),
+    };
+    assert!(bucket.valid());
+    for change in [
+        (|b| b.socket = None) as fn(&mut TrafficBucket),
+        |b| b.connection.direction = None,
+        |b| b.connection.protocol = Protocol::Tcp,
+        |b| (b.process, b.traffic.source) = (None, ByteSource::SocketCounter),
+    ] {
+        let mut bad = bucket.clone();
+        change(&mut bad);
+        assert!(!bad.valid(), "{bad:?}");
+    }
+    for change in [
+        (|f| f.socket = None) as fn(&mut NetworkFact),
+        |f| f.connection.direction = None,
+        |f| f.connection.direction = Some(Direction::Inbound),
+        |f| f.phase = NetPhase::Transfer,
+        |f| (f.phase, f.connection.protocol) = (NetPhase::Attempt, Protocol::Tcp),
+    ] {
+        let mut bad = f.clone();
+        change(&mut bad);
+        assert!(!bad.valid(), "{bad:?}");
+    }
+    f.phase = NetPhase::UdpReceive;
+    f.connection.direction = Some(Direction::Inbound);
+    f.traffic = None;
+    assert!(f.valid());
+}
+
+#[test]
 fn no_sender_claim_from_socket_counters() {
     let mut f = attempt();
     f.phase = NetPhase::Transfer;

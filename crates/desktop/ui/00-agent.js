@@ -609,8 +609,11 @@ window.Agent = (() => {
         (phase === 'attempt' && peer === 'outbound') || (phase === 'closed' && bound) ||
         (['established', 'closed', 'failed'].includes(phase) && peer));
     } else {
+      // An unknown peer is absent, never a placeholder, and still needs its socket.
+      const operation = (c.remote || f.socket) && c.direction;
       check((['udp_open', 'udp_close'].includes(phase) && f.socket && !c.direction) ||
-        (phase === 'udp_send' && peer === 'outbound') || (phase === 'udp_receive' && peer === 'inbound'));
+        (phase === 'udp_bind' && bound && actor === 'caller') ||
+        (phase === 'udp_send' && operation === 'outbound') || (phase === 'udp_receive' && operation === 'inbound'));
     }
     if (t !== undefined) {
       measurement(t, scope);
@@ -697,7 +700,8 @@ window.Agent = (() => {
         (b.executable === undefined || (b.process && fileId(b.executable))));
       connection(b.connection, c);
       measurement(b.traffic, c);
-      check(b.connection.remote && (b.traffic.source === 'syscall' || (b.socket && !b.process)));
+      check((b.connection.remote || (b.connection.protocol === 'udp' && b.connection.direction && b.socket && b.traffic.source === 'syscall')) &&
+        (b.traffic.source === 'syscall' || (b.socket && !b.process)));
     }
     for (const d of dns) {
       check(c.dns);

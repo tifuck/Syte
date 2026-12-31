@@ -140,6 +140,13 @@ def check_page(page, scope, boot, generation, params):
                     'invalid originator claim')
         if fact['phase'] == 'transfer':
             require('traffic' in fact, 'unmeasured transfer')
+        conn = fact['connection']
+        if fact['phase'] == 'udp_bind':
+            require(fact['actor'] == 'caller' and 'local' in conn and not {'remote', 'direction'} & conn.keys()
+                    and 'traffic' not in fact, 'invalid UDP bind')
+        if fact['phase'] in ('udp_send', 'udp_receive'):
+            require(conn['direction'] == ('outbound' if fact['phase'] == 'udp_send' else 'inbound')
+                    and ('remote' in conn or 'socket' in fact), 'UDP operation without direction, peer or socket')
         if 'traffic' in fact:
             require(scope['accounting'], 'record counters outside accounting scope')
             check_traffic(fact['traffic'])
@@ -149,6 +156,9 @@ def check_page(page, scope, boot, generation, params):
         require(number(bucket['start']) < number(bucket['end']) <= at, 'invalid traffic window')
         require(scope['udp'] or bucket['connection']['protocol'] == 'tcp', 'UDP bucket outside scope')
         check_traffic(bucket['traffic'])
+        require('remote' in bucket['connection'] or (bucket['connection']['protocol'] == 'udp'
+                and 'direction' in bucket['connection'] and 'socket' in bucket
+                and bucket['traffic']['source'] == 'syscall'), 'unsourced bucket without a peer')
         if bucket['traffic']['source'] == 'socket_counter':
             require('socket' in bucket and 'process' not in bucket and 'executable' not in bucket,
                     'socket delta attributed to process')
@@ -447,11 +457,39 @@ def check_bucket(page, fact, field, size):
     require(sum(number(b['traffic'][field]) for b in hits) == size, 'wrong UDP accounting delta')
 
 
+def check_lifecycle(page, local, sock, owner, ns, start, end):
+    # An open has no endpoint yet, so only its socket lifetime can link it.
+    opens = [r['fact'] for r in page['records'] if r['boot_id'] == page['boot_id']
+             and r['fact']['phase'] == 'udp_open' and r['fact'].get('socket') == sock]
+    observed(opens, 'missing udp_open')
+    require(len(opens) == 1 and opens[0]['actor'] == 'caller' and opens[0]['process'] == owner
+            and opens[0]['connection'] == {'protocol': 'udp'}, 'wrong UDP open')
+    bind = operation(page, 'udp_bind', local, None, None, 'caller', owner, ns, start)
+    require(bind['socket'] == sock and 'traffic' not in opens[0] and 'traffic' not in bind
+            and start <= number(opens[0]['at']) <= number(bind['at']) <= end, 'wrong UDP open or bind lifetime')
+
+
+def check_peerless(page, local, sock, owner, ns, start, size):
+    fact = operation(page, 'udp_send', local, None, 'outbound', 'caller', owner, ns, start)
+    require('remote' not in fact['connection'] and fact['socket'] == sock, 'guessed peer or wrong socket')
+    traffic = fact.get('traffic', {})
+    observed('sent' in traffic, 'missing peerless operation bytes')
+    require(traffic == dict(source='syscall', sent=str(size)), 'wrong peerless operation delta')
+    # No other send may exist, or the unknown peer was merged with a known one.
+    require(not any(b.get('socket') == sock and 'remote' in b['connection'] for b in page['traffic'])
+            and not any(r['fact']['phase'] == 'udp_send' and r['fact'].get('socket') == sock
+                        and 'remote' in r['fact']['connection'] for r in page['records']),
+            'unknown peer credited to a known one')
+    return fact
+
+
 def udp(reader, family):
-    with socket.socket(family, socket.SOCK_DGRAM) as a, socket.socket(family, socket.SOCK_DGRAM) as b:
-        base.loopback_sender(a)
-        base.loopback_sender(b)
-        local, peer = base.endpoint(a), base.endpoint(b)
+    opening = now()
+    with (socket.socket(family, socket.SOCK_DGRAM) as a, socket.socket(family, socket.SOCK_DGRAM) as b,
+          socket.socket(family, socket.SOCK_DGRAM) as c):
+        for sock in (a, b, c):
+            base.loopback_sender(sock)
+        local, peer, connected = map(base.endpoint, (a, b, c))
         start = now()
         child = datagram(a, b, base.PLAIN.ljust(137, b'x'), True)
         owner = datagram(b, a, base.PLAIN.ljust(271, b'y'))
@@ -475,6 +513,22 @@ def udp(reader, family):
                                         for f, _, _ in facts), 'missing UDP accounting windows')
         for fact, field, size in facts:
             check_bucket(page, fact, field, size)
+        clean(page, 'traffic')
+        # send(2) on a connected socket names no peer. The receiver still sees one.
+        data = base.PLAIN.ljust(83, b'z')
+        c.connect(b.getsockname())
+        sending = now()
+        require(c.send(data) == len(data) and b.recvfrom(512) == (data, c.getsockname()), 'connected UDP mismatch')
+        page = reader.wait(lambda p: rows(p, 'udp_send', connected) and rows(p, 'udp_receive', peer, connected)
+                           and any(b['connection'].get('local') == connected for b in p['traffic']),
+                           'missing peerless UDP send, bucket or its receive')
+        third = rows(page, 'udp_send', connected)[0].get('socket')
+        fact = check_peerless(page, connected, third, reader.owner, reader.ns, sending, len(data))
+        check_bucket(page, fact, 'sent', len(data))
+        arrival = operation(page, 'udp_receive', peer, connected, 'inbound', 'caller', reader.owner, reader.ns, sending)
+        require(arrival['socket'] == right and third not in (left, right), 'connected UDP socket split or collision')
+        for address, key in ((local, left), (peer, right), (connected, third)):
+            check_lifecycle(page, address, key, reader.owner, reader.ns, opening, start)
         clean(page, 'traffic')
 
 

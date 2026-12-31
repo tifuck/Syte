@@ -205,3 +205,100 @@ fn combine(a: Traffic, b: Traffic, op: fn(u64, u64) -> Option<u64>) -> Option<Tr
     };
     value.valid().then_some(value)
 }
+
+#[cfg(test)]
+mod tests {
+    use syte_common::{BootId, Direction, FileId, NetworkFact, ProcessKey, WallTime};
+
+    use super::*;
+
+    fn operation(at: u64, phase: NetPhase, peer: Option<&str>, bytes: u64) -> NetworkRecord {
+        let send = phase == NetPhase::UdpSend;
+        let bind = phase == NetPhase::UdpBind;
+        let row = NetworkRecord {
+            boot_id: BootId::from_bytes([7; 16]),
+            seq: at,
+            fact: NetworkFact {
+                at: MonoTime::from_nanos(SECOND + at),
+                wall: WallTime::from_unix_nanos(1),
+                phase,
+                socket: Some(SocketKey {
+                    netns: 5,
+                    lifetime: 6,
+                }),
+                connection: Connection {
+                    protocol: Protocol::Udp,
+                    direction: (!bind).then_some(if send {
+                        Direction::Outbound
+                    } else {
+                        Direction::Inbound
+                    }),
+                    local: Some("192.0.2.1:40000".parse().unwrap()),
+                    remote: peer.map(|p| p.parse().unwrap()),
+                },
+                process: Some(ProcessKey::new(7, 1)),
+                actor: NetActor::Caller,
+                cgroup: None,
+                ifindex: None,
+                started: None,
+                errno: None,
+                traffic: (!bind).then_some(Traffic {
+                    source: ByteSource::Syscall,
+                    sent: send.then_some(bytes),
+                    received: (!send).then_some(bytes),
+                    sent_packets: None,
+                    received_packets: None,
+                }),
+            },
+            event: None,
+            executable: Some(FileId::new(4, 10)),
+        };
+        assert!(row.valid());
+        row
+    }
+
+    #[test]
+    fn unknown_peers_count_for_the_caller_and_socket_but_no_known_peer() {
+        let mut windows = Windows::default();
+        let mut gaps = NetworkGaps::default();
+        let known = Some("192.0.2.4:443");
+        for row in [
+            operation(1, NetPhase::UdpBind, None, 0),
+            operation(2, NetPhase::UdpSend, None, 7),
+            operation(3, NetPhase::UdpSend, known, 5),
+            operation(4, NetPhase::UdpSend, None, 11),
+            operation(5, NetPhase::UdpReceive, None, 3),
+            operation(6, NetPhase::UdpReceive, known, 2),
+        ] {
+            windows.record(&row, MonoTime::from_nanos(1), &mut gaps);
+        }
+        let snapshot = windows.snapshot(MonoTime::from_nanos(2 * SECOND));
+        let rows = snapshot.items();
+        assert_eq!(gaps, NetworkGaps::default());
+        assert!(rows.iter().all(|b| b.valid()
+            && b.process == Some(ProcessKey::new(7, 1))
+            && b.socket.is_some()
+            && b.executable.is_some()));
+        let shown: Vec<_> = rows
+            .iter()
+            .rev()
+            .map(|b| {
+                (
+                    b.connection.remote.map(|p| p.to_string()),
+                    b.traffic.sent,
+                    b.traffic.received,
+                )
+            })
+            .collect();
+        let known = known.map(str::to_owned);
+        assert_eq!(
+            shown,
+            [
+                (None, Some(18), None),
+                (known.clone(), Some(5), None),
+                (None, None, Some(3)),
+                (known, None, Some(2)),
+            ]
+        );
+    }
+}

@@ -53,6 +53,8 @@ closed_enum! {
         Closed => "closed",
         /// UDP socket opened.
         UdpOpen => "udp_open",
+        /// Successful UDP bind, not a listener or evidence of inbound traffic.
+        UdpBind => "udp_bind",
         /// Successful UDP send operation, not proof of delivery.
         UdpSend => "udp_send",
         /// Successful UDP receive operation.
@@ -148,7 +150,8 @@ pub struct NetworkFact {
     /// Absent if the namespace or lifetime could not be verified.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub socket: Option<SocketKey>,
-    /// Local and peer endpoints. UDP direction is that of the operation.
+    /// Local and peer endpoints. UDP direction is that of the operation; a
+    /// direction without a peer means the peer is unknown, never a placeholder.
     pub connection: Connection,
     /// Only a verified lifetime, never a sampled holder or pid alone.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -233,6 +236,8 @@ impl NetworkFact {
         let caller = self.actor == NetActor::Caller;
         let peer = c.remote.is_some() && c.direction.is_some();
         let local = c.local.is_some() && c.remote.is_none() && c.direction.is_none();
+        // A send or receive without an explicit peer still belongs to its socket.
+        let operation = c.remote.is_some() || self.socket.is_some();
         let phase = match (&c.protocol, self.phase) {
             (Protocol::Tcp, Listen) => caller && local,
             (Protocol::Tcp, Accept) => caller && peer && c.direction == Some(Direction::Inbound),
@@ -240,8 +245,9 @@ impl NetworkFact {
             (Protocol::Tcp, Established | Failed) => peer,
             (Protocol::Tcp, Closed) => peer || local,
             (Protocol::Udp, UdpOpen | UdpClose) => self.socket.is_some() && c.direction.is_none(),
-            (Protocol::Udp, UdpSend) => peer && c.direction == Some(Direction::Outbound),
-            (Protocol::Udp, UdpReceive) => peer && c.direction == Some(Direction::Inbound),
+            (Protocol::Udp, UdpBind) => caller && local,
+            (Protocol::Udp, UdpSend) => operation && c.direction == Some(Direction::Outbound),
+            (Protocol::Udp, UdpReceive) => operation && c.direction == Some(Direction::Inbound),
             (Protocol::Tcp | Protocol::Udp, Transfer) => peer && self.traffic.is_some(),
             _ => false,
         };
@@ -305,7 +311,8 @@ pub struct TrafficBucket {
     /// Socket lifetime, where available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub socket: Option<SocketKey>,
-    /// Peer and transport of the measured activity.
+    /// Peer and transport of the measured activity. An absent peer is unknown
+    /// and separate from every known one.
     pub connection: Connection,
     /// Verified caller only, never the originator of a shared socket.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -320,11 +327,15 @@ pub struct TrafficBucket {
 impl TrafficBucket {
     /// Only per-operation evidence can attribute traffic to a caller.
     pub fn valid(&self) -> bool {
+        let unknown_peer = self.connection.protocol == Protocol::Udp
+            && self.connection.direction.is_some()
+            && self.socket.is_some()
+            && self.traffic.source == ByteSource::Syscall;
         self.start < self.end
             && self.socket.is_none_or(|s| s.valid())
             && matches!(self.connection.protocol, Protocol::Tcp | Protocol::Udp)
             && endpoints(&self.connection)
-            && self.connection.remote.is_some()
+            && (self.connection.remote.is_some() || unknown_peer)
             && self.process.is_none_or(|key| actor_at(key, self.end))
             && (self.executable.is_none() || self.process.is_some())
             && self.traffic.valid()

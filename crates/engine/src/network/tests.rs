@@ -488,6 +488,48 @@ fn udp_traffic_requires_per_operation_deltas_and_a_verified_caller() {
 }
 
 #[test]
+fn unknown_peers_and_udp_binds_never_feed_peer_service_timing_or_volume_evidence() {
+    let mut d = NetworkDetector::new(BOOT);
+    for i in 0..8 {
+        let t = 1 + 60 * i;
+        for phase in [NetPhase::UdpSend, NetPhase::UdpReceive] {
+            let send = phase == NetPhase::UdpSend;
+            let bytes = Some(if i > 4 { 128 * MIB } else { MIB });
+            let mut f = fact(t + u64::from(send), phase);
+            f.connection.remote = None;
+            f.traffic = Some(Traffic {
+                source: ByteSource::Syscall,
+                sent: bytes.filter(|_| send),
+                received: bytes.filter(|_| !send),
+                sent_packets: None,
+                received_packets: None,
+            });
+            assert!(f.valid());
+            assert!(d.observe(&f).is_empty());
+        }
+        let mut bind = fact(t + 2, NetPhase::UdpBind);
+        bind.connection = Connection {
+            protocol: Protocol::Udp,
+            direction: None,
+            local: Some(format!("0.0.0.0:{}", 5000 + i).parse().unwrap()),
+            remote: None,
+        };
+        assert!(bind.valid());
+        assert!(d.observe(&bind).is_empty());
+    }
+    assert_eq!(d.losses(), NetworkLosses::default());
+    // Nothing above established a baseline for the first known peer.
+    assert_eq!(
+        rules(&d.observe(&fact(500, NetPhase::UdpSend))),
+        ["network:first-peer"]
+    );
+    let mut unknown = fact(501, NetPhase::UdpSend);
+    unknown.connection.remote = None;
+    assert!(d.observe_with(&unknown, WALL, Some(ip())).is_empty());
+    assert_eq!(d.losses().invalid, 1);
+}
+
+#[test]
 fn loopback_workload_and_retried_questions_do_not_raise_alerts() {
     let mut d = NetworkDetector::new(BOOT);
     for t in 1..=120 {

@@ -884,6 +884,50 @@ fn network_requires_one_exact_scoped_page_and_cursor_progress() {
 }
 
 #[test]
+fn network_accepts_binds_and_unknown_udp_peers_but_no_placeholder() {
+    let op = Operation::Network(NetworkParams::default());
+    let mut page = network_page();
+    let socket = json!({"netns":"7", "lifetime":"9"});
+    let unnamed = json!({"protocol":"udp", "direction":"outbound", "local":"192.0.2.1:4567"});
+    let mut send = page["records"][0].clone();
+    send["seq"] = json!("11");
+    send["fact"]["phase"] = json!("udp_send");
+    send["fact"]["socket"] = socket.clone();
+    send["fact"]["connection"] = unnamed.clone();
+    page["records"][0]["fact"]["phase"] = json!("udp_bind");
+    page["records"][0]["fact"]["connection"] = json!({"protocol":"udp", "local":"[::]:4567"});
+    page["records"].as_array_mut().unwrap().insert(0, send);
+    page["traffic"][0]["connection"] = unnamed;
+    page["traffic"][0]["socket"] = socket;
+    assert_eq!(one(&op, &page).unwrap(), std::slice::from_ref(&page));
+    for (path, bad) in [
+        ("/records/0/fact/connection/remote", json!("0.0.0.0:0")),
+        ("/records/0/fact/connection/direction", Value::Null),
+        ("/records/0/fact/socket", Value::Null),
+        ("/records/1/fact/connection/remote", json!("192.0.2.9:53")),
+        ("/records/1/fact/connection/direction", json!("inbound")),
+        ("/records/1/fact/connection/local", Value::Null),
+        ("/traffic/0/connection/remote", json!("0.0.0.0:0")),
+        ("/traffic/0/connection/direction", Value::Null),
+        ("/traffic/0/socket", Value::Null),
+    ] {
+        let mut invalid = page.clone();
+        let (parent, field) = path.rsplit_once('/').unwrap();
+        let parent = invalid
+            .pointer_mut(parent)
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        if bad.is_null() {
+            parent.remove(field);
+        } else {
+            parent.insert(field.into(), bad);
+        }
+        assert_eq!(one(&op, &invalid), Err(PROTOCOL), "{path}");
+    }
+}
+
+#[test]
 fn observations_allow_only_the_fixed_sample_read() {
     let args = |args: Value| {
         serde_json::from_value::<Operation>(json!({"op":"observations","args":args}))

@@ -371,6 +371,8 @@ impl NetworkDetector {
         }
         let endpoint = match fact.phase {
             Listen | Accept => connection.local.map(canonical),
+            // A send to an unknown peer has no destination to compare. A bind
+            // is not a listener, and its port is often ephemeral.
             Attempt | UdpSend => remote,
             _ => None,
         };
@@ -418,6 +420,7 @@ impl NetworkDetector {
         ev: &NetworkEvidence,
         out: &mut Vec<NetworkFinding>,
     ) {
+        // Volume baselines are per peer. Never pool or guess unknown peers.
         let (Some(socket), Some(peer), Some(traffic)) =
             (fact.socket, fact.connection.remote, fact.traffic)
         else {

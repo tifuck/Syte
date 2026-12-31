@@ -52,14 +52,21 @@ The types describe the wire format, not which events a sensor produces:
     optional `socket` (`netns`, opaque `lifetime`), `process`, `cgroup`,
     `ifindex`, `started`, positive `errno`, `traffic`. Phases: `listen`,
     `accept`, `attempt`, `established`, `failed`, `closed`, `udp_open`,
-    `udp_send`, `udp_receive`, `udp_close`, `transfer`. Actors: `caller`,
-    `originator` (not a sender claim) or `unknown`. Call `valid()` before
-    admission. No history or holder record is a live detector input.
+    `udp_bind`, `udp_send`, `udp_receive`, `udp_close`, `transfer`. Actors:
+    `caller`, `originator` (not a sender claim) or `unknown`. Call `valid()`
+    before admission. No history or holder record is a live detector input.
+    `udp_bind` needs a local endpoint and caller, with no `remote` or
+    `direction`: neither a listener nor inbound traffic. A `udp_send` or
+    `udp_receive` with an unknown peer omits `remote`, never a placeholder
+    address, and then needs `socket`. Its `direction` is still present.
   - `Traffic` has `source` (`socket_counter` or `syscall`), optional `sent`,
     `received`, `sent_packets`, `received_packets`. `TrafficBucket` gives
     `start`, `end`, `connection`, `traffic` deltas and optional `socket`,
     `process`, `executable`. Never combine sources or attribute socket
-    deltas to an application from its earlier connection alone.
+    deltas to an application from its earlier connection alone. Only a UDP
+    `syscall` bucket with `socket` and `direction` can omit
+    `connection.remote`. Count its bytes for the caller and socket as an
+    unknown peer, never for a known one.
   - `DnsEvidence` has `at`, `local`, `remote` in question direction,
     `question`, `qtype`, optional `netns`, `requester` and, for matched
     answers, `answer`, `ttl_s`, `expires`. Current run only. `valid_at(now)`

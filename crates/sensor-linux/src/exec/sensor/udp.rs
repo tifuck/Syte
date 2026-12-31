@@ -85,7 +85,7 @@ fn endpoint(family: u16, addr: [u8; 16], port: u16, scope: u32) -> SocketAddr {
 
 impl UdpFacts {
     /// Convert only evidence the common protocol can express. A bind is
-    /// not an open, and a message with no explicit peer has no guessed peer.
+    /// not an open, and a message with no explicit peer keeps it absent.
     pub fn into_network(self) -> Option<NetworkFact> {
         const UDP_TAG: u64 = 1 << 63;
         if self.cookie == 0 || self.cookie >= UDP_TAG || self.wall.as_unix_nanos() == 0 {
@@ -93,7 +93,7 @@ impl UdpFacts {
         }
         let phase = match self.operation {
             Operation::Open => NetPhase::UdpOpen,
-            Operation::Bind => return None,
+            Operation::Bind => NetPhase::UdpBind,
             Operation::Send => NetPhase::UdpSend,
             Operation::Receive => NetPhase::UdpReceive,
             Operation::Release => NetPhase::UdpClose,
@@ -237,8 +237,8 @@ pub(super) struct Counters {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub revoked: bool,
-    /// Valid raw records that cannot be represented on the selected sink.
-    /// Includes binds and unknown peers on the common sink; not queue losses.
+    /// Valid raw records that cannot be represented on the selected sink,
+    /// such as a multicast endpoint on the common sink; not queue losses.
     pub unrepresented: u64,
     pub attached: u64,
     pub failed: u64,
@@ -248,6 +248,7 @@ pub struct Snapshot {
     pub excluded: u64,
     pub count_read_failed: u64,
     pub malformed: u64,
+    /// Sends and receives without an explicit peer, also counted by outcome.
     pub unknown_peer: u64,
     pub forwarded: u64,
     pub rejected: u64,
@@ -651,8 +652,8 @@ mod tests {
     }
 
     #[test]
-    fn common_sink_separates_bind_peer_and_queue_gaps_without_accounting() {
-        let (tx, rx) = std::sync::mpsc::sync_channel(3);
+    fn common_sink_keeps_binds_and_unknown_peers_apart_from_gaps_without_accounting() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(5);
         let sink = Sink::network(tx, false);
         let stats = ExecCounters::default();
         let message = UdpRecord {
@@ -681,24 +682,55 @@ mod tests {
             cgroup: 0,
             ..unnamed
         };
-        let mut items = [open, bind, message, unnamed, release, message, transfer()]
-            .into_iter()
-            .map(|r| UdpRecord::decode(&r.to_bytes()));
+        let mut group = [0; 16];
+        group[..4].copy_from_slice(&[224, 0, 0, 251]);
+        let multicast = UdpRecord {
+            remote: group,
+            ..message
+        };
+        let mut items = [
+            open,
+            bind,
+            message,
+            unnamed,
+            multicast,
+            release,
+            message,
+            transfer(),
+        ]
+        .into_iter()
+        .map(|r| UdpRecord::decode(&r.to_bytes()));
         assert_eq!(drain(|| items.next(), &sink, &stats.udp), Some(false));
         let facts: Vec<_> = rx.try_iter().collect();
-        assert_eq!(facts.len(), 3);
+        assert_eq!(facts.len(), 5);
         assert_eq!(facts[0].phase, NetPhase::UdpOpen);
-        assert_eq!(facts[1].phase, NetPhase::UdpSend);
-        assert_eq!(facts[2].phase, NetPhase::UdpClose);
-        assert_eq!(facts[2].actor, NetActor::Unknown);
-        assert_eq!((facts[2].process, facts[2].cgroup), (None, None));
+        assert_eq!(facts[1].phase, NetPhase::UdpBind);
+        assert_eq!(facts[1].actor, NetActor::Caller);
+        assert_eq!(
+            facts[1].connection,
+            Connection {
+                protocol: Protocol::Udp,
+                direction: None,
+                local: Some("0.0.0.0:50000".parse().unwrap()),
+                remote: None,
+            }
+        );
+        assert_eq!(facts[2].phase, NetPhase::UdpSend);
+        assert!(facts[2].connection.remote.is_some());
+        assert_eq!(facts[3].phase, NetPhase::UdpSend);
+        assert_eq!(facts[3].connection.remote, None);
+        assert_eq!(facts[3].connection.direction, Some(Direction::Outbound));
+        assert_eq!(facts[3].process, facts[2].process);
+        assert_eq!(facts[4].phase, NetPhase::UdpClose);
+        assert_eq!(facts[4].actor, NetActor::Unknown);
+        assert_eq!((facts[4].process, facts[4].cgroup), (None, None));
         assert!(
             facts
                 .iter()
                 .all(|f| f.valid() && f.traffic.is_none() && f.socket == facts[0].socket)
         );
         let c = stats.udp();
-        assert_eq!((c.forwarded, c.unrepresented, c.unknown_peer), (3, 2, 1));
+        assert_eq!((c.forwarded, c.unrepresented, c.unknown_peer), (5, 1, 1));
         assert_eq!((c.rejected, c.malformed), (1, 1));
         stats.disable_udp();
         assert_eq!(drain(|| panic!("revoked"), &sink, &stats.udp), None);
