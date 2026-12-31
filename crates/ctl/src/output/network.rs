@@ -1,0 +1,391 @@
+//! A single validated page. Only the record list follows the cursor.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
+
+use syte_common::{
+    BootId, Connection, NameText, NetPhase, NetworkPage, NetworkRecord, ProcessKey, SocketKey,
+    Traffic,
+};
+
+use super::{reported, text};
+use crate::args::NetworkFilter;
+
+impl NetworkFilter {
+    fn actor(&self, boot: BootId, process: Option<ProcessKey>) -> bool {
+        self.process
+            .is_none_or(|key| process.map(|p| (boot, p)) == Some(key))
+    }
+
+    fn matches(&self, boot: BootId, process: Option<ProcessKey>, c: &Connection) -> bool {
+        self.actor(boot, process)
+            && self.protocol.as_ref().is_none_or(|p| p == &c.protocol)
+            && self.direction.is_none_or(|d| Some(d) == c.direction)
+    }
+}
+
+fn actor(boot: BootId, process: Option<ProcessKey>) -> String {
+    reported(process.map(|p| format!("{boot}/{p}")))
+}
+
+fn endpoints(c: &Connection, socket: Option<SocketKey>) -> String {
+    format!(
+        "{} direction={} local={} peer={} netns={} lifetime={}",
+        c.protocol,
+        reported(c.direction),
+        reported(c.local),
+        reported(c.remote),
+        reported(socket.map(|s| s.netns)),
+        reported(socket.map(|s| s.lifetime)),
+    )
+}
+
+fn counts(t: Traffic) -> String {
+    format!(
+        "source={} sent_bytes={} received_bytes={} sent_packets={} received_packets={}",
+        t.source,
+        reported(t.sent),
+        reported(t.received),
+        reported(t.sent_packets),
+        reported(t.received_packets),
+    )
+}
+
+fn record(out: &mut String, row: &NetworkRecord) {
+    let f = &row.fact;
+    let _ = writeln!(
+        out,
+        "  {} {} boot={} seq={} at_ns={} {}",
+        f.wall,
+        f.phase,
+        row.boot_id,
+        row.seq,
+        f.at.as_nanos(),
+        endpoints(&f.connection, f.socket),
+    );
+    let _ = write!(
+        out,
+        "    actor={} process={} exe_id={} cgroup={} ifindex={}",
+        f.actor,
+        actor(row.boot_id, f.process),
+        reported(row.executable),
+        reported(f.cgroup),
+        reported(f.ifindex),
+    );
+    if let Some(event) = row.event {
+        let _ = write!(out, " event={event}");
+    }
+    if let Some(start) = f.started {
+        let start = start.as_nanos();
+        let _ = write!(
+            out,
+            " started_ns={start} duration_ns={}",
+            reported(f.at.as_nanos().checked_sub(start))
+        );
+    } else if matches!(
+        f.phase,
+        NetPhase::Established | NetPhase::Failed | NetPhase::Closed | NetPhase::UdpClose
+    ) {
+        out.push_str(" duration_ns=unknown");
+    }
+    if matches!(f.phase, NetPhase::Failed | NetPhase::Closed) {
+        let _ = write!(out, " errno={}", reported(f.errno));
+    }
+    if let Some(t) = f.traffic {
+        let _ = write!(out, "\n    {}", counts(t));
+    }
+    out.push('\n');
+}
+
+fn rate(bytes: Option<u128>, ns: u64) -> String {
+    reported(bytes.and_then(|bytes| {
+        let per_second = (bytes * 1_000_000_000).checked_div(u128::from(ns))?;
+        Some(if bytes > 0 && per_second == 0 {
+            "<1".into()
+        } else {
+            per_second.to_string()
+        })
+    }))
+}
+
+// At most 64 u64 deltas per direction. Missing counts never add zero.
+#[derive(Default)]
+struct Measured {
+    bytes: u128,
+    buckets: usize,
+}
+
+impl Measured {
+    fn add(&mut self, bytes: Option<u64>) {
+        if let Some(n) = bytes {
+            self.bytes += u128::from(n);
+            self.buckets += 1;
+        }
+    }
+
+    fn bar(&self, peak: u128) -> String {
+        if self.buckets == 0 {
+            return "unknown".into();
+        }
+        let columns = (self.bytes * 10).div_ceil(peak.max(1));
+        let bar = "#".repeat(usize::try_from(columns).unwrap_or(0));
+        format!("{} [{bar:<10}]", self.bytes)
+    }
+}
+
+#[derive(Default)]
+struct Totals {
+    up: Measured,
+    down: Measured,
+    buckets: usize,
+}
+
+impl Totals {
+    fn add(&mut self, t: Traffic) {
+        self.up.add(t.sent);
+        self.down.add(t.received);
+        self.buckets += 1;
+    }
+}
+
+#[derive(Default)]
+struct Caller {
+    totals: Totals,
+    intervals: BTreeMap<(u64, u64), Totals>,
+}
+
+fn traffic(out: &mut String, page: &NetworkPage, filter: &NetworkFilter) {
+    let rows = page.traffic.items();
+    let selected: Vec<_> = rows
+        .iter()
+        .filter(|b| filter.matches(page.boot_id, b.process, &b.connection))
+        .collect();
+    let _ = writeln!(
+        out,
+        "Traffic: {}/{} current-run buckets (deltas, not wire totals; whole B/s)",
+        selected.len(),
+        rows.len()
+    );
+    let mut callers = BTreeMap::<_, Caller>::new();
+    for b in selected {
+        let ns = b.end.as_nanos() - b.start.as_nanos();
+        let _ = writeln!(
+            out,
+            "  start_ns={} end_ns={} {}\n    caller={} exe_id={} {} up_B/s={} down_B/s={}",
+            b.start.as_nanos(),
+            b.end.as_nanos(),
+            endpoints(&b.connection, b.socket),
+            actor(page.boot_id, b.process),
+            reported(b.executable),
+            counts(b.traffic),
+            rate(b.traffic.sent.map(u128::from), ns),
+            rate(b.traffic.received.map(u128::from), ns),
+        );
+        // Only syscall buckets can have a caller. Never join a socket to a record.
+        if let Some(key) = b.process {
+            let label = format!(
+                "caller={}/{key} exe_id={} netns={}",
+                page.boot_id,
+                reported(b.executable),
+                reported(b.socket.map(|s| s.netns))
+            );
+            let caller = callers.entry(label).or_default();
+            caller.totals.add(b.traffic);
+            caller
+                .intervals
+                .entry((b.start.as_nanos(), b.end.as_nanos()))
+                .or_default()
+                .add(b.traffic);
+        }
+    }
+    if callers.is_empty() {
+        return;
+    }
+    let peak = callers
+        .values()
+        .map(|c| c.totals.up.bytes.max(c.totals.down.bytes))
+        .max()
+        .unwrap_or(0);
+    out.push_str("Caller totals (shown syscall deltas only; measured buckets / shown; bars relative to peak bytes)\n");
+    for (label, caller) in callers {
+        let t = caller.totals;
+        let _ = writeln!(
+            out,
+            "  {label} up_bytes={} ({}/{}) down_bytes={} ({}/{})",
+            t.up.bar(peak),
+            t.up.buckets,
+            t.buckets,
+            t.down.bar(peak),
+            t.down.buckets,
+            t.buckets
+        );
+        // Do not average across gaps, or use a record timestamp as a baseline.
+        for ((start, end), t) in caller.intervals {
+            let per_second = |m: &Measured| rate((m.buckets > 0).then_some(m.bytes), end - start);
+            let _ = writeln!(
+                out,
+                "    start_ns={start} end_ns={end} up_B/s={} down_B/s={} measured_up={}/{} measured_down={}/{}",
+                per_second(&t.up),
+                per_second(&t.down),
+                t.up.buckets,
+                t.buckets,
+                t.down.buckets,
+                t.buckets
+            );
+        }
+    }
+}
+
+fn dns(out: &mut String, page: &NetworkPage, filter: &NetworkFilter) {
+    if filter.protocol.is_some() || filter.direction.is_some() {
+        out.push_str("DNS omitted: no protocol or direction field to filter\n");
+        return;
+    }
+    let rows = page.dns.items();
+    let selected: Vec<_> = rows
+        .iter()
+        .filter(|d| filter.actor(page.boot_id, d.requester))
+        .collect();
+    let _ = writeln!(
+        out,
+        "DNS: {}/{} current-run observations (query endpoints; no visit inferred; encrypted DNS not covered)",
+        selected.len(),
+        rows.len()
+    );
+    for d in selected {
+        let kind = if d.answer.is_some() {
+            "answer"
+        } else {
+            "question"
+        };
+        let _ = write!(
+            out,
+            "  {kind} at_ns={} local={} remote={} netns={} requester={} name={} qtype={}",
+            d.at.as_nanos(),
+            d.local,
+            d.remote,
+            reported(d.netns),
+            actor(page.boot_id, d.requester),
+            text(&d.question),
+            d.qtype
+        );
+        if let (Some(ip), Some(ttl), Some(end)) = (d.answer, d.ttl_s, d.expires) {
+            let _ = write!(
+                out,
+                " answer={ip} ttl_s={ttl} expires_ns={}",
+                end.as_nanos()
+            );
+        }
+        out.push('\n');
+    }
+}
+
+fn context(out: &mut String, page: &NetworkPage, records: &[&NetworkRecord]) {
+    out.push_str("Offline context: unknown unless listed (display only; ASN organization is not service identity)\n");
+    let Some(rows) = &page.context else { return };
+    let peers: HashSet<_> = records
+        .iter()
+        .filter_map(|r| r.fact.connection.remote.map(|a| a.ip().to_canonical()))
+        .collect();
+    let label = |s: &NameText| format!("\"{}\"", text(s).replace('"', "\\\""));
+    for c in rows.items().iter().filter(|c| peers.contains(&c.peer)) {
+        let _ = writeln!(
+            out,
+            "  peer={} prefix={}/{} country={} code={} ASN={} organization={} source={} generation={} published={} expires={}",
+            c.peer,
+            c.prefix,
+            c.prefix_len,
+            reported(c.country.as_ref().map(label)),
+            reported(c.country_code.as_ref().map(label)),
+            reported(c.asn),
+            reported(c.organization.as_ref().map(label)),
+            label(&c.source),
+            c.generation,
+            c.published,
+            c.expires
+        );
+    }
+}
+
+pub fn network(page: &NetworkPage, filter: &NetworkFilter) -> String {
+    let c = &page.coverage;
+    let g = &page.gaps;
+    let mut out = format!(
+        "Network boot={} generation={} at_ns={} wall={} (CLOCK_BOOTTIME ns within each boot)\n\
+         Policy (not coverage): enabled={} udp={} dns={} accounting={} detection={} history_ms={} paused={}\n",
+        page.boot_id,
+        page.generation,
+        page.at.as_nanos(),
+        page.wall,
+        c.enabled,
+        c.udp,
+        c.dns,
+        c.accounting,
+        c.detection,
+        c.history_ms,
+        c.paused,
+    );
+    if c.checks.items().is_empty() {
+        out.push_str("Coverage: unknown\n");
+    }
+    for check in c.checks.items() {
+        let _ = writeln!(
+            out,
+            "Coverage: {} state={} reason={} required={} last_success_age_s={}",
+            check.name,
+            check.state,
+            check.reason,
+            check.required,
+            reported(check.last_success_age_s)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "Gaps: tracking={} ring={} invalid={} queue={} history={} traffic={} dns={} store={} cursor_lost={}",
+        reported(g.tracking),
+        reported(g.ring),
+        reported(g.invalid),
+        reported(g.queue),
+        reported(g.history),
+        reported(g.traffic),
+        reported(g.dns),
+        reported(g.store),
+        g.cursor_lost
+    );
+    if g.cursor_lost {
+        out.push_str("Continuation lost: discard previous pages and restart without --before\n");
+    }
+    if !c.enabled || c.paused {
+        out.push_str("No evidence accessible; discard previous pages\n");
+        return out;
+    }
+    let rows = page.records.items();
+    let selected: Vec<_> = rows
+        .iter()
+        .filter(|r| filter.matches(r.boot_id, r.fact.process, &r.fact.connection))
+        .collect();
+    let _ = writeln!(
+        out,
+        "Records: {}/{} (not current holders; missing outcomes unknown; originator does not establish sender)\n\
+         Socket counters are cumulative; syscall counts are deltas. Neither measures wire traffic.",
+        selected.len(),
+        rows.len()
+    );
+    for row in &selected {
+        record(&mut out, row);
+    }
+    context(&mut out, page, &selected);
+    if c.accounting {
+        traffic(&mut out, page, filter);
+    }
+    if c.dns {
+        dns(&mut out, page, filter);
+    }
+    if let Some(next) = page.next_before {
+        let _ = writeln!(
+            out,
+            "Older records: --before {next} (same boot and generation only)"
+        );
+    }
+    out
+}
