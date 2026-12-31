@@ -1,6 +1,8 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use syte_common::{MonoTime, NameText};
+use syte_common::{MonoTime, NameText, ProcessKey};
+
+use super::dns::{DnsEvidence, DnsSend, Tracker};
 
 use super::host::Local;
 use super::*;
@@ -33,12 +35,16 @@ fn locals() -> [Local; 2] {
 }
 
 fn loopback(payload: &[u8]) -> Vec<u8> {
+    loopback_to(payload, 2)
+}
+
+fn loopback_to(payload: &[u8], last: u8) -> Vec<u8> {
     let mut data = vec![0u8; 28];
     data[0] = 0x45;
     data[2..4].copy_from_slice(&u16::try_from(28 + payload.len()).unwrap().to_be_bytes());
     data[8..10].copy_from_slice(&[64, 17]);
     data[12..16].copy_from_slice(&Ipv4Addr::LOCALHOST.octets());
-    data[16..20].copy_from_slice(&[127, 0, 0, 2]);
+    data[16..20].copy_from_slice(&[127, 0, 0, last]);
     let sum: u32 = data[..20]
         .as_chunks::<2>()
         .0
@@ -53,14 +59,24 @@ fn loopback(payload: &[u8]) -> Vec<u8> {
     data
 }
 
-fn parse(data: &[u8], link: &libc::sockaddr_ll) -> Option<UdpObservation> {
-    packet::parse(data, link, &locals(), true, MonoTime::from_nanos(1))
+fn parse(data: &[u8], link: &libc::sockaddr_ll) -> Option<Packet> {
+    packet::parse(
+        data,
+        link,
+        &locals(),
+        Scope::Questions,
+        MonoTime::from_nanos(1),
+    )
 }
 
 // Exercise the emitted branch offsets and snapshot lengths without
 // opening a socket, attaching a program or sending anything.
 fn snapshot(data: &[u8], link: &libc::sockaddr_ll, dns: bool) -> usize {
-    let code = filter::program(&locals(), dns).unwrap();
+    snapshot_with(data, link, if dns { Scope::Questions } else { Scope::Off })
+}
+
+fn snapshot_with(data: &[u8], link: &libc::sockaddr_ll, scope: Scope) -> usize {
+    let code = filter::program(&locals(), scope).unwrap();
     let (mut pc, mut a, mut x) = (0usize, 0u32, 0u32);
     while let Some(op) = code.get(pc) {
         pc += 1;
@@ -105,13 +121,19 @@ fn kernel_limits_plain_dns_to_local_outgoing_and_suppresses_loopback_duplicate()
     assert_eq!(snapshot(&frame, &addr, false), 28);
     assert_eq!(snapshot(&frame, &addr, true), frame.len());
     assert_eq!(snapshot(&frame[..frame.len() - 1], &addr, true), 0);
-    let seen = parse(&frame, &addr).unwrap();
+    let seen = parse(&frame, &addr).unwrap().observation;
     assert!(seen.outbound);
     assert_eq!(seen.local.port(), 0x1234);
     assert_eq!(seen.bytes, u32::try_from(QUERY.len()).unwrap());
     assert_eq!(seen.query, Some(NameText::from_bytes(b"example.com")));
-    assert!(parse(&frame[..28], &addr).unwrap().query.is_none());
-    assert!(packet::parse(&frame, &addr, &locals(), false, seen.at).is_none());
+    assert!(
+        parse(&frame[..28], &addr)
+            .unwrap()
+            .observation
+            .query
+            .is_none()
+    );
+    assert!(packet::parse(&frame, &addr, &locals(), Scope::Off, seen.at).is_none());
     for kind in 0..4 {
         addr.sll_pkttype = kind;
         assert_eq!(snapshot(&frame, &addr, true), 0);
@@ -139,7 +161,7 @@ fn kernel_limits_plain_dns_to_local_outgoing_and_suppresses_loopback_duplicate()
 #[test]
 fn only_single_complete_questions_with_optional_empty_opt() {
     let addr = link(packet::IPV4);
-    let question = |payload: &[u8]| parse(&loopback(payload), &addr).unwrap().query;
+    let question = |payload: &[u8]| parse(&loopback(payload), &addr).unwrap().observation.query;
     for (i, value) in [
         (2, 0x81),
         (2, 9),
@@ -191,7 +213,7 @@ fn ipv6_inbound_headers_only_no_transit_or_extension_headers() {
     data[47] = 1;
     data.extend_from_slice(QUERY);
     assert_eq!(snapshot(&data, &addr, true), 48);
-    let seen = parse(&data[..48], &addr).unwrap();
+    let seen = parse(&data[..48], &addr).unwrap().observation;
     assert!(!seen.outbound);
     assert_eq!(seen.local.port(), 53);
     assert!(seen.query.is_none());
@@ -207,7 +229,7 @@ fn ipv6_inbound_headers_only_no_transit_or_extension_headers() {
     data[23] = 1;
     data[39] = 2;
     assert_eq!(snapshot(&data, &addr, true), data.len());
-    assert!(parse(&data, &addr).unwrap().query.is_some());
+    assert!(parse(&data, &addr).unwrap().observation.query.is_some());
     data[24] = 0xff;
     assert_eq!(snapshot(&data, &addr, true), 0);
     assert!(parse(&data, &addr).is_none());
@@ -252,7 +274,7 @@ fn startup_and_revalidation_back_off_without_recounting_outages_or_stale_packets
     stats.active.store(1, Ordering::Relaxed);
     stats.enabled.store(1, Ordering::Relaxed);
     let row = parse(&loopback(QUERY), &link(packet::IPV4)).unwrap();
-    stats.record(Some(row.clone()));
+    stats.publish(std::iter::once(Some(row.clone())), 0, Scope::Questions, 1);
     pending.extend([Some(row.clone()), Some(row)]);
     let (delay, report) = stats.failed(&mut pending, Failure::Recheck, Ok(3), delay);
     assert!(report);
@@ -284,7 +306,7 @@ fn recheck_discard_is_not_a_kernel_drop_or_a_published_packet() {
     assert_eq!(stats.queries.load(Ordering::Relaxed), 0);
     assert_eq!(stats.invalid.load(Ordering::Relaxed), 0);
     stats.active.store(1, Ordering::Release);
-    stats.publish(pending.drain(..), 2);
+    stats.publish(pending.drain(..), 2, Scope::Questions, 1);
     assert_eq!(losses(&stats), [4, 2, 2, 0, 0]);
     assert!(stats.recent().is_empty());
 }
@@ -310,7 +332,7 @@ fn checked_batches_stamp_udp_and_only_admitted_questions_stamp_dns() {
     let query = parse(&loopback(QUERY), &link(packet::IPV4)).unwrap();
     let plain = parse(&loopback(&[]), &link(packet::IPV4)).unwrap();
     let batch = |rechecked, packets: Vec<_>| {
-        let question = stats.publish(packets.into_iter(), 0);
+        let question = stats.publish(packets.into_iter(), 0, Scope::Questions, 1);
         let mut stamps = Vec::new();
         record_checks(
             rechecked,
@@ -338,7 +360,7 @@ fn checked_batches_stamp_udp_and_only_admitted_questions_stamp_dns() {
     assert_eq!(stats.sent.load(Ordering::Relaxed), 4);
     assert_eq!(stats.queries.load(Ordering::Relaxed), 2);
     stats.clear();
-    assert!(!stats.publish(std::iter::once(Some(query)), 0));
+    assert!(!stats.publish(std::iter::once(Some(query)), 0, Scope::Questions, 1));
     assert_eq!(stats.queries.load(Ordering::Relaxed), 2);
     assert!(stats.recent().is_empty());
 }
@@ -346,11 +368,11 @@ fn checked_batches_stamp_udp_and_only_admitted_questions_stamp_dns() {
 #[test]
 fn neither_known_drops_nor_their_total_wrap_to_zero() {
     let stats = Datagrams::default();
-    stats.publish(std::iter::empty(), u64::MAX - 1);
+    stats.publish(std::iter::empty(), u64::MAX - 1, Scope::Questions, 1);
     let mut pending = vec![None, None];
     stats.failed(&mut pending, Failure::Recheck, Ok(0), FIRST_RETRY);
     assert_eq!(losses(&stats), [u64::MAX, u64::MAX - 1, 2, 0, 0]);
-    stats.publish(std::iter::empty(), 2);
+    stats.publish(std::iter::empty(), 2, Scope::Questions, 1);
     assert_eq!(losses(&stats), [u64::MAX, u64::MAX, 2, 0, 0]);
 }
 
@@ -360,12 +382,14 @@ fn reset_on_read_losses_are_additive_and_history_rotation_is_not_loss() {
     let mut row = parse(&loopback(QUERY), &link(packet::IPV4)).unwrap();
     stats.publish(
         (1..=66).map(|i| {
-            row.at = MonoTime::from_nanos(i);
+            row.observation.at = MonoTime::from_nanos(i);
             Some(row.clone())
         }),
         3,
+        Scope::Questions,
+        66,
     );
-    stats.publish(std::iter::once(None), 2);
+    stats.publish(std::iter::once(None), 2, Scope::Questions, 1);
     let recent = stats.recent();
     assert_eq!(recent.len(), 64);
     assert_eq!(recent[0].at.as_nanos(), 66);
@@ -388,9 +412,620 @@ fn reset_on_read_losses_are_additive_and_history_rotation_is_not_loss() {
     stats.pause();
     assert_eq!(stats.active.load(Ordering::Relaxed), 0);
     assert!(stats.recent().is_empty());
-    stats.record(Some(row.clone()));
+    stats.publish(std::iter::once(Some(row.clone())), 0, Scope::Questions, 1);
     assert_eq!(stats.recent().len(), 1);
     stats.clear();
-    stats.record(Some(row));
+    stats.publish(std::iter::once(Some(row)), 0, Scope::Questions, 1);
     assert!(stats.recent().is_empty());
+}
+
+const ASK: u64 = 10_000_000_000;
+const REPLY: u64 = ASK + 50_000_000;
+const READY: u64 = ASK + 2_000_000_000;
+const NETNS: u64 = 77;
+
+fn answer(query: &[u8], ip: &[u8], ttl: u32) -> Vec<u8> {
+    let mut dns = query.to_vec();
+    dns[2..4].copy_from_slice(&[0x81, 0x80]);
+    dns[7] = 1;
+    dns.extend_from_slice(&[0xc0, 12]);
+    dns.extend_from_slice(&query[25..29]);
+    dns.extend_from_slice(&ttl.to_be_bytes());
+    dns.extend_from_slice(&u16::try_from(ip.len()).unwrap().to_be_bytes());
+    dns.extend_from_slice(ip);
+    dns
+}
+
+fn response() -> Vec<u8> {
+    answer(QUERY, &[192, 0, 2, 1], 10)
+}
+
+fn v6_frame(payload: &[u8], inbound: bool) -> (Vec<u8>, libc::sockaddr_ll) {
+    let mut link = link(packet::IPV6);
+    link.sll_pkttype = if inbound { 0 } else { 4 };
+    link.sll_hatype = 1;
+    link.sll_ifindex = 2;
+    let mut data = vec![0u8; 48];
+    data[0] = 0x60;
+    let length = u16::try_from(payload.len() + 8).unwrap().to_be_bytes();
+    data[4..6].copy_from_slice(&length);
+    data[6..8].copy_from_slice(&[17, 64]);
+    let client: Ipv6Addr = "2001:db8::1".parse().unwrap();
+    let server: Ipv6Addr = "2001:db8::2".parse().unwrap();
+    let (src, dst, ports) = if inbound {
+        (server, client, [0, 53, 0x12, 0x34])
+    } else {
+        (client, server, [0x12, 0x34, 0, 53])
+    };
+    data[8..24].copy_from_slice(&src.octets());
+    data[24..40].copy_from_slice(&dst.octets());
+    data[40..44].copy_from_slice(&ports);
+    data[44..46].copy_from_slice(&length);
+    data[47] = 1;
+    data.extend_from_slice(payload);
+    (data, link)
+}
+
+fn message(payload: &[u8], reply: bool, at: u64) -> Packet {
+    let (data, link) = v6_frame(payload, reply);
+    let len = snapshot_with(&data, &link, Scope::Answers);
+    packet::parse(
+        &data[..len],
+        &link,
+        &locals(),
+        Scope::Answers,
+        MonoTime::from_nanos(at),
+    )
+    .unwrap()
+}
+
+fn send() -> DnsSend {
+    let observed = message(QUERY, false, ASK).observation;
+    DnsSend {
+        at: MonoTime::from_nanos(ASK - 1),
+        netns: NETNS,
+        lifetime: 90,
+        local: observed.local,
+        remote: observed.remote,
+        bytes: u64::from(observed.bytes),
+        requester: Some(ProcessKey::new(15, 1)),
+    }
+}
+
+fn tracker() -> Tracker {
+    let mut t = Tracker::default();
+    t.reset(Some(NETNS), 1);
+    t
+}
+
+fn feed(t: &mut Tracker, p: Packet) {
+    t.record(&p.observation, p.dns);
+}
+
+fn finish(t: &mut Tracker, now: u64) -> Vec<DnsEvidence> {
+    t.checked(now);
+    t.drain(now, Some(MonoTime::from_nanos(now)))
+}
+
+#[test]
+fn inbound_replies_need_the_extra_scope_and_local_client_direction() {
+    let (mut data, mut addr) = v6_frame(&response(), true);
+    for scope in [Scope::Off, Scope::Questions] {
+        assert_eq!(snapshot_with(&data, &addr, scope), 48);
+        assert!(
+            packet::parse(&data, &addr, &locals(), scope, MonoTime::from_nanos(REPLY)).is_none()
+        );
+    }
+    assert_eq!(snapshot_with(&data, &addr, Scope::Answers), data.len());
+    assert_eq!(
+        snapshot_with(&data[..data.len() - 1], &addr, Scope::Answers),
+        0
+    );
+    for (offset, value) in [
+        (41, 54),
+        (50, 0x83),
+        (51, 3),
+        (53, 2),
+        (55, 0),
+        (55, 9),
+        (57, 1),
+        (59, 2),
+    ] {
+        let old = std::mem::replace(&mut data[offset], value);
+        assert_eq!(snapshot_with(&data, &addr, Scope::Answers), 48);
+        data[offset] = old;
+    }
+    addr.sll_ifindex = 3;
+    assert_eq!(snapshot_with(&data, &addr, Scope::Answers), 0);
+    let (mut external, link) = v6_frame(&response(), false);
+    external[40..44].copy_from_slice(&[0, 53, 0x12, 0x34]);
+    assert_eq!(snapshot_with(&external, &link, Scope::Answers), 48);
+    assert!(
+        packet::parse(
+            &external,
+            &link,
+            &locals(),
+            Scope::Answers,
+            MonoTime::from_nanos(REPLY)
+        )
+        .is_none()
+    );
+    let (oversize, link) = v6_frame(&[0; dns::REPLY_MAX + 1], true);
+    assert_eq!(snapshot_with(&oversize, &link, Scope::Answers), 48);
+}
+
+#[test]
+fn loopback_uses_the_outgoing_reverse_copy_and_rejects_the_duplicate() {
+    let mut t = tracker();
+    let mut addr = link(packet::IPV4);
+    let query = loopback_to(QUERY, 1);
+    let mut reply = loopback_to(&response(), 1);
+    reply[20..24].copy_from_slice(&[0, 53, 0x12, 0x34]);
+    assert_eq!(snapshot(&reply, &addr, true), 28);
+    for (data, at) in [(&query, ASK), (&reply, REPLY)] {
+        assert_eq!(snapshot_with(data, &addr, Scope::Answers), data.len());
+        let seen = packet::parse(
+            data,
+            &addr,
+            &locals(),
+            Scope::Answers,
+            MonoTime::from_nanos(at),
+        )
+        .unwrap();
+        assert_eq!(seen.observation.query.is_some(), at == ASK);
+        feed(&mut t, seen);
+    }
+    addr.sll_pkttype = 0;
+    assert_eq!(snapshot_with(&reply, &addr, Scope::Answers), 0);
+    let rows = finish(&mut t, READY);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].answer, Some(Ipv4Addr::new(192, 0, 2, 1).into()));
+    assert!(rows[1].requester.is_none());
+}
+
+#[test]
+fn only_complete_bounded_address_records_in_the_exact_class_are_accepted() {
+    let valid = response();
+    assert!(dns::parse(&valid, true).is_some());
+    for end in 0..valid.len() {
+        assert!(dns::parse(&valid[..end], true).is_none());
+    }
+    for (offset, value) in [
+        (2, 0x83),
+        (3, 1),
+        (5, 2),
+        (7, 0),
+        (7, 9),
+        (9, 1),
+        (11, 1),
+        (12, 0xc0),
+        (26, 28),
+        (28, 3),
+        (30, 29),
+        (32, 5),
+        (34, 3),
+        (35, 128),
+        (38, 0),
+        (40, 3),
+        (41, 224),
+    ] {
+        let mut bad = valid.clone();
+        bad[offset] = value;
+        assert!(dns::parse(&bad, true).is_none(), "offset {offset}");
+    }
+    let mut extra = valid.clone();
+    extra.push(1);
+    assert!(dns::parse(&extra, true).is_none());
+    let mut dup = valid.clone();
+    dup[7] = 2;
+    dup.extend_from_slice(&valid[29..]);
+    assert!(dns::parse(&dup, true).is_none());
+    let mut plain = valid;
+    plain.splice(29..31, QUERY[12..25].iter().copied());
+    assert!(dns::parse(&plain, true).is_some());
+    plain[30] = b'z';
+    assert!(dns::parse(&plain, true).is_none());
+}
+
+#[test]
+fn ordered_aaaa_evidence_waits_for_both_streams_and_matches_the_direct_sender() {
+    let mut q = QUERY.to_vec();
+    q[26] = 28;
+    let ip: Ipv6Addr = "2001:db8::15".parse().unwrap();
+    let mut a = answer(&q, &ip.octets(), 10);
+    a[13] = b'e';
+    let sender = send();
+    for before in [true, false] {
+        let mut t = tracker();
+        if before {
+            t.send(sender);
+        }
+        feed(&mut t, message(&q, false, ASK));
+        feed(&mut t, message(&a, true, REPLY));
+        assert!(finish(&mut t, READY - 1).is_empty());
+        t.checked(READY);
+        assert!(t.drain(READY, Some(sender.at)).is_empty());
+        if !before {
+            t.send(sender);
+        }
+        let rows = finish(&mut t, READY);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].answer.is_none() && rows[0].ttl_s.is_none());
+        assert_eq!(rows[0].at.as_nanos(), ASK);
+        assert_eq!(rows[1].at.as_nanos(), REPLY);
+        assert_eq!(rows[1].answer, Some(ip.into()));
+        assert_eq!(rows[1].ttl_s, Some(10));
+        assert_eq!(rows[1].expires.as_nanos(), REPLY + 10_000_000_000);
+        for row in rows {
+            assert!(!row.ambiguous);
+            assert_eq!(row.txid, 1);
+            assert_eq!(row.question.as_bytes(), b"example.com");
+            assert_eq!(row.qtype, 28);
+            assert_eq!(row.query_at.as_nanos(), ASK);
+            assert_eq!(row.netns, NETNS);
+            assert_eq!((row.local, row.remote), (sender.local, sender.remote));
+            assert_eq!(row.requester, sender.requester);
+            assert_eq!(row.lifetime, Some(sender.lifetime));
+        }
+        assert!(finish(&mut t, READY).is_empty());
+        assert_eq!(t.counts.matched, 1);
+    }
+}
+
+#[test]
+fn collisions_retries_mismatches_and_conflicts_cannot_supply_an_answer() {
+    let q = message(QUERY, false, ASK);
+    let a = message(&response(), true, REPLY);
+    let mut other = response();
+    other[1] += 1;
+    let mut name = response();
+    name[13] = b'z';
+    let mut class = response();
+    class[28] = 3;
+    let mut different = a.clone();
+    different.observation.local.set_port(80);
+    let mut server = a.clone();
+    server
+        .observation
+        .remote
+        .set_ip("2001:db8::11".parse().unwrap());
+    let mut q6 = QUERY.to_vec();
+    q6[26] = 28;
+    let a6 = answer(&q6, &Ipv6Addr::LOCALHOST.octets(), 10);
+    let mut conflict = response();
+    conflict[44] = 2;
+    for packets in [
+        vec![a.clone(), q.clone()],
+        vec![q.clone(), different],
+        vec![q.clone(), server],
+        vec![q.clone(), message(&other, true, REPLY)],
+        vec![q.clone(), message(&name, true, REPLY)],
+        vec![q.clone(), message(&a6, true, REPLY)],
+        vec![q.clone(), message(&class, true, REPLY), a.clone()],
+        vec![q.clone(), q.clone(), a.clone()],
+        vec![q.clone(), a.clone(), a.clone()],
+        vec![q.clone(), a.clone(), message(&conflict, true, REPLY + 1)],
+        vec![q.clone(), message(&response(), true, READY)],
+    ] {
+        let mut t = tracker();
+        for p in packets {
+            feed(&mut t, p);
+        }
+        let rows = finish(&mut t, READY);
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|r| r.answer.is_none()));
+        assert!(t.counts.timeout + t.counts.ambiguous > 0);
+    }
+}
+
+#[test]
+fn incomplete_unknown_or_overlapping_sends_never_identify_a_requester() {
+    let one = send();
+    let mut wrong = one;
+    wrong.local.set_port(8000);
+    for candidates in [
+        vec![],
+        vec![wrong],
+        vec![one, one],
+        vec![
+            one,
+            DnsSend {
+                requester: None,
+                ..one
+            },
+        ],
+        vec![
+            one,
+            DnsSend {
+                requester: Some(ProcessKey::new(15, 2)),
+                lifetime: 91,
+                ..one
+            },
+        ],
+        vec![DnsSend {
+            netns: NETNS + 1,
+            ..one
+        }],
+        vec![DnsSend { lifetime: 0, ..one }],
+        vec![DnsSend {
+            bytes: one.bytes + 1,
+            ..one
+        }],
+        vec![DnsSend {
+            at: MonoTime::from_nanos(1),
+            ..one
+        }],
+        vec![DnsSend {
+            at: MonoTime::from_nanos(ASK + 1),
+            ..one
+        }],
+        vec![DnsSend {
+            requester: Some(ProcessKey::new(7, ASK + 1)),
+            ..one
+        }],
+    ] {
+        let mut t = tracker();
+        feed(&mut t, message(QUERY, false, ASK));
+        feed(&mut t, message(&response(), true, REPLY));
+        let multiple = candidates.len() > 1;
+        for s in candidates {
+            t.send(s);
+        }
+        let rows = finish(&mut t, READY);
+        assert!(rows.iter().all(|r| r.ambiguous == multiple));
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|r| r.requester.is_none() && r.lifetime.is_none())
+        );
+        assert_eq!(t.counts.unattributed, 1);
+    }
+    let mut t = tracker();
+    t.send(one);
+    let mut second = QUERY.to_vec();
+    second[1] += 1;
+    feed(&mut t, message(QUERY, false, ASK));
+    feed(&mut t, message(&second, false, ASK + 1));
+    feed(&mut t, message(&response(), true, REPLY));
+    feed(
+        &mut t,
+        message(&answer(&second, &[192, 0, 2, 2], 8), true, REPLY + 1),
+    );
+    let rows = finish(&mut t, READY + 1);
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|r| r.requester.is_none()));
+    assert!(rows.iter().all(|r| r.ambiguous));
+    assert_eq!(rows[1].answer, Some(Ipv4Addr::new(192, 0, 2, 1).into()));
+    assert_eq!(rows[3].answer, Some(Ipv4Addr::new(192, 0, 2, 2).into()));
+}
+
+#[test]
+fn a_late_reply_cannot_transfer_to_a_retry_after_the_first_question_was_drained() {
+    let mut t = tracker();
+    feed(&mut t, message(QUERY, false, ASK));
+    let first = finish(&mut t, READY);
+    assert_eq!(first.len(), 1);
+    assert!(first[0].answer.is_none());
+    t.send(DnsSend {
+        at: MonoTime::from_nanos(READY),
+        ..send()
+    });
+    feed(&mut t, message(QUERY, false, READY + 1));
+    feed(&mut t, message(&response(), true, READY + 2));
+    let retry = finish(&mut t, READY + 2_000_000_001);
+    assert_eq!(retry.len(), 1);
+    assert!(retry[0].answer.is_none() && retry[0].requester.is_none());
+    assert_eq!(t.counts.ambiguous, 1);
+    assert!(retry[0].ambiguous);
+}
+
+#[test]
+fn a_page_never_splits_a_question_from_its_answers_or_replays_a_row() {
+    let mut t = tracker();
+    for id in 1..=64 {
+        let mut q = QUERY.to_vec();
+        q[1] = id;
+        feed(&mut t, message(&q, false, ASK));
+        if id == 64 {
+            feed(
+                &mut t,
+                message(&answer(&q, &[192, 0, 2, 1], 10), true, REPLY),
+            );
+        }
+    }
+    let first = finish(&mut t, READY);
+    assert_eq!(first.len(), 63);
+    let second = finish(&mut t, READY);
+    assert_eq!(second.len(), 2);
+    assert!(second.iter().all(|r| r.txid == 64));
+    assert!(second[0].answer.is_none() && second[1].answer.is_some());
+    assert!(finish(&mut t, READY).is_empty());
+}
+
+#[test]
+fn ttl_is_per_address_and_expires_even_before_a_delayed_read() {
+    let mut t = tracker();
+    t.send(send());
+    feed(&mut t, message(QUERY, false, ASK));
+    let mut a = answer(QUERY, &[192, 0, 2, 1], 1);
+    a[7] = 2;
+    a.extend_from_slice(&answer(QUERY, &[192, 0, 2, 2], 900)[29..]);
+    feed(&mut t, message(&a, true, REPLY));
+    t.checked(READY);
+    let rows = t.drain(READY, None);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].answer, Some(Ipv4Addr::new(192, 0, 2, 2).into()));
+    assert!(rows[1].requester.is_none());
+    assert_eq!(rows[1].ttl_s, Some(900));
+    assert_eq!(rows[1].expires.as_nanos(), ASK + dns::RETENTION);
+    assert_eq!(t.counts.expired, 1);
+    feed(&mut t, message(QUERY, false, READY));
+    assert!(finish(&mut t, READY + dns::RETENTION).is_empty());
+    assert_eq!(t.counts.expired, 2);
+}
+
+#[test]
+fn readiness_only_advances_an_idle_batch_and_never_bypasses_revalidation() {
+    let stats = Datagrams::default();
+    let woken = stats
+        .wait_for_batch(Instant::now() + INTERVAL, false, |left| {
+            assert!(left <= INTERVAL);
+            Ok(true)
+        })
+        .unwrap();
+    assert!(woken);
+    let mut pending = vec![
+        Some(message(QUERY, false, ASK)),
+        Some(message(QUERY, false, ASK + 1)),
+    ];
+    stats.failed(&mut pending, Failure::Recheck, Ok(0), FIRST_RETRY);
+    assert_eq!(losses(&stats), [2, 0, 2, 0, 0]);
+    assert!(stats.recent().is_empty());
+    assert_eq!(stats.queries.load(Ordering::Relaxed), 0);
+    let until = Instant::now() + Duration::from_millis(1);
+    assert!(
+        !stats
+            .wait_for_batch(until, woken, |_| panic!("busy batch polled again"))
+            .unwrap()
+    );
+    assert!(Instant::now() >= until);
+    assert!(
+        stats
+            .wait_for_batch(Instant::now() + INTERVAL, false, |_| Err(
+                io::ErrorKind::BrokenPipe.into()
+            ))
+            .is_err()
+    );
+}
+
+#[test]
+fn legacy_epochs_revoke_empty_samples_across_pause_recovery_and_shutdown() {
+    let stats = Datagrams::default();
+    assert!(stats.legacy_snapshot().is_none());
+    stats.active.store(1, Ordering::Release);
+    let (before, rows) = stats.legacy_snapshot().unwrap();
+    assert!(rows.is_empty());
+    assert_eq!(stats.legacy_epoch(), Some(before));
+    let mut pending = Vec::new();
+    stats.failed(&mut pending, Failure::Recheck, Ok(0), FIRST_RETRY);
+    assert_eq!(losses(&stats), [0; 5]);
+    assert!(stats.legacy_epoch().is_none());
+    assert!(stats.legacy_snapshot().is_none());
+    stats.active.store(1, Ordering::Release);
+    let after = stats.legacy_epoch().unwrap();
+    assert_ne!(before, after);
+    stats.restrict(true, false, false);
+    assert!(stats.legacy_epoch().is_none());
+    stats.active.store(1, Ordering::Release);
+    assert_ne!(stats.legacy_epoch(), Some(after));
+    stats.restrict(false, false, false);
+    assert!(stats.legacy_epoch().is_none());
+}
+
+#[test]
+fn legacy_caches_cannot_keep_rotated_or_expired_names() {
+    let stats = Datagrams::default();
+    stats.active.store(1, Ordering::Release);
+    let now = crate::alerts::boot_ns();
+    let q = message(QUERY, false, now);
+    for rotate in [false, true] {
+        stats.publish(std::iter::once(Some(q.clone())), 0, Scope::Questions, now);
+        let (epoch, rows) = stats.legacy_snapshot().unwrap();
+        assert!(rows[0].query.is_some());
+        if rotate {
+            let plain = parse(&loopback(&[]), &link(packet::IPV4)).unwrap();
+            stats.publish(
+                (0..RECENT).map(|_| Some(plain.clone())),
+                0,
+                Scope::Questions,
+                now,
+            );
+        } else {
+            stats.state().expire(now + dns::RETENTION);
+        }
+        assert_ne!(stats.legacy_epoch(), Some(epoch));
+        assert!(
+            stats
+                .legacy_snapshot()
+                .unwrap()
+                .1
+                .iter()
+                .all(|p| p.query.is_none())
+        );
+        assert_eq!(losses(&stats), [0; 5]);
+    }
+}
+
+#[test]
+fn disabled_paused_and_replaced_scopes_cannot_serve_or_republish_names() {
+    let stats = Datagrams::default();
+    assert!(stats.dns_epoch().is_none());
+    assert!(stats.drain_dns(None).is_none());
+    stats.restrict(true, true, true);
+    assert!(stats.state().scope == Scope::Questions);
+    for action in 0..4 {
+        let stats = Datagrams::with_dns_answers();
+        stats.state().dns.reset(Some(NETNS), 1);
+        let at = crate::alerts::boot_ns();
+        let q = message(QUERY, false, at);
+        let batch = || std::iter::once(Some(q.clone()));
+        stats.observe_dns_send(send());
+        assert!(stats.publish(batch(), 0, Scope::Answers, at));
+        assert!(stats.recent()[0].query.is_some());
+        let mut counters = Vec::new();
+        stats.counters(&mut counters);
+        assert!(!format!("{stats:?}{counters:?}").contains("example.com"));
+        match action {
+            0 => stats.pause(),
+            1 => stats.restrict(true, true, false),
+            2 => stats.restrict(true, false, false),
+            _ => stats.restrict(false, false, false),
+        }
+        assert!(stats.recent().is_empty());
+        assert!(stats.dns_epoch().is_none());
+        assert!(stats.drain_dns(None).is_none());
+        if action != 0 {
+            assert!(!stats.publish(batch(), 0, Scope::Answers, at));
+            assert!(stats.recent().is_empty());
+        }
+    }
+}
+
+#[test]
+fn loss_overflow_and_namespace_change_invalidate_the_whole_match_window() {
+    let mut t = tracker();
+    t.send(send());
+    feed(&mut t, message(QUERY, false, ASK));
+    let first = t.epoch();
+    t.reset(Some(NETNS + 1), ASK);
+    assert_ne!(first, t.epoch());
+    feed(&mut t, message(&response(), true, REPLY));
+    assert!(finish(&mut t, READY).is_empty());
+    assert_eq!(t.counts.unmatched, 1);
+    let stats = Datagrams::with_dns_answers();
+    for action in 0..4 {
+        stats.state().dns.reset(Some(NETNS), 1);
+        let epoch = stats.dns_epoch();
+        assert!(epoch.is_some());
+        let q = message(QUERY, false, ASK);
+        stats.publish(std::iter::once(Some(q.clone())), 0, Scope::Answers, ASK);
+        match action {
+            0 => stats.dns_gap(),
+            1 => {
+                stats.publish(std::iter::empty(), 1, Scope::Answers, ASK);
+            }
+            2 => {
+                stats.publish((0..128).map(|_| Some(q.clone())), 0, Scope::Answers, ASK);
+            }
+            _ => {
+                for _ in 0..257 {
+                    stats.observe_dns_send(send());
+                }
+            }
+        }
+        assert_ne!(stats.dns_epoch(), epoch);
+        assert!(stats.state().dns.counts.dropped > 0);
+        assert!(stats.state().dns.counts.gaps > 0);
+        assert!(finish(&mut stats.state().dns, READY).is_empty());
+    }
 }

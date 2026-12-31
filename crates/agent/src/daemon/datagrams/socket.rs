@@ -3,16 +3,37 @@
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::Path;
 use std::ptr;
+use std::time::Duration;
 
-use syte_common::UdpObservation;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
+use crate::probe::{NsFile, read_ns_file};
+
+use super::dns::{REPLY_MAX, Scope};
 use super::host::{self, Local};
 use super::{filter, packet};
 
 pub(super) struct Capture {
     fd: OwnedFd,
     locals: Vec<Local>,
+    scope: Scope,
+    pub netns: Option<u64>,
+}
+
+fn namespace(scope: Scope) -> io::Result<Option<u64>> {
+    if scope != Scope::Answers {
+        return Ok(None);
+    }
+    let ours = read_ns_file(Path::new("/proc/thread-self/ns/net"));
+    if let NsFile::Nsfs { ino } = ours
+        && ino != 0
+        && ours == read_ns_file(Path::new("/proc/1/ns/net"))
+    {
+        return Ok(Some(ino));
+    }
+    Err(io::ErrorKind::InvalidData.into())
 }
 
 fn size<T>() -> io::Result<libc::socklen_t> {
@@ -43,7 +64,8 @@ fn integer(fd: &OwnedFd, option: libc::c_int, value: libc::c_int) -> io::Result<
 }
 
 impl Capture {
-    pub(super) fn open(dns: bool) -> io::Result<Self> {
+    pub(super) fn open(scope: Scope) -> io::Result<Self> {
+        let netns = namespace(scope)?;
         // Protocol zero: no packet reception until bind, after the locked
         // filter. Every failure closes the socket instead of falling back.
         let flags = libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
@@ -54,7 +76,7 @@ impl Capture {
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
         integer(&fd, libc::SO_RCVBUF, 64 * 1024)?;
         let locals = host::snapshot(&fd)?;
-        let mut code = filter::program(&locals, dns)?;
+        let mut code = filter::program(&locals, scope)?;
         let program = libc::sock_fprog {
             len: code
                 .len()
@@ -93,18 +115,33 @@ impl Capture {
                 size::<libc::sockaddr_ll>()?,
             )
         })?;
-        Ok(Self { fd, locals })
+        Ok(Self {
+            fd,
+            locals,
+            scope,
+            netns,
+        })
+    }
+
+    pub(super) fn readable(&self, timeout: Duration) -> io::Result<bool> {
+        let timeout = Timespec::try_from(timeout).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let mut fds = [PollFd::new(&self.fd, PollFlags::IN)];
+        match poll(&mut fds, Some(&timeout))? {
+            0 => Ok(false),
+            _ if fds[0].revents() == PollFlags::IN => Ok(true),
+            _ => Err(io::Error::other("UDP socket unavailable")),
+        }
     }
 
     pub(super) fn revalidate(&self) -> io::Result<()> {
-        if host::snapshot(&self.fd)? != self.locals {
+        if namespace(self.scope)? != self.netns || host::snapshot(&self.fd)? != self.locals {
             return Err(io::Error::other("local UDP addresses changed"));
         }
         Ok(())
     }
 
-    pub(super) fn receive(&self, dns: bool) -> io::Result<Option<UdpObservation>> {
-        let mut data = [0u8; 48 + packet::DNS_MAX];
+    pub(super) fn receive(&self) -> io::Result<Option<packet::Packet>> {
+        let mut data = [0u8; 48 + REPLY_MAX];
         // SAFETY: sockaddr_ll consists entirely of integer fields.
         let mut link: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
         let mut len = size::<libc::sockaddr_ll>()?;
@@ -134,7 +171,7 @@ impl Capture {
                 frame,
                 &link,
                 &self.locals,
-                dns,
+                self.scope,
                 crate::alerts::health_clock().0,
             )
         }))
@@ -158,5 +195,28 @@ impl Capture {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(counters[1].into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    #[test]
+    fn readiness_distinguishes_idle_data_and_failure_without_a_socket() {
+        let (reader, mut writer) = io::pipe().unwrap();
+        let capture = Capture {
+            fd: reader.into(),
+            locals: Vec::new(),
+            scope: Scope::Off,
+            netns: None,
+        };
+        assert!(!capture.readable(Duration::ZERO).unwrap());
+        writer.write_all(&[1]).unwrap();
+        assert!(capture.readable(Duration::ZERO).unwrap());
+        drop(writer);
+        assert!(capture.readable(Duration::ZERO).is_err());
     }
 }

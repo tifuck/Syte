@@ -1,75 +1,26 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use syte_common::{MonoTime, NameText, UdpObservation};
+use syte_common::{MonoTime, UdpObservation};
 
+use super::dns::{self, Scope};
 use super::host::Local;
 
-pub(super) const DNS_MAX: usize = 12 + 255 + 4 + 11;
-pub(super) const DNS_FORBIDDEN: u16 = !(0x0100 | 0x0020 | 0x0010); // allow RD, AD, CD
 pub(super) const IPV4: u16 = 0x0800;
 pub(super) const IPV6: u16 = 0x86dd;
 
-fn word(bytes: &[u8], offset: usize) -> Option<u16> {
+pub(super) fn word(bytes: &[u8], offset: usize) -> Option<u16> {
     Some(u16::from_be_bytes(
         bytes.get(offset..offset + 2)?.try_into().ok()?,
     ))
 }
 
-// Only one uncompressed IN question and optionally an empty EDNS(0)
-// OPT with just the DO flag permitted. Never chase pointers or parse options.
-fn question(dns: &[u8]) -> Option<NameText> {
-    if dns.len() > DNS_MAX
-        || word(dns, 2)? & DNS_FORBIDDEN != 0
-        || dns.get(4..10)? != [0, 1, 0, 0, 0, 0]
-    {
-        return None;
-    }
-    let mut rest = dns.get(12..)?;
-    let mut name = Vec::new();
-    loop {
-        let (&len, body) = rest.split_first()?;
-        if len == 0 {
-            break;
-        }
-        let (label, next) = body.split_at_checked(usize::from(len))?;
-        if len > 63
-            || label.starts_with(b"-")
-            || label.ends_with(b"-")
-            || !label
-                .iter()
-                .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        {
-            return None;
-        }
-        if !name.is_empty() {
-            name.push(b'.');
-        }
-        name.extend(label.iter().map(u8::to_ascii_lowercase));
-        rest = next;
-    }
-    if name.is_empty() || name.len() > 253 || word(rest, 3)? != 1 {
-        return None;
-    }
-    let extra = rest.get(5..)?;
-    match word(dns, 10)? {
-        0 if extra.is_empty() => {}
-        1 if extra.len() == 11
-            && extra[0] == 0
-            && word(extra, 1)? == 41
-            && word(extra, 3)? >= 512
-            && word(extra, 5)? == 0
-            && word(extra, 7)? & !0x8000 == 0
-            && word(extra, 9)? == 0 => {}
-        _ => return None,
-    }
-    // Reject reserved, pseudo-record and zone transfer types.
-    match word(rest, 1)? {
-        0 | 41 | 249..=254 | 65535 => None,
-        _ => Some(NameText::from_bytes(&name)),
-    }
+#[cfg_attr(test, derive(Clone))]
+pub(super) struct Packet {
+    pub observation: UdpObservation,
+    pub dns: Option<dns::Message>,
 }
 
-fn unicast(ip: IpAddr) -> bool {
+pub(super) fn unicast(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => ip.octets()[0] != 0 && ip.octets()[0] < 224,
         IpAddr::V6(ip) => {
@@ -115,9 +66,9 @@ pub(super) fn parse(
     data: &[u8],
     link: &libc::sockaddr_ll,
     locals: &[Local],
-    dns_queries: bool,
+    scope: Scope,
     at: MonoTime,
-) -> Option<UdpObservation> {
+) -> Option<Packet> {
     let outbound = match link.sll_pkttype {
         4 => true,  // PACKET_OUTGOING
         0 => false, // PACKET_HOST
@@ -151,14 +102,14 @@ pub(super) fn parse(
         return None;
     }
     let payload = udp.get(8..)?;
-    let query = if payload.is_empty() {
+    let dns = if payload.is_empty() {
         None
-    } else if dns_queries
-        && outbound
-        && destination.port() == 53
-        && payload.len() == usize::from(bytes)
-    {
-        question(payload)
+    } else if scope == Scope::Off || payload.len() != usize::from(bytes) {
+        return None;
+    } else if outbound && destination.port() == 53 {
+        dns::parse(payload, false)
+    } else if scope == Scope::Answers && (!outbound || loopback) && source.port() == 53 {
+        dns::parse(payload, true)
     } else {
         return None;
     };
@@ -168,7 +119,10 @@ pub(super) fn parse(
         outbound,
         at,
         bytes: bytes.into(),
-        query,
+        query: dns.as_ref().and_then(dns::Message::query),
     };
-    packet.valid().then_some(packet)
+    packet.valid().then_some(Packet {
+        observation: packet,
+        dns,
+    })
 }
