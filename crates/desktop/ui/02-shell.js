@@ -71,6 +71,7 @@ window.Desktop = (() => {
   const processes = viewRead(Agent.processes);
   const readRules = viewRead(Agent.rules);
   const observations = viewRead(() => Agent.observations());
+  const network = viewRead((args, previous) => Agent.network(args, snapshot?.status, previous), true);
   // Not an agent read: a missing or failed record must not mark the view.
   const updateStatus = () => Agent.updateStatus();
 
@@ -618,5 +619,5 @@ window.Desktop = (() => {
   });
 
   const { ackSupport, acknowledge } = Agent;
-  return Object.freeze({ register, go, refresh, announce, markStale, modal, health, capabilityRows, pager: window.createPager, ...Controls, text, items, show, processes, actions, allowlist, rules, config, observations, updateStatus, ackSupport, acknowledge });
+  return Object.freeze({ register, go, refresh, announce, markStale, modal, health, capabilityRows, pager: window.createPager, ...Controls, text, items, show, processes, actions, allowlist, rules, config, observations, network, peerAddress: Agent.peerAddress, updateStatus, ackSupport, acknowledge });
 })();

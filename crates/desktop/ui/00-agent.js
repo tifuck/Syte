@@ -36,13 +36,15 @@ window.Agent = (() => {
       [/agent refused/, 'Read unavailable', 'The agent refused this request or the data is unavailable.'],
       [/invalid desktop request/, 'Invalid request', 'The desktop request was rejected by the local bridge.'],
       [/stale snapshot/, 'Stale snapshot', 'The agent restarted or reloaded. Refresh to read a consistent snapshot.'],
+      [/network cursor lost/, 'History gap', 'The continuation was lost. Refresh for the newest retained records.'],
+      [/network scope changed/, 'Network scope changed', 'Refresh to read the new policy. Previous results were cleared.'],
       [/stalled cursor/, 'Invalid response', 'Alert cursor stalled or repeated. This page was not accepted.'],
       [/broken cursor/, 'Invalid response', 'The alert cursor is invalid. This page was not accepted.'],
       [/cursor refused/, 'Read unavailable', 'The agent refused this read. The saved alert cursor may no longer be valid.'],
       [/unreadable alert/, 'Unreadable alert', 'A single record exceeds the response limit. Catch-up stopped before it.'],
       [/not found|missing/, 'Not found', 'The requested record or local component could not be found.'],
       [/disconnect|stopped|connection refused|offline|unreachable|not running|no socket/, 'Disconnected', 'Check that the local agent is running and its control socket is available.'],
-      [/incompatible|version|unsupported|does not support|protocol/, 'Incompatible response', 'Check that the agent, CLI and desktop versions match.'],
+      [/unknown request|incompatible|version|unsupported|does not support|protocol/, 'Incompatible response', 'Check that the agent, CLI and desktop versions match.'],
       [/busy/, 'Agent busy', 'The request could not be served. Wait a moment and retry.'],
       [/timeout|timed out/, 'Timed out', 'The local request did not finish in time.'],
       [/truncated|too large|limit|oversize/, 'Response too large', 'The read exceeded the local response limit.'],
@@ -91,20 +93,23 @@ window.Agent = (() => {
       (value == null || wireText(value, 512));
   }
 
+  const u32 = n => Number.isInteger(n) && n >= 0 && n <= 0xffffffff;
+  function coverageCheck(row) {
+    const states = ['live', 'off', 'restart_required', 'paused', 'degraded', 'stale', 'unavailable', 'unknown'];
+    return code(row?.name) && states.includes(row.state) && code(row.reason) && typeof row.required === 'boolean' &&
+      (!Object.hasOwn(row, 'last_success_age_s') || u32(row.last_success_age_s));
+  }
+  const code = value => typeof value === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(value);
+
   function checkCoverage(coverage) {
     const monitors = ['udp_monitor', 'dns_queries', 'scan_downloads', 'watch_user_persistence'];
-    const states = ['live', 'off', 'restart_required', 'paused', 'degraded', 'stale', 'unavailable', 'unknown'];
-    const code = value => typeof value === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(value);
-    const u32 = n => Number.isInteger(n) && n >= 0 && n <= 0xffffffff;
     check(record(coverage) && unsigned(coverage.generation));
     for (const settings of [coverage.requested, coverage.running]) {
       check(record(settings) && monitors.every(key => typeof settings[key] === 'boolean'));
     }
     const { checks, delivery, last_scan: scan } = coverage;
     check((Array.isArray(checks) || (checks?.truncated === true && Array.isArray(checks.items))) &&
-      items(checks).length <= 64 && items(checks).every(row => code(row?.name) && states.includes(row.state) &&
-        code(row.reason) && typeof row.required === 'boolean' &&
-        (!Object.hasOwn(row, 'last_success_age_s') || u32(row.last_success_age_s))));
+      items(checks).length <= 64 && items(checks).every(coverageCheck));
     if (delivery != null) {
       check(record(delivery) && typeof delivery.degraded === 'boolean' && typeof delivery.over_budget === 'boolean' &&
         [delivery.episodes, delivery.losses, delivery.retries].every(unsigned) &&
@@ -459,6 +464,9 @@ window.Agent = (() => {
     return BigInt(flow.closed ?? flow.established);
   }
 
+  const questionName = name => typeof name === 'string' && name.length <= 253 &&
+    name.split('.').every(label => /^[a-z0-9_-]{1,63}$/.test(label) && !label.startsWith('-') && !label.endsWith('-'));
+
   function datagramTime(packet) {
     check(record(packet) && Object.keys(packet).every(k => ['local', 'remote', 'outbound', 'at', 'bytes', 'query'].includes(k)) &&
       activityEndpoint(packet.local) && activityEndpoint(packet.remote) &&
@@ -467,9 +475,7 @@ window.Agent = (() => {
       packet.bytes <= (packet.local.startsWith('[') ? 65527 : 65507));
     if (Object.hasOwn(packet, 'query')) {
       const name = packet.query;
-      check(packet.outbound && packet.remote.endsWith(':53') && typeof name === 'string' && name.length <= 253 &&
-        packet.bytes >= 18 + name.length && name.split('.').every(label => /^[a-z0-9_-]{1,63}$/.test(label) &&
-          !label.startsWith('-') && !label.endsWith('-')));
+      check(packet.outbound && packet.remote.endsWith(':53') && questionName(name) && packet.bytes >= 18 + name.length);
     }
     return BigInt(packet.at);
   }
@@ -534,6 +540,171 @@ window.Agent = (() => {
       tcp_flows: recentActivity(s, 'tcp_flows', flowTime),
       udp_activity: recentActivity(s, 'udp_activity', datagramTime)
     };
+  }
+
+  // The native bridge round-trips NetworkPage and calls valid_for. Keep the
+  // document independently bounded, including the previous-page comparison.
+  const fields = (obj, keys) => record(obj) && Object.keys(obj).every(k => keys.includes(k) && obj[k] != null);
+  const positive = n => unsigned(n) && n !== '0';
+  const actorAt = (p, at) => processKey(p) && p.pid > 0 && BigInt(p.start_ns) <= BigInt(at);
+  const networkSocket = s => fields(s, ['netns', 'lifetime']) && positive(s.netns) && positive(s.lifetime);
+  function peerAddress(endpoint) {
+    const host = endpoint.slice(0, endpoint.lastIndexOf(':'));
+    if (!host.startsWith('[')) return host;
+    const ip = host.slice(1, -1).split('%')[0];
+    return ip.startsWith('::ffff:') && ipv4(ip.slice(7)) ? ip.slice(7) : ip;
+  }
+
+  function networkEndpoint(endpoint, local = false) {
+    if (!socketAddress(endpoint)) return false;
+    const wildcard = local && /^(?:0\.0\.0\.0|\[::(?:%([1-9]\d{0,9}))?\]):[1-9]/.exec(endpoint);
+    if (wildcard) return !wildcard[1] || u32(Number(wildcard[1]));
+    if (!activityEndpoint(endpoint)) return false;
+    const host = peerAddress(endpoint);
+    return host !== '255.255.255.255' && (!ipv4(host) || activityEndpoint(`${host}:1`));
+  }
+
+  function connection(c, scope) {
+    check(fields(c, ['protocol', 'direction', 'local', 'remote']) &&
+      (c.protocol === 'tcp' || (scope.udp && c.protocol === 'udp')) &&
+      [undefined, 'inbound', 'outbound'].includes(c.direction) &&
+      (c.local === undefined || networkEndpoint(c.local, true)) && (c.remote === undefined || networkEndpoint(c.remote)) &&
+      (!c.local || !c.remote || c.local.startsWith('[') === c.remote.startsWith('[')));
+  }
+
+  function measurement(t, scope) {
+    const keys = ['sent', 'received', 'sent_packets', 'received_packets'];
+    check(scope.accounting && fields(t, ['source', ...keys]) && ['syscall', 'socket_counter'].includes(t.source) &&
+      keys.some(k => unsigned(t[k])) && keys.every(k => t[k] === undefined || unsigned(t[k])) &&
+      ['sent', 'received'].every(k => !positive(t[k]) || t[`${k}_packets`] !== '0'));
+  }
+
+  function networkRecord(row, page) {
+    const scope = page.coverage;
+    check(fields(row, ['boot_id', 'seq', 'fact', 'event', 'executable']) && canonicalUuid(row.boot_id) && positive(row.seq) &&
+      (row.event === undefined || (fields(row.event, ['boot_id', 'event_id']) && row.event.boot_id === row.boot_id && unsigned(row.event.event_id))));
+    const f = row.fact;
+    check(fields(f, ['at', 'wall', 'phase', 'socket', 'connection', 'process', 'actor', 'cgroup', 'ifindex', 'started', 'errno', 'traffic']) &&
+      positive(f.at) && unsigned(f.wall) && (row.boot_id !== page.boot_id || BigInt(f.at) <= BigInt(page.at)) &&
+      (f.started === undefined || (positive(f.started) && BigInt(f.started) <= BigInt(f.at))) &&
+      (f.socket === undefined || networkSocket(f.socket)) && (f.ifindex === undefined || (u32(f.ifindex) && f.ifindex > 0)) &&
+      (f.errno === undefined || (u32(f.errno) && f.errno > 0 && f.errno <= 4095 && ['failed', 'closed'].includes(f.phase))));
+    const age = BigInt(page.wall) - BigInt(f.wall);
+    check(scope.history_ms ? age >= 0n && age < BigInt(scope.history_ms) * 1000000n : row.boot_id === page.boot_id);
+    const { phase, actor, connection: c, traffic: t } = f;
+    if (actor === 'unknown') check(f.process === undefined && f.cgroup === undefined && row.executable === undefined);
+    else {
+      check((f.cgroup === undefined || positive(f.cgroup)) && (row.executable === undefined || fileId(row.executable)));
+      if (actor === 'caller') check(actorAt(f.process, f.at) && !['closed', 'established'].includes(phase));
+      else check(actor === 'originator' && f.socket && actorAt(f.process, f.started ?? f.at) &&
+        ['established', 'closed', 'failed', 'udp_close', 'transfer'].includes(phase));
+    }
+    connection(c, scope);
+    const peer = c.remote && c.direction;
+    const bound = c.local && !c.remote && !c.direction;
+    if (phase === 'transfer') check(peer && t);
+    else if (c.protocol === 'tcp') {
+      check((phase === 'listen' && bound && actor === 'caller') ||
+        (phase === 'accept' && peer === 'inbound' && actor === 'caller') ||
+        (phase === 'attempt' && peer === 'outbound') || (phase === 'closed' && bound) ||
+        (['established', 'closed', 'failed'].includes(phase) && peer));
+    } else {
+      check((['udp_open', 'udp_close'].includes(phase) && f.socket && !c.direction) ||
+        (phase === 'udp_send' && peer === 'outbound') || (phase === 'udp_receive' && peer === 'inbound'));
+    }
+    if (t !== undefined) {
+      measurement(t, scope);
+      if (t.source === 'socket_counter') check(f.socket && ['established', 'failed', 'closed', 'udp_close', 'transfer'].includes(phase));
+      else check((phase === 'udp_send' && !t.received && !t.received_packets) ||
+        (phase === 'udp_receive' && !t.sent && !t.sent_packets) || (phase === 'transfer' && actor !== 'originator'));
+    }
+  }
+
+  function networkDns(d, now) {
+    check(fields(d, ['at', 'local', 'remote', 'netns', 'question', 'qtype', 'answer', 'ttl_s', 'expires', 'requester']) &&
+      positive(d.at) && BigInt(d.at) <= now && now - BigInt(d.at) < 300000000000n && questionName(d.question) &&
+      networkEndpoint(d.local) && networkEndpoint(d.remote) && d.local.startsWith('[') === d.remote.startsWith('[') &&
+      d.remote.endsWith(':53') && u32(d.qtype) && d.qtype > 0 && d.qtype <= 65535 &&
+      (d.netns === undefined || positive(d.netns)) && (d.requester === undefined || (d.netns && actorAt(d.requester, d.at))));
+    if (d.answer === undefined) return check(d.ttl_s === undefined && d.expires === undefined);
+    check(d.netns && typeof d.answer === 'string' && d.answer.length <= 45 && !d.answer.includes('%') &&
+      ((d.qtype === 1 && ipv4(d.answer) && networkEndpoint(`${d.answer}:1`)) ||
+       (d.qtype === 28 && networkEndpoint(`[${d.answer}]:1`))) &&
+      u32(d.ttl_s) && positive(d.expires) && now < BigInt(d.expires) &&
+      BigInt(d.expires) - BigInt(d.at) <= BigInt(d.ttl_s) * 1000000000n);
+  }
+
+  function networkContext(item, page) {
+    const label = v => typeof v === 'string' && v.length > 0 && wireText(v, 256) && !/[\u0000-\u001f\u007f-\u009f]/.test(v);
+    check(fields(item, ['peer', 'prefix', 'prefix_len', 'source', 'generation', 'published', 'expires', 'country', 'country_code', 'asn', 'organization']) &&
+      page.records.some(r => r.fact.connection.remote && peerAddress(r.fact.connection.remote) === item.peer) &&
+      label(item.source) && unsigned(item.generation) && unsigned(item.published) && unsigned(item.expires) &&
+      BigInt(item.published) <= BigInt(page.wall) && BigInt(page.wall) < BigInt(item.expires) &&
+      (item.country === undefined || label(item.country)) && (item.asn === undefined || (u32(item.asn) && item.asn > 0)) &&
+      (item.country_code === undefined || (typeof item.country_code === 'string' && /^[A-Z]{2}$/.test(item.country_code))) &&
+      (item.organization === undefined || (item.asn && label(item.organization))) && (item.country || item.country_code || item.asn));
+    const v4 = ipv4(item.peer);
+    const width = v4 ? 32 : 128;
+    check(u32(item.prefix_len) && item.prefix_len <= width && typeof item.prefix === 'string' && item.prefix.length <= 39 &&
+      (v4 ? ipv4(item.prefix) : /^[a-f0-9:]+$/.test(item.prefix) && networkEndpoint(`[${item.prefix}]:1`, true)));
+    const bits = ip => {
+      if (v4) return ip.split('.').reduce((a, part) => a * 256n + BigInt(part), 0n);
+      const [head, tail] = ip.split('::');
+      const sides = s => s ? s.split(':') : [];
+      const a = sides(head), b = sides(tail);
+      return [...a, ...Array(8 - a.length - b.length).fill('0'), ...b].reduce((n, h) => n * 65536n + BigInt(`0x${h}`), 0n);
+    };
+    const shift = BigInt(width - item.prefix_len);
+    check((bits(item.peer) >> shift) << shift === bits(item.prefix));
+  }
+
+  async function network(args = {}, status, previous) {
+    if (!fields(args, ['before', 'limit']) || (Object.hasOwn(args, 'before') && !positive(args.before)) ||
+        (Object.hasOwn(args, 'limit') && !(u32(args.limit) && args.limit >= 1 && args.limit <= 64)) ||
+        args.before !== previous?.next_before) throw failure('invalid desktop request');
+    const data = await read('network.list', args);
+    const p = data[0];
+    check(data.length === 1 && fields(p, ['boot_id', 'at', 'wall', 'generation', 'next_before', 'records', 'traffic', 'dns', 'context', 'coverage', 'gaps']) &&
+      canonicalUuid(p.boot_id) && positive(p.at) && unsigned(p.wall) && unsigned(p.generation));
+    if (p.boot_id !== status?.boot_id) throw failure('stale snapshot');
+    const c = p.coverage, gaps = p.gaps;
+    const flags = ['enabled', 'udp', 'dns', 'accounting', 'detection', 'paused'];
+    check(fields(c, [...flags, 'history_ms', 'checks']) && flags.every(k => typeof c[k] === 'boolean') &&
+      u32(c.history_ms) && c.history_ms <= 604800000 && (!c.dns || c.udp) &&
+      (c.enabled || !(c.udp || c.accounting || c.detection || c.history_ms)) &&
+      observationList(c.checks, 16).every(row => fields(row, ['name', 'state', 'reason', 'required', 'last_success_age_s']) && coverageCheck(row)) &&
+      fields(gaps, ['cursor_lost', 'tracking', 'ring', 'invalid', 'queue', 'history', 'traffic', 'dns', 'store']) &&
+      typeof gaps.cursor_lost === 'boolean' && Object.keys(gaps).every(k => k === 'cursor_lost' || unsigned(gaps[k])));
+    const rows = observationList(p.records, args.limit ?? 64);
+    const traffic = observationList(p.traffic, 64), dns = observationList(p.dns, 64);
+    check((c.enabled && !c.paused) || !(rows.length || traffic.length || dns.length || p.context !== undefined));
+    check(p.next_before === undefined || (positive(p.next_before) && rows.length && !gaps.cursor_lost &&
+      (c.history_ms || p.next_before === rows.at(-1)?.seq) && (!args.before || BigInt(p.next_before) < BigInt(args.before))));
+    if (gaps.cursor_lost) throw failure('network cursor lost');
+    if (previous && (p.generation !== previous.generation || p.boot_id !== previous.boot_id || BigInt(p.at) < BigInt(previous.at) ||
+        [...flags, 'history_ms'].some(k => c[k] !== previous.coverage[k]))) throw failure('network scope changed');
+    const last = new Map((previous?.records ?? []).map(r => [r.boot_id, BigInt(r.seq)]));
+    for (const row of rows) {
+      networkRecord(row, p);
+      check((!last.has(row.boot_id) || BigInt(row.seq) < last.get(row.boot_id)) &&
+        (!args.before || c.history_ms || BigInt(row.seq) < BigInt(args.before)));
+      last.set(row.boot_id, BigInt(row.seq));
+    }
+    for (const b of traffic) {
+      check(fields(b, ['start', 'end', 'socket', 'connection', 'process', 'executable', 'traffic']) &&
+        unsigned(b.start) && positive(b.end) && BigInt(b.start) < BigInt(b.end) && BigInt(b.end) <= BigInt(p.at) &&
+        (b.socket === undefined || networkSocket(b.socket)) && (b.process === undefined || actorAt(b.process, b.end)) &&
+        (b.executable === undefined || (b.process && fileId(b.executable))));
+      connection(b.connection, c);
+      measurement(b.traffic, c);
+      check(b.connection.remote && (b.traffic.source === 'syscall' || (b.socket && !b.process)));
+    }
+    for (const d of dns) {
+      check(c.dns);
+      networkDns(d, BigInt(p.at));
+    }
+    if (p.context !== undefined) for (const item of observationList(p.context, 64)) networkContext(item, p);
+    return p;
   }
 
   // The recorded result of the last `syte-ctl update check`, not a
@@ -610,5 +781,5 @@ window.Agent = (() => {
     return { cancel, detach: () => { cancel(); ackListeners.delete(gen); } };
   }
 
-  return Object.freeze({ status, sameRun, confirmRun, alerts, alertId, show, processes, actions, allowlist, rules, config, observations, updateStatus, recordScopes, items, text, processKey, ackSupport, acknowledge });
+  return Object.freeze({ status, sameRun, confirmRun, alerts, alertId, show, processes, actions, allowlist, rules, config, observations, network, peerAddress, updateStatus, recordScopes, items, text, processKey, ackSupport, acknowledge });
 })();

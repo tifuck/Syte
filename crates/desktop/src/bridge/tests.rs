@@ -745,6 +745,92 @@ fn records_require_one_complete_bounded_descending_page() {
 }
 
 #[test]
+fn network_list_accepts_only_bounded_read_arguments() {
+    let args = |args: Value| {
+        serde_json::from_value::<Operation>(json!({"op":"network.list","args":args}))
+            .map_err(|_| INVALID)
+            .and_then(|request| request.argv())
+    };
+    assert_eq!(
+        args(json!({})).unwrap(),
+        ["network", "list", "--limit", "64", "--json"]
+    );
+    let cursor = "18446744073709551615";
+    assert_eq!(
+        args(json!({"before":cursor,"limit":1})).unwrap(),
+        [
+            "network", "list", "--before", cursor, "--limit", "1", "--json"
+        ]
+    );
+    for bad in [
+        json!({"before":null}),
+        json!({"before":1}),
+        json!({"before":"0"}),
+        json!({"before":"01"}),
+        json!({"before":"--json"}),
+        json!({"limit":0}),
+        json!({"limit":65}),
+        json!({"pause":true}),
+    ] {
+        assert_eq!(args(bad), Err(INVALID));
+    }
+}
+
+#[test]
+fn network_requires_one_exact_scoped_page_and_cursor_progress() {
+    let op = Operation::Network(NetworkParams {
+        before: Some(11),
+        limit: 1,
+    });
+    let page = json!({
+        "boot_id": BOOT, "generation":"2", "at":"20", "wall":"50", "next_before":"10",
+        "records":[{"boot_id":BOOT, "seq":"10", "fact":{
+            "at":"14", "wall":"44", "phase":"listen", "actor":"caller",
+            "process":{"pid":1,"start_ns":"3"}, "connection":{"protocol":"tcp","local":"[::]:443"}
+        }}],
+        "coverage":{"enabled":true,"paused":false,"udp":true,"dns":true,"accounting":true,
+                    "detection":false,"history_ms":0,"checks":[]},
+        "traffic":[{"start":"5","end":"15","process":{"pid":1,"start_ns":"3"},
+                    "connection":{"protocol":"udp","remote":"192.0.2.9:53"},
+                    "traffic":{"source":"syscall","sent":"18446744073709551615"}}],
+        "dns":[{"at":"18","local":"192.0.2.1:4567","remote":"192.0.2.9:53",
+                "question":"example.com","qtype":1,"netns":"7","answer":"192.0.2.2",
+                "ttl_s":1,"expires":"21"}],
+        "gaps":{"cursor_lost":false}
+    });
+    assert_eq!(one(&op, &page).unwrap(), std::slice::from_ref(&page));
+    assert_eq!(decode(&op, b""), Err(PROTOCOL));
+    assert_eq!(
+        decode(&op, format!("{page}\n{page}").as_bytes()),
+        Err(PROTOCOL)
+    );
+    for (field, value) in [
+        ("/coverage/paused", json!(true)),
+        ("/coverage/dns", json!(false)),
+        ("/coverage/accounting", json!(false)),
+        ("/dns/0/expires", json!("20")),
+        ("/traffic/0/traffic/source", json!("socket_counter")),
+        ("/records/0/fact/actor", json!("originator")),
+        ("/records/0/seq", json!("11")),
+        ("/next_before", json!("11")),
+        ("/gaps/cursor_lost", json!(true)),
+    ] {
+        let mut invalid = page.clone();
+        *invalid.pointer_mut(field).unwrap() = value;
+        assert_eq!(one(&op, &invalid), Err(PROTOCOL), "{field}");
+    }
+    let mut invalid = page.clone();
+    invalid["dns"][0]["payload"] = json!("unexpected");
+    assert_eq!(one(&op, &invalid), Err(PROTOCOL));
+    let mut oversized = page.clone();
+    let mut record = page["records"][0].clone();
+    record["seq"] = json!("9");
+    oversized["records"].as_array_mut().unwrap().push(record);
+    oversized["next_before"] = json!("9");
+    assert_eq!(one(&op, &oversized), Err(PROTOCOL));
+}
+
+#[test]
 fn observations_allow_only_the_fixed_sample_read() {
     let args = |args: Value| {
         serde_json::from_value::<Operation>(json!({"op":"observations","args":args}))

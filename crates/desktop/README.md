@@ -49,7 +49,7 @@ its full ID (lowercase boot UUID, slash, decimal event ID) and press Enter.
 This does not move the list or widen the range. A record can predate the
 current agent boot. **Not found** means no stored record for that ID;
 it may have been pruned. A failed or oversized read does not mean absence.
-Links from Processes or action history also open individual records.
+Links from Processes, network history or action history also open individual records.
 Use the CLI to [inspect stored alerts](../ctl/README.md#inspect-alerts)
 (including Activity) or [look up incidents](../ctl/README.md#incidents).
 See [coverage](../../docs/status/README.md#detect-and-investigate).
@@ -100,8 +100,8 @@ Check Network for TCP gaps and IP list dates. For an
 outbound `LNX-C2-0001` match, check the process, destination, port and
 whether the listing is current. For `LNX-C2-0002` (shared-memory path) and
 `LNX-C2-0003` (memfd or deleted executable), compare parent and destination
-with expected builds or updates. Both exclude listed IPs even if `LNX-C2-0001`
-is off. Neither confirms when an executable was unlinked.
+with expected builds or updates. Check each rule's effective mode separately.
+Neither confirms when an executable was unlinked.
 
 **Processes** lists observed lifetimes, not a complete inventory. Possible
 alert links use all retained non-Activity alerts for this host and boot,
@@ -125,6 +125,48 @@ packets identify neither a process nor successful delivery. DNS names are
 questions, not answers. Disabled [optional workers](../agent/README.md#optional-monitors)
 publish no worker counters at startup. **Unknown** or **Not reported** does
 not establish whether monitoring is active.
+
+### Network → Traffic & history
+
+This is a separate, read-only `network.list` snapshot. **Socket holders**
+returns to the sampled connections and listeners even when an older agent
+or CLI cannot serve this request. No holder or legacy packet count is
+used to fill in missing evidence. **Settings → Check network scope** shows
+only the policy, checks, reasons, ages and losses from a fresh network read.
+No option changes collection. An administrator controls `agent.network_monitor`,
+`agent.network_accounting`, `agent.network_detection`, `agent.udp_monitor`,
+`agent.dns_queries` and `store.network_history_ms`. New collection requires
+a restart. Opt-ins do not prove a working sensor.
+
+- **Applications** groups measured deltas by verified caller image ID, or
+  exact PID@start when the image is unknown. Unattributed deltas stay
+  separate. Socket counters are never assigned to the original connector.
+  Sent and received are subtotals for whole reported intervals matching
+  the filters. Rates use the actual duration; each group has its own bar
+  scale. No interpolation, wire totals or zero for missing observations.
+  Open **Intervals and peers** for exact values. **Follow traffic** requests
+  the newest page every five seconds while in the foreground and stops
+  for inspection, a view change, failed read or snapshot expiry. This
+  does not retain or accumulate pages.
+- **History** shows recorded transitions, not the current connection set.
+  Filter the displayed page by protocol, direction, image ID, PID@start
+  or endpoint. **Older records** replaces it with the next batch; **Newest**
+  starts over. Memory-only history uses the current agent run. Nonzero
+  persistent retention is an upper bound, not a guarantee. Older runs
+  never link to a current process. An event links to a loaded alert only
+  if that alert cites its exact key. A missing link is not evidence that
+  no alert exists. Address context is display-only, from the current
+  local snapshot if reported. Without an approved source it stays unknown.
+- **DNS** shows transient questions and matched answers with TTL and
+  requester when reported. These are not destination visits. Encrypted
+  DNS names are not visible. Names and address context are not stored
+  in this history. Paging history never pages the traffic or DNS windows.
+
+Review **Scope & gaps** before comparing totals. On a reported pause,
+disable, scope change, lost cursor or failed read the previous results are
+cleared. Hiding the window or reaching the one-minute snapshot limit also
+clears this view. Refresh to check current access. Pausing does not mean
+previously retained records were deleted.
 
 ## Build and install boundary
 
@@ -194,6 +236,11 @@ an empty environment and the system default socket:
   verification, a manifest version and a check time.
   The bridge validates the record before replacing unrecognized error text
   from older CLIs with a fixed reason.
+- `network.list`, `{before?, limit?}`: `network list [--before <cursor>]
+  --limit <1..64> --json`. One exact [NetworkPage](../common/README.md)
+  body, including coverage and gaps. The default limit is 64. Use the
+  returned positive decimal `next_before` unchanged; it is not necessarily
+  a record sequence. This call does not change `observations`.
 - `observations`, `{}`: `observations --json`. One sample of at most 512
   processes and 4096 socket holders with both gap groups, `eligible`,
   `offered`, `stale` and `age_ns`. A cut list, a missing counter or more

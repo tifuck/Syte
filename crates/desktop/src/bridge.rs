@@ -19,9 +19,9 @@ use syte_common::limits::{
 use syte_common::update::{Channel, Version, public_error};
 use syte_common::{
     BootId, Capability, ClientBufferBytes, Confidence, Cursor, Decoded, EventId, EventKey, HostId,
-    List, LogLevel, Mode, MonoTime, ObservationSample, ProcessInfo, ProcessRef, QueueBytes,
-    QueueCapacity, Response, ResponseLine, SCHEMA_VERSION, Severity, Sha256, SkipReason, Status,
-    TechniqueId, Text, TitleText, WallTime,
+    List, LogLevel, Mode, MonoTime, NetworkPage, NetworkParams, ObservationSample, ProcessInfo,
+    ProcessRef, QueueBytes, QueueCapacity, Response, ResponseLine, SCHEMA_VERSION, Severity,
+    Sha256, SkipReason, Status, TechniqueId, Text, TitleText, WallTime,
 };
 
 const CTL: &str = "/usr/bin/syte-ctl";
@@ -51,6 +51,8 @@ enum Operation {
     Config {},
     #[serde(rename = "observations")]
     Observations {},
+    #[serde(rename = "network.list")]
+    Network(NetworkParams),
     #[serde(rename = "alerts.list")]
     List {
         since: Option<Cursor>,
@@ -82,6 +84,17 @@ impl Operation {
             Self::Config {} => vec!["config".into(), "show".into()],
             Self::UpdateStatus {} => vec!["update".into(), "status".into()],
             Self::Observations {} => vec!["observations".into()],
+            Self::Network(params) => {
+                if !params.valid() {
+                    return Err(INVALID);
+                }
+                let mut args = vec!["network".into(), "list".into()];
+                if let Some(before) = params.before {
+                    args.extend(["--before".into(), before.to_string()]);
+                }
+                args.extend(["--limit".into(), params.limit.to_string()]);
+                args
+            }
             Self::List {
                 since,
                 limit,
@@ -184,6 +197,12 @@ impl Operation {
                 Self::Config {} if rows.is_empty() => {
                     let config: RunningConfig = public_body(line, &row)?;
                     if !config.valid() {
+                        return Err(PROTOCOL);
+                    }
+                }
+                Self::Network(params) if rows.is_empty() => {
+                    let page: NetworkPage = public_body(line, &row)?;
+                    if !page.valid_for(params) {
                         return Err(PROTOCOL);
                     }
                 }
