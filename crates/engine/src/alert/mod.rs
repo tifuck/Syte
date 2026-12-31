@@ -64,6 +64,7 @@ pub use dedupe::{
 pub use object::key_part;
 
 use crate::allowlist::{Allowlist, EntryId};
+use crate::network::NetworkFinding;
 
 /// What the caller does with a match (module docs).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +129,22 @@ impl Alerter {
             last.ts_wall,
             build_rule_alert(m),
         )
+    }
+
+    /// Admit one live network finding to the normal allowlist and dedupe
+    /// path. `None` for transient activity, stale evidence or a changed
+    /// policy. No response action is associated with these built-in ids.
+    pub fn network(
+        &mut self,
+        finding: NetworkFinding,
+        now: MonoTime,
+        wall: WallTime,
+    ) -> Option<AlertOutcome> {
+        if !finding.current(now, wall) {
+            return None;
+        }
+        let (rule, key, event) = build::network_alert(&finding)?;
+        Some(self.admit(rule, key, event.ts_mono_ns, event.ts_wall, event))
     }
 
     /// A file matched a SHA-256 IOC list.
