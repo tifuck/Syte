@@ -1,0 +1,187 @@
+"""Synthetic verifier tests only; no guest, sockets, agent or sensor.
+
+python3 -I -B tests/integration/network-evidence-test.py -v
+"""
+
+import io
+import json
+import runpy
+import socket
+import tempfile
+import tomllib
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+
+
+net = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name('network-evidence.py'))))
+LOCAL, PEER = '[::1]:45100', '[::1]:53'
+PARENT, CHILD = dict(pid=7, start_ns='5'), dict(pid=8, start_ns='10')
+SOCK = dict(netns='42', lifetime='90')
+
+
+def record(seq, phase='attempt', key=CHILD, **extra):
+    protocol = 'udp' if phase.startswith('udp_') else 'tcp'
+    conn = dict(protocol=protocol, local=LOCAL, remote=PEER, direction='outbound')
+    fact = dict(at='70', wall='99', phase=phase, socket=SOCK, connection=conn, actor='caller', process=key)
+    fact.update(extra)
+    return dict(boot_id='current', seq=str(seq), fact=fact)
+
+
+def page(scope, *records):
+    checks = [dict(name='source', state='live', reason='attached', required=True)]
+    return dict(boot_id='current', generation='0', at='100', wall='100', records=list(records), traffic=[], dns=[],
+                coverage=dict(scope, paused=False, checks=checks),
+                gaps=dict(cursor_lost=False, **dict.fromkeys(net.GAPS, '0')))
+
+
+def validate(data, scope, **params):
+    net.check_page(data, scope, 'current', 0, params)
+
+
+def reply(body, kind='network'):
+    return json.dumps(dict(v=1, id='1', type=kind, body=body)).encode() + b'\n'
+
+
+class EvidenceChecks(unittest.TestCase):
+    def test_config_uses_real_defaults_and_explicit_opt_ins(self):
+        with tempfile.TemporaryDirectory() as work:
+            off = tomllib.loads(net.config(Path(work), net.OFF).read_text())
+            self.assertEqual(set(off['agent']), {'state_dir', 'log_level'})
+            self.assertNotIn('store', off)
+            on = tomllib.loads(net.config(Path(work), dict(net.FULL, history_ms=60000)).read_text())
+            self.assertEqual(on['response']['mode'], 'audit')
+            self.assertEqual(on['store']['network_history_ms'], 60000)
+            for flag in ('network_monitor', 'network_accounting', 'udp_monitor', 'dns_queries', 'network_detection'):
+                self.assertIs(on['agent'][flag], True)
+
+    def test_filters_unavailable_and_privacy(self):
+        self.assertIsNone(net.decode_reply(reply(dict(code='invalid_request'), 'error'), True))
+        with self.assertRaises(net.Unavailable):
+            net.decode_reply(reply(dict(code='unknown_request'), 'error'), False)
+        data = page(net.DNS)
+        data['dns'].append(dict(question='sy6.example.com'))
+        net.decode_reply(reply(data), False)
+        with self.assertRaisesRegex(RuntimeError, 'unsupported filter'):
+            net.decode_reply(reply(data), True)
+        for value in (net.base.PLAIN.decode(), 'ExAmPlE', 'sy6.example.com'):
+            with self.assertRaisesRegex(RuntimeError, 'exposed'):
+                net.decode_reply(reply(dict(data, extra=value)), False)
+
+    def test_scope_pause_and_generation(self):
+        validate(page(net.OFF), net.OFF)
+        with self.assertRaisesRegex(RuntimeError, 'while disabled'):
+            validate(page(net.OFF, record(2)), net.OFF)
+        data = page(net.TCP, record(2))
+        with self.assertRaisesRegex(RuntimeError, 'wrong effective scope'):
+            validate(data, net.FULL)
+        with self.assertRaisesRegex(RuntimeError, 'generation'):
+            validate(dict(data, generation='1'), net.TCP)
+        data['coverage']['paused'] = True
+        with self.assertRaisesRegex(RuntimeError, 'paused'):
+            validate(data, net.TCP)
+        with self.assertRaisesRegex(RuntimeError, 'UDP outside scope'):
+            validate(page(net.TCP, record(1, 'udp_send')), net.TCP)
+
+    def test_page_continuation_and_history(self):
+        data = page(net.TCP, record(5), record(4))
+        data['next_before'] = '4'
+        validate(data, net.TCP, before='6')
+        for params in (dict(limit=1), dict(before='5')):
+            with self.assertRaises(RuntimeError):
+                validate(data, net.TCP, **params)
+        data['gaps']['cursor_lost'] = True
+        with self.assertRaisesRegex(RuntimeError, 'continuation'):
+            validate(data, net.TCP)
+        old = dict(record(6), boot_id='previous')
+        with self.assertRaisesRegex(RuntimeError, 'wrong boot'):
+            validate(page(net.TCP, old), net.TCP)
+        scope = dict(net.TCP, history_ms=1)
+        retained = dict(page(scope, old), next_before='999')
+        validate(retained, scope)
+        retained['wall'] = '1000099'
+        with self.assertRaisesRegex(RuntimeError, 'expired history'):
+            validate(retained, scope)
+
+    def test_missing_gaps_never_pass(self):
+        data = page(net.TCP)
+        with redirect_stdout(io.StringIO()):
+            net.clean(data)
+            del data['gaps']['tracking']
+            with self.assertRaisesRegex(net.Unavailable, 'unknown gap'):
+                net.clean(data)
+            data['gaps']['tracking'] = '1'
+            with self.assertRaisesRegex(RuntimeError, 'nonzero gap'):
+                net.clean(data)
+
+    def test_caller_key_not_pid_or_inferred_holder(self):
+        data = page(net.UDP, record(1, 'udp_send'))
+        validate(data, net.UDP)
+        args = (data, 'udp_send', LOCAL, PEER, 'outbound', 'caller')
+        net.operation(*args, CHILD, '42', 60)
+        with self.assertRaisesRegex(RuntimeError, 'wrong actor'):
+            net.operation(*args, dict(CHILD, start_ns='9'), '42', 60)
+        with self.assertRaisesRegex(RuntimeError, 'socket scope'):
+            net.operation(*args, CHILD, '43', 60)
+        data['records'][0]['fact']['actor'] = 'unknown'
+        with self.assertRaisesRegex(RuntimeError, 'invented identity'):
+            validate(data, net.UDP)
+
+    def test_deltas_are_not_socket_totals(self):
+        data = page(net.UDP, record(3, 'transfer', PARENT, traffic=dict(source='syscall', sent='7')),
+                    record(2, 'transfer', PARENT, traffic=dict(source='syscall', received='8')),
+                    record(1, 'transfer', CHILD, actor='originator', traffic=dict(source='socket_counter', sent='7')))
+        validate(data, net.UDP)
+        args = (data, LOCAL, PEER, SOCK, PARENT, CHILD, 7, 8)
+        net.check_transfer(*args)
+        data['records'][0]['fact']['process'] = CHILD
+        with self.assertRaisesRegex(RuntimeError, 'transfer caller'):
+            net.check_transfer(*args)
+        with self.assertRaisesRegex(RuntimeError, 'zero packets'):
+            net.check_traffic(dict(source='syscall', sent='5', sent_packets='0'))
+
+    def test_bucket_actor_and_exact_bytes(self):
+        data = page(net.UDP, record(1, 'udp_send', traffic=dict(source='syscall', sent='90')))
+        fact = data['records'][0]['fact']
+        bucket = dict(start='10', end='90', socket=SOCK, process=CHILD,
+                      connection=fact['connection'], traffic=fact['traffic'])
+        data['traffic'].append(bucket)
+        validate(data, net.UDP)
+        net.check_bucket(data, fact, 'sent', 90)
+        with self.assertRaisesRegex(RuntimeError, 'wrong UDP accounting delta'):
+            net.check_bucket(data, fact, 'sent', 89)
+        bucket['traffic'] = dict(source='socket_counter', sent='90')
+        with self.assertRaisesRegex(RuntimeError, 'socket delta attributed'):
+            validate(data, net.UDP)
+
+    def test_dns_wires_and_expiry(self):
+        for family, _ in net.FAMILIES:
+            query, response, name, qtype, address = net.dns_payload(family)
+            self.assertEqual(query[:2], response[:2])
+            self.assertIn(query[12:], response)
+            self.assertTrue(response.endswith(socket.inet_pton(family, address)))
+            data = page(net.DNS)
+            row = dict(at='80', local=LOCAL, remote=PEER, question=name, qtype=qtype, answer=address,
+                       requester=PARENT, netns='42', ttl_s=5, expires='5000000080')
+            data['dns'].append(row)
+            validate(data, net.DNS)
+            for expires in ('100', '5000000081'):
+                row['expires'] = expires
+                with self.assertRaisesRegex(RuntimeError, 'expired DNS'):
+                    validate(data, net.DNS)
+
+    def test_ambiguous_dns_requires_gap_and_no_false_requester(self):
+        data = page(net.DNS, record(2, 'udp_send', CHILD), record(1, 'udp_send', PARENT))
+        args = (data, LOCAL, PEER, (CHILD, PARENT), '0')
+        with self.assertRaisesRegex(net.Unavailable, 'ambiguity gap'):
+            net.check_ambiguity(*args)
+        data['gaps']['dns'] = '1'
+        net.check_ambiguity(*args)
+        data['dns'].append(dict(local=LOCAL, remote=PEER, answer='192.0.2.8', requester=CHILD))
+        with self.assertRaisesRegex(RuntimeError, 'credited to a caller'):
+            net.check_ambiguity(*args)
+
+
+if __name__ == '__main__':
+    unittest.main()
