@@ -2023,6 +2023,40 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
         assert!(!config.agent().udp_monitor && !config.agent().dns_queries);
     }
 
+    #[test]
+    fn network_history_uses_bounded_toml_integers() {
+        let text = |value: &str| {
+            format!("[store]\nnetwork_history_ms = {value}\n[agent]\nnetwork_monitor = true")
+        };
+        for (value, expected) in [
+            ("-0", 0),
+            ("+1", 1),
+            ("604_800_000", NetworkHistoryMs::MAX),
+            ("0x240C_8400", NetworkHistoryMs::MAX),
+            ("0o4403102000", NetworkHistoryMs::MAX),
+            ("0b1_010", 10),
+        ] {
+            assert_eq!(
+                parse_ok(&text(value)).store().network_history_ms.get(),
+                expected
+            );
+        }
+        for value in [
+            "true",
+            "\"1\"",
+            "1.0",
+            "01",
+            "1__0",
+            "1_",
+            "0x_1",
+            "0b2",
+            "0o8",
+            "0x240c8401",
+        ] {
+            parse_err(&text(value));
+        }
+    }
+
     // Hold prerequisites constant when comparing a single key with its default.
     fn single_change(section: &str, line: &str) -> (Config, Config) {
         let table = match line.split_once(" = ").unwrap().0 {

@@ -924,6 +924,22 @@ cp "$stage/$config" "$work/with-updates"
 		[ "$installed" = "0.0.$patch" ]
 		cmp "$work/expected-config" "$stage/$config"
 	done
+	# Retention may precede the monitor. Preserve explicit opt-outs, comments,
+	# mode and literal integer spellings across version changes.
+	for age in 0 -0 +1 604_800_000 0x240C_8400 0o4403102000 0b1_010; do
+		case $age in 0|-0) monitor=false ;; *) monitor=true ;; esac
+		printf '%s\n' '[store] # local' "  network_history_ms = $age # keep" \
+			'[agent]' "network_accounting=$monitor" "network_detection = $monitor" \
+			"network_monitor = $monitor" 'udp_monitor = true' 'dns_queries = true' \
+			'[response]' 'mode = "protect"' '[updates]' 'enabled = false' > "$stage/$config"
+		cp "$stage/$config" "$work/expected-config"
+		patch=$((patch + 1))
+		manifest "0.0.$patch"
+		apply
+		read -r installed _ < "$stage/usr/lib/syte/portable.sha256"
+		[ "$installed" = "0.0.$patch" ]
+		cmp "$work/expected-config" "$stage/$config"
+	done
 )
 manifest 0.0.1
 printf '[updates]\npublic_keys = [\n]\n[response] # local\n\tmode=\t"audit"  # keep\n' > "$stage/$config"
@@ -957,6 +973,24 @@ bad_config '[updates]' 'base_url = """' '[agent]' 'udp_monitor = true # """'
 for invalid in 'scan_downloads = "true"' 'scan_downloads = 1' '"udp_monitor" = true' \
 	'watch_user_persistence = true extra' 'udp_monitor = true; dns_queries = true' 'udp_watch = true'; do
 	bad_config '[agent]' "$invalid"
+done
+bad_config '[agent]' 'network_accounting = true'
+bad_config '[agent]' 'network_detection = true' 'network_monitor = false # true'
+bad_config '[store]' 'network_history_ms = 1'
+bad_config '[agent]' 'network_monitor = false' '[store]' 'network_history_ms = 0b1'
+bad_config '[agent]' 'network_monitor = true' 'network_monitor = false'
+bad_config '[agent]' 'network_monitor = true' 'network_detection = "true"'
+bad_config '[agent]' 'network_monitor = true' 'network_accounting = 1'
+bad_config '[agent]' 'network_monitor = true' 'state_dir = "/var/lib/example"'
+bad_config '[store]' 'network_history_ms = 0' 'network_history_ms = 0'
+bad_config '[store]' '[store]' 'network_history_ms = 0'
+bad_config '[store]' 'network_history_ms = 0' 'max_bytes = 268435456'
+bad_config '[agent]' 'network_history_ms = 0'
+bad_config '[updates]' 'network_monitor = true'
+bad_config '[updates]' 'store.network_history_ms = 0'
+bad_config '[updates]' 'base_url = """' '[store]' 'network_history_ms = 0 # """'
+for invalid in -1 604800001 604_800_001 0x240c8401 9999999999999999999999 01 1__0 1_ 0x_1 0b2 0o8 true '"1"' 1.0 '1 extra'; do
+	bad_config '[agent]' 'network_monitor = true' '[store]' "network_history_ms = $invalid"
 done
 bad_config 'response.mode = "off"'
 bad_config '[control]' 'mode = "audit"'
