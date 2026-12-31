@@ -340,8 +340,8 @@ mod evaluate;
 pub(super) use evaluate::Dispatch;
 mod matcher;
 pub use evaluate::{
-    CompiledRules, EvaluationScratch, EventMatches, FirstSeenMatches, SequenceMatches,
-    SequenceState,
+    CompiledRules, EvaluationScratch, EventMatches, FirstSeenMatches, NetworkMatches,
+    SequenceMatches, SequenceState,
 };
 pub use matcher::{EventBudget, TextHits, TextMatchers, WorkExhausted};
 

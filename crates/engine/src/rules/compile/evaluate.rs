@@ -10,7 +10,9 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use syte_common::{Event, EventKind, Mode, PathText, ProcessEvidence, ProcessSnapshot, Severity};
+use syte_common::{
+    Event, EventKind, Mode, PathText, ProcessEvidence, ProcessSnapshot, Severity, WallTime,
+};
 
 use super::matcher::EVENT_SCAN_LIMIT;
 use super::{
@@ -18,6 +20,7 @@ use super::{
 };
 use crate::alert::{Cited, Context, Matched, RuleMatch};
 use crate::ioc::IocSet;
+use crate::ioc::network::{Gap, Lookup, NetworkIndicators};
 use crate::process_tree::ProcessTree;
 use crate::rules::limits::{COMBINATOR_DEPTH_MAX, FIELD_CONDITIONS_MAX, SEQUENCE_STEPS_MAX};
 use crate::rules::resolve::cmdline;
@@ -44,9 +47,45 @@ struct BoundIoc {
     has_networks: bool,
 }
 
+const LISTED_PEER: &str = "LNX-C2-0001";
+
+#[derive(Clone, Copy)]
+enum Signals {
+    Ordinary(Option<bool>),
+    Network {
+        listed: Option<bool>,
+        direct_hit: bool,
+    },
+}
+
+impl Signals {
+    fn report(self, mut hit: PlannedRule<'_>) -> PlannedRule<'_> {
+        // Dispatch has already excluded disabled rules. The opt-in pass
+        // supplies evidence only, even under a protect-mode override.
+        if matches!(self, Self::Network { .. }) {
+            hit.mode = Mode::Audit;
+        }
+        hit
+    }
+}
+
+/// The two audit-only rule passes with one live, approved peer lookup. An
+/// exhausted pass does not discard independent evidence from the other.
+#[derive(Debug)]
+pub struct NetworkMatches<'a> {
+    /// Citation metadata or the reason the peer signal was unavailable.
+    pub lookup: Result<Lookup<'a, Cidr>, Gap>,
+    /// Single-event matches, including the direct rule if enabled.
+    pub single: Result<EventMatches<'a>, WorkExhausted>,
+    /// Sequence completions with the same lookup and rule generation.
+    pub sequences: Result<SequenceMatches<'a>, WorkExhausted>,
+}
+
 #[derive(Debug)]
 pub(in crate::rules) struct Dispatch {
     settings: Vec<(Mode, Option<Severity>)>,
+    listed_peer_off: bool,
+    peer_exclusions: Vec<(usize, usize)>,
     buckets: [Vec<usize>; EventKind::ALL.len()],
     sequences: [Vec<usize>; EventKind::ALL.len()],
     barrier_horizon: Duration,
@@ -235,6 +274,22 @@ impl EvaluationScratch {
     }
 }
 
+fn peer_exclusion(condition: &Condition) -> Option<usize> {
+    for entry in condition.entries() {
+        let Entry::None(group) = entry else { continue };
+        for excluded in group {
+            if let [Entry::Field(test)] = excluded.entries()
+                && test.field() == Field::NetRemoteIoc
+                && let [Op::Eq(Values::Bool(values))] = test.ops()
+                && values.as_slice() == [true]
+            {
+                return Some(test.index());
+            }
+        }
+    }
+    None
+}
+
 impl Dispatch {
     pub(in crate::rules) fn new(plan: CompilationPlan<'_>, text: TextMatchers) -> Self {
         let settings = plan
@@ -244,10 +299,24 @@ impl Dispatch {
             .collect();
         let mut sequences = std::array::from_fn(|_| Vec::new());
         let mut barrier_horizon = Duration::ZERO;
+        let mut listed_peer_off = false;
+        let mut peer_exclusions = Vec::new();
         for planned in plan.rules() {
+            if planned.rule.id().as_str() == LISTED_PEER {
+                listed_peer_off = planned.mode == Mode::Off;
+            }
             if planned.mode != Mode::Off
                 && let Form::Sequence(sequence) = planned.rule.form()
             {
+                // Only the pack's explicit final-step exclusion defers to
+                // the direct rule, not ordinary IOC predicates or grouping.
+                if matches!(planned.rule.id().as_str(), "LNX-C2-0002" | "LNX-C2-0003")
+                    && let Some(step) = sequence.steps().last()
+                    && step.kinds().contains(EventKind::NetConnect)
+                    && let Some(index) = step.condition().and_then(peer_exclusion)
+                {
+                    peer_exclusions.push((planned.index, index));
+                }
                 let mut kinds = planned.rule.form().kinds();
                 // Invalidate a prior image even when neither kind is a step.
                 if sequence.by().contains(&Field::ProcessKey) {
@@ -269,6 +338,8 @@ impl Dispatch {
             buckets,
             sequences,
             barrier_horizon,
+            listed_peer_off,
+            peer_exclusions,
             settings,
             text,
         }
@@ -305,6 +376,53 @@ impl CompiledRules {
         }
     }
 
+    /// For opt-in live TCP starts, call **instead of** `rule_matches` and
+    /// `correlate` after observing the event. Pass the current publication
+    /// and clock, never a replayed event time. No fallback to `with_ioc` on
+    /// missing, ambiguous or expired evidence. Clear state on replacement.
+    pub fn network_matches<'a>(
+        &'a self,
+        event: &'a Event,
+        tree: &ProcessTree,
+        scratch: &mut EvaluationScratch,
+        state: &mut SequenceState,
+        indicators: &'a NetworkIndicators,
+        now: Option<WallTime>,
+    ) -> NetworkMatches<'a> {
+        let lookup = indicators.lookup_event(event, now);
+        let listed = lookup.as_ref().ok().and_then(|result| {
+            // A partial miss cannot establish that a peer is unlisted.
+            (result.hit.is_some() || result.expired == 0).then_some(result.hit.is_some())
+        });
+        let single = self.match_signals(
+            event,
+            tree,
+            scratch,
+            Signals::Network {
+                listed,
+                direct_hit: false,
+            },
+        );
+        let direct_hit = single.as_ref().is_ok_and(|hits| {
+            hits.rules
+                .iter()
+                .any(|hit| hit.rule.id().as_str() == LISTED_PEER)
+        });
+        scratch.budget.reset(EVENT_WORK_LIMIT, EVENT_SCAN_LIMIT);
+        let sequences = self.correlate_signals(
+            event,
+            tree,
+            &mut scratch.budget,
+            state,
+            Signals::Network { listed, direct_hit },
+        );
+        NetworkMatches {
+            lookup,
+            single,
+            sequences,
+        }
+    }
+
     /// Validated sources, overrides and diagnostics for this generation.
     pub fn set(&self) -> &RuleSet {
         &self.set
@@ -331,13 +449,23 @@ impl CompiledRules {
         scratch: &mut EvaluationScratch,
         first_seen_exe: Option<bool>,
     ) -> Result<EventMatches<'a>, WorkExhausted> {
+        self.match_signals(event, tree, scratch, Signals::Ordinary(first_seen_exe))
+    }
+
+    fn match_signals<'a>(
+        &'a self,
+        event: &'a Event,
+        tree: &ProcessTree,
+        scratch: &mut EvaluationScratch,
+        signals: Signals,
+    ) -> Result<EventMatches<'a>, WorkExhausted> {
         let (rules, checks) = self.run(
             event,
             tree,
             scratch,
             EVENT_WORK_LIMIT,
             EVENT_SCAN_LIMIT,
-            first_seen_exe,
+            signals,
         )?;
         let mut matches = EventMatches {
             event,
@@ -437,6 +565,17 @@ impl CompiledRules {
         budget: &mut EventBudget,
         state: &mut SequenceState,
     ) -> Result<SequenceMatches<'a>, WorkExhausted> {
+        self.correlate_signals(event, tree, budget, state, Signals::Ordinary(None))
+    }
+
+    fn correlate_signals<'a>(
+        &'a self,
+        event: &'a Event,
+        tree: &ProcessTree,
+        budget: &mut EventBudget,
+        state: &mut SequenceState,
+        signals: Signals,
+    ) -> Result<SequenceMatches<'a>, WorkExhausted> {
         let mut matches = SequenceMatches {
             event,
             rules: Vec::new(),
@@ -448,7 +587,7 @@ impl CompiledRules {
             return Ok(matches);
         };
         let kind = event.kind();
-        let mut evaluation = self.evaluation(fields, kind, MatchLane::Sequence, budget);
+        let mut evaluation = self.evaluation(fields, kind, MatchLane::Sequence, budget, signals);
         let lifecycle = matches!(kind, EventKind::ProcessExec | EventKind::ProcessExit);
         let bucket = &self.dispatch.sequences[kind as usize];
         let sequences = || {
@@ -506,7 +645,7 @@ impl CompiledRules {
                 |field| evaluation.fields_for(field),
                 mask,
             ) {
-                matches.rules.push((planned, earlier));
+                matches.rules.push((signals.report(planned), earlier));
             }
         }
         if state.evicted() == evicted {
@@ -526,11 +665,32 @@ impl CompiledRules {
         kind: EventKind,
         lane: MatchLane,
         budget: &'scratch mut EventBudget,
+        signals: Signals,
     ) -> Evaluation<'event, '_, 'scratch> {
+        let (fields, ioc, approved_peer, skip_exclusions) = match signals {
+            Signals::Ordinary(first_seen) => (
+                fields.with_first_seen_exe(first_seen),
+                self.ioc.as_ref(),
+                false,
+                self.dispatch.listed_peer_off,
+            ),
+            Signals::Network { listed, direct_hit } => (
+                fields.with_remote_ioc(listed),
+                None,
+                listed.is_some(),
+                !direct_hit,
+            ),
+        };
         Evaluation {
             fields,
             checks: Checks::default(),
-            ioc: self.ioc.as_ref(),
+            ioc,
+            approved_peer,
+            skip_peer: if skip_exclusions {
+                &self.dispatch.peer_exclusions
+            } else {
+                &[]
+            },
             kind,
             lane,
             text: &self.dispatch.text,
@@ -558,7 +718,7 @@ impl CompiledRules {
         units: usize,
         scan: u64,
     ) -> Result<Vec<PlannedRule<'_>>, WorkExhausted> {
-        self.run(event, tree, scratch, units, scan, None)
+        self.run(event, tree, scratch, units, scan, Signals::Ordinary(None))
             .map(|(matches, _)| matches)
     }
 
@@ -570,7 +730,7 @@ impl CompiledRules {
         scratch: &mut EvaluationScratch,
         units: usize,
         scan: u64,
-        first_seen_exe: Option<bool>,
+        signals: Signals,
     ) -> Result<(Vec<PlannedRule<'_>>, Checks), WorkExhausted> {
         scratch.budget.reset(units.min(EVENT_WORK_LIMIT), scan);
         let mut matches = Vec::new();
@@ -578,8 +738,13 @@ impl CompiledRules {
             return Ok((matches, Checks::default()));
         };
         let kind = event.kind();
-        let fields = fields.with_first_seen_exe(first_seen_exe);
-        let mut state = self.evaluation(fields, kind, MatchLane::Single, &mut scratch.budget);
+        let mut state = self.evaluation(
+            fields,
+            kind,
+            MatchLane::Single,
+            &mut scratch.budget,
+            signals,
+        );
         for &index in &self.dispatch.buckets[kind as usize] {
             state.budget.charge(1)?;
             let Some(planned) = self.planned(index) else {
@@ -588,7 +753,7 @@ impl CompiledRules {
             if let Form::Single(single) = planned.rule.form()
                 && state.accepts(index, single.condition())?
             {
-                matches.push(planned);
+                matches.push(signals.report(planned));
             }
         }
         Ok((matches, state.checks))
@@ -605,6 +770,8 @@ struct Evaluation<'event, 'rules, 'scratch> {
     checks: Checks,
     // Taken by the first `net.remote.ioc` test or sequence grouping, once per pass.
     ioc: Option<&'rules BoundIoc>,
+    approved_peer: bool,
+    skip_peer: &'rules [(usize, usize)],
     kind: EventKind,
     lane: MatchLane,
     text: &'rules TextMatchers,
@@ -684,18 +851,23 @@ impl<'event, 'rules> Evaluation<'event, 'rules, '_> {
     }
 
     fn fields_for(&mut self, field: Field) -> EventFields<'event> {
-        if field == Field::NetRemoteIoc
-            && let Some(ioc) = self.ioc.take()
-        {
-            let (fields, valid_peer) = self.fields.with_ioc(&ioc.set);
-            self.fields = fields;
-            self.checks.ip_checked = valid_peer && ioc.has_networks;
+        if field == Field::NetRemoteIoc {
+            if let Some(ioc) = self.ioc.take() {
+                let (fields, valid_peer) = self.fields.with_ioc(&ioc.set);
+                self.fields = fields;
+                self.checks.ip_checked = valid_peer && ioc.has_networks;
+            } else if self.approved_peer {
+                self.checks.ip_checked = true;
+            }
         }
         self.fields
     }
 
     fn field(&mut self, rule: usize, test: &FieldTest) -> Result<bool, WorkExhausted> {
         let field = test.field();
+        if field == Field::NetRemoteIoc && self.skip_peer.contains(&(rule, test.index())) {
+            return Ok(false);
+        }
         let fields = self.fields_for(field);
         self.checks.first_seen_read |= field == Field::ProcessFirstSeenExe;
         // Resolve joined fields as argv first. Existence and truncation need

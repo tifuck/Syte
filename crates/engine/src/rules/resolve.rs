@@ -104,6 +104,11 @@ impl<'a> EventFields<'a> {
         }
     }
 
+    /// Bind a live peer check for this event only. A gap leaves it absent.
+    pub(super) fn with_remote_ioc(self, remote_ioc: Option<bool>) -> Self {
+        Self { remote_ioc, ..self }
+    }
+
     /// Look the remote address up in `ioc` for `net.remote.ioc`. An
     /// unlisted address is false; without an address the field stays absent.
     /// Also report whether the lookup used a valid peer. This does not
