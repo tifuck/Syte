@@ -278,7 +278,8 @@ impl Lineage {
     }
 
     // Coalesce bursts, including the final update when the queue goes idle.
-    // Never scan retained exits or copy more than the list limit plus one.
+    // Project at most the list limit plus one row. For the sampler only,
+    // copy any remaining live keys (tree-bounded), never retained exits.
     fn refresh(&mut self) -> Option<Duration> {
         let view = self.view.as_mut().filter(|v| v.dirty)?;
         let now = Instant::now();
@@ -295,7 +296,14 @@ impl Lineage {
                 processes: List::from_items(self.tree.live_processes()),
             };
             let keys = view.changed_keys(&list, self.identity_gap);
-            view.dirty = !view.hub.publish_processes(list);
+            let overflow = self
+                .tree
+                .live_keys()
+                .skip(list.processes.items().len())
+                .collect();
+            view.dirty = !view
+                .hub
+                .publish_process_view(list, overflow, self.identity_gap);
             if !view.dirty
                 && let Some(keys) = keys
             {

@@ -1,7 +1,9 @@
+use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::Path;
 
 use syte_common::{FileId, ObservedTcpState, ProcessInfo, ProcessList, TcpFlow, UdpObservation};
-use syte_sensor_linux::procfs::parse::parse_stat;
+use syte_sensor_linux::procfs::{NS_PER_TICK, parse::parse_stat};
 
 use super::*;
 use crate::test_support::{TempDir, WAIT, wait_until};
@@ -10,6 +12,11 @@ const BOOT: BootId = BootId::from_bytes([3; 16]);
 
 fn hub_with(keys: impl IntoIterator<Item = ProcessKey>, incomplete: bool) -> Arc<Hub> {
     let hub = Arc::new(Hub::new(1 << 20, 1 << 22).unwrap());
+    assert!(hub.publish_processes(process_list(keys, incomplete)));
+    hub
+}
+
+fn process_list(keys: impl IntoIterator<Item = ProcessKey>, incomplete: bool) -> ProcessList {
     let processes = keys.into_iter().map(|key| ProcessInfo {
         key,
         parent: None,
@@ -20,13 +27,48 @@ fn hub_with(keys: impl IntoIterator<Item = ProcessKey>, incomplete: bool) -> Arc
         has_tty: None,
         observed_ns: MonoTime::from_nanos(1),
     });
-    assert!(hub.publish_processes(ProcessList {
+    ProcessList {
         boot_id: BOOT,
         seeding: false,
         incomplete,
         processes: List::from_items(processes),
-    }));
-    hub
+    }
+}
+
+fn key(pid: u32) -> ProcessKey {
+    ProcessKey::new(pid, NS_PER_TICK)
+}
+
+// Synthetic proc root. Only the oldest process holds sockets, one of each kind.
+fn proc_root(count: u32) -> TempDir {
+    let tmp = TempDir::new("observe-processes");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("self/ns")).unwrap();
+    fs::write(root.join("self/ns/net"), []).unwrap();
+    fs::write(root.join("image"), []).unwrap();
+    for pid in 1..=count {
+        let dir = root.join(pid.to_string());
+        fs::create_dir_all(dir.join("fd")).unwrap();
+        symlink("../self/ns", dir.join("ns")).unwrap();
+        symlink("../image", dir.join("exe")).unwrap();
+        fs::write(dir.join("cgroup"), "0::/\n").unwrap();
+        let stat = format!("{pid} (unit) S {}1 0 1\n", "0 ".repeat(18));
+        fs::write(dir.join("stat"), stat).unwrap();
+    }
+    fs::create_dir(root.join("net")).unwrap();
+    for (name, state, inode) in [("tcp", "0A", 41), ("udp", "07", 42)] {
+        symlink(
+            format!("socket:[{inode}]"),
+            root.join(format!("1/fd/{inode}")),
+        )
+        .unwrap();
+        let header = "sl local_address rem_address st\n";
+        let ip = u32::from_ne_bytes([192, 0, 2, 1]);
+        let row = format!("0: {ip:08X}:0050 00000000:0000 {state} 0:0 00:0 0 1000 0 {inode}\n");
+        fs::write(root.join(format!("net/{name}")), format!("{header}{row}")).unwrap();
+        fs::write(root.join(format!("net/{name}6")), header).unwrap();
+    }
+    tmp
 }
 
 /// A deadline no test sample reaches.
@@ -45,19 +87,134 @@ fn the_whole_live_list_is_one_window_and_missing_reads_are_gaps() {
     let tmp = TempDir::new("observe-window");
     let keys: Vec<_> = (1..=512).map(|pid| ProcessKey::new(pid, 7)).collect();
     let observer = Observer::new(hub_with(keys, false), tmp.path().to_path_buf());
-    let (sample, next) = observer.sample(0, far()).unwrap();
+    let (sample, next) = observer.sample(None, far()).unwrap();
     assert_eq!(sample.boot_id, BOOT);
-    assert_eq!((sample.eligible, sample.offered, next), (512, 512, 0));
+    assert_eq!((sample.eligible, sample.offered, next), (512, 512, None));
     assert!(sample.processes.items().is_empty());
     assert_eq!(sample.gaps.missing, 512);
     assert_eq!(sample.gaps.limited, 0, "nothing to cut");
     assert!(sample.incomplete, "gaps");
-    let (sample, next) = observer.sample(600, far()).unwrap();
+    let (sample, next) = observer
+        .sample(Some((BOOT, ProcessKey::new(600, 7))), far())
+        .unwrap();
     assert_eq!(
         (sample.offered, next),
-        (512, 0),
+        (512, None),
         "a start past the list begins again"
     );
+}
+
+#[test]
+fn stable_keys_rotate_past_two_pages_without_changing_the_public_list() {
+    use syte_common::{Decoded, EventStamper, HostId, LineHead, Priority, ProcessRef};
+
+    use crate::alerts::HealthFlags;
+    use crate::stage::{Consumer, Observed, lineage::Lineage};
+    use crate::test_support::event;
+
+    let tmp = proc_root(1025);
+    let hub = Arc::new(Hub::new(1 << 20, 1 << 22).unwrap());
+    let lineage = Lineage::new(None).with_view(Arc::clone(&hub), BOOT);
+    let mut consumer = Observed::new(|_| {}).with_lineage(lineage);
+    let mut ids = EventStamper::new(BOOT, HostId::from_bytes([2; 16]));
+    for pid in 1..=1025 {
+        let mut e = event(Priority::High, pid);
+        e.ts_mono_ns = MonoTime::from_nanos(NS_PER_TICK + u64::from(pid));
+        e.proc = Some(ProcessRef::with_snapshot(key(pid), Arc::default()));
+        consumer.consume(ids.stamp(e).unwrap());
+    }
+    assert_eq!(consumer.health(&HealthFlags::default(), &mut ids), None);
+    let page = hub.processes().unwrap();
+    let bytes = page.line(&LineHead::new(RequestId::new(1))).unwrap();
+    let Decoded::Message(line) = ResponseLine::decode(&bytes).unwrap() else {
+        panic!("expected a process page");
+    };
+    let Response::Processes(list) = line.response else {
+        panic!("wrong type");
+    };
+    assert_eq!(list.boot_id, BOOT);
+    assert!(list.processes.is_truncated());
+    assert!(
+        list.processes
+            .items()
+            .iter()
+            .map(|p| p.key)
+            .eq((514..=1025).rev().map(key))
+    );
+
+    let (observer, thread) = Observer::start(Arc::clone(&hub), tmp.path().into()).unwrap();
+    let mut now = Instant::now();
+    let mut seen = HashSet::new();
+    for first in [1, 513, 1025] {
+        let Ticket::Wait { finished, .. } = observer.request(now) else {
+            panic!("a new sample");
+        };
+        wait_until("sample publication", || observer.finished_since(finished));
+        let sample = observer.current(false).unwrap();
+        assert_eq!(
+            (sample.boot_id, sample.eligible, sample.offered),
+            (BOOT, 1025, 512)
+        );
+        assert!(sample.incomplete && !sample.stale && fits(&sample));
+        assert_eq!(
+            sample.gaps,
+            ObservationGaps {
+                limited: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(sample.socket_gaps, ObservationGaps::default());
+        let processes = sample.processes.items();
+        assert_eq!(processes.len(), 512);
+        assert_eq!(processes[0].key, key(first));
+        let sockets = sample.sockets.items();
+        assert_eq!(sockets.len(), if first == 513 { 0 } else { 2 });
+        assert!(sockets.iter().all(|s| s.owner == key(1)));
+        seen.extend(processes.iter().map(|p| p.key));
+        assert_eq!(observer.last_success_age_s(), None);
+        assert_eq!(hub.processes().as_ref(), Some(&page));
+        now += INTERVAL;
+    }
+    assert_eq!(seen, (1..=1025).map(key).collect());
+    assert!(observer.current(true).unwrap().stale);
+
+    // The next key exits without changing any public row. Resume at the
+    // next full key in the new generation, not the old index or the head.
+    let cursor = lock(&observer.state).next;
+    assert_eq!(cursor, Some((BOOT, key(512))));
+    let overflow = (1..=513).rev().filter(|&pid| pid != 512).map(key).collect();
+    assert!(hub.publish_process_view(list, overflow, false));
+    let (next, _) = observer.sample(cursor, far()).unwrap();
+    assert_eq!(
+        (next.eligible, next.processes.items()[0].key),
+        (1024, key(513))
+    );
+    assert!(thread.shutdown(far()));
+}
+
+#[test]
+fn a_reused_pid_cannot_inherit_socket_ownership_or_a_cursor_from_another_boot() {
+    let tmp = proc_root(2);
+    let hub = hub_with([key(1), key(2)], false);
+    let observer = Observer::new(Arc::clone(&hub), tmp.path().into());
+    let other = BootId::from_bytes([4; 16]);
+    let (before, _) = observer.sample(Some((other, key(2))), far()).unwrap();
+    assert_eq!(before.processes.items()[0].key, key(1));
+    assert_eq!(before.sockets.items().len(), 2);
+    assert!(before.sockets.items().iter().all(|s| s.owner == key(1)));
+
+    let stat = format!("1 (other) S {}2 0 1\n", "0 ".repeat(18));
+    fs::write(tmp.path().join("1/stat"), stat).unwrap();
+    let (stale, _) = observer.sample(None, far()).unwrap();
+    assert!(stale.incomplete && stale.sockets.items().is_empty());
+    assert_eq!(stale.gaps.stale, 1);
+    assert_eq!(stale.processes.items().len(), 1);
+    let replacement = ProcessKey::new(1, NS_PER_TICK * 2);
+    assert!(hub.publish_processes(process_list([replacement, key(2)], false)));
+    let (after, _) = observer.sample(None, far()).unwrap();
+    assert!(!after.incomplete);
+    assert_eq!(after.sockets.items().len(), 2);
+    assert!(after.sockets.items().iter().all(|s| s.owner == replacement));
 }
 
 fn process(pid: u32, start: u64, session_id: Option<u32>) -> procfs::ProcessObservation {
@@ -217,7 +374,7 @@ fn inactive_sources_do_not_claim_empty_network_coverage() {
         udp: Some(Arc::default()),
         ..Observer::new(hub_with([], false), tmp.path().to_owned())
     };
-    let (sample, _) = observer.sample(0, far()).unwrap();
+    let (sample, _) = observer.sample(None, far()).unwrap();
     assert_eq!(sample.tcp_flows, None);
     assert_eq!(sample.udp_activity, None);
 }
@@ -450,8 +607,8 @@ fn escaped_text_cuts_the_tail_with_its_sockets_and_counts_one_limit() {
 #[test]
 fn a_real_process_is_sampled_with_its_key_and_executable() {
     let observer = Observer::new(hub_with([own_key()], false), "/proc".into());
-    let (sample, next) = observer.sample(0, far()).unwrap();
-    assert_eq!((sample.eligible, sample.offered, next), (1, 1, 0));
+    let (sample, next) = observer.sample(None, far()).unwrap();
+    assert_eq!((sample.eligible, sample.offered, next), (1, 1, None));
     let [own] = sample.processes.items() else {
         panic!("{sample:?}");
     };
@@ -466,7 +623,7 @@ fn a_real_process_is_sampled_with_its_key_and_executable() {
 #[test]
 fn a_list_flagged_incomplete_stays_incomplete_even_when_clean() {
     let observer = Observer::new(hub_with([], true), "/proc".into());
-    let (sample, _) = observer.sample(0, far()).unwrap();
+    let (sample, _) = observer.sample(None, far()).unwrap();
     assert_eq!((sample.eligible, sample.offered), (0, 0));
     assert!(sample.incomplete);
     let observer = Observer::new(
@@ -474,7 +631,7 @@ fn a_list_flagged_incomplete_stays_incomplete_even_when_clean() {
         "/proc".into(),
     );
     assert!(
-        observer.sample(0, far()).is_none(),
+        observer.sample(None, far()).is_none(),
         "no live list, no sample"
     );
 }
@@ -482,13 +639,13 @@ fn a_list_flagged_incomplete_stays_incomplete_even_when_clean() {
 #[test]
 fn cancellation_discards_the_sample_and_keeps_the_old_one_stale() {
     let observer = Observer::new(hub_with([own_key()], false), "/proc".into());
-    let (fresh, _) = observer.sample(0, far()).unwrap();
+    let (fresh, _) = observer.sample(None, far()).unwrap();
     lock(&observer.state).sample = Some(Arc::new(fresh));
     assert!(!observer.current(false).unwrap().stale);
-    assert!(observer.sample(0, Instant::now()).is_none(), "late");
+    assert!(observer.sample(None, Instant::now()).is_none(), "late");
     assert!(observer.current(true).unwrap().stale, "late");
     observer.stop.store(true, Ordering::Relaxed);
-    assert!(observer.sample(0, far()).is_none());
+    assert!(observer.sample(None, far()).is_none());
     lock(&observer.state).missed = true;
     let old = observer.current(false).unwrap();
     assert!(old.stale);
@@ -502,7 +659,7 @@ fn retained_handles_see_panics_and_worker_exit_even_with_a_recent_cached_sample(
         let mut observer = Observer::new(hub_with([], false), tmp.path().to_path_buf());
         assert!(!observer.healthy(), "no worker was started");
         observer.launched = true;
-        let (sample, _) = observer.sample(0, far()).unwrap();
+        let (sample, _) = observer.sample(None, far()).unwrap();
         lock(&observer.state).sample = Some(Arc::new(sample));
         assert!(!observer.current(false).unwrap().stale);
         assert!(observer.healthy());
@@ -520,25 +677,30 @@ fn retained_handles_see_panics_and_worker_exit_even_with_a_recent_cached_sample(
 
 #[test]
 fn only_a_complete_publication_advances_the_last_success_clock() {
-    let tmp = TempDir::new("observe-success");
+    let tmp = proc_root(1);
     let hub = hub_with([], true);
     let (observer, thread) = Observer::start(Arc::clone(&hub), tmp.path().into()).unwrap();
     assert_eq!(observer.last_success_age_s(), None);
     let mut now = Instant::now();
     let mut success = None;
-    for incomplete in [true, false, true] {
-        assert!(hub.publish_processes(ProcessList {
-            boot_id: BOOT,
-            seeding: false,
-            incomplete,
-            processes: List::new(),
-        }));
+    for (keys, incomplete, gap) in [
+        (None, true, false),
+        (None, false, false),
+        (Some(key(1)), false, true),
+        (Some(key(1)), false, false),
+        (Some(key(1)), true, false),
+        (None, false, false),
+    ] {
+        assert!(hub.publish_process_view(process_list(keys, incomplete), Vec::new(), gap));
         let Ticket::Wait { finished, .. } = observer.request(now) else {
             panic!("a new sample");
         };
         wait_until("sample publication", || observer.finished_since(finished));
-        assert_eq!(observer.current(false).unwrap().incomplete, incomplete);
-        if !incomplete {
+        let sample = observer.current(false).unwrap();
+        assert_eq!(sample.incomplete, incomplete || gap);
+        assert_eq!(sample.processes.items().len(), usize::from(keys.is_some()));
+        if !sample.incomplete && keys.is_some() {
+            assert_eq!(sample.sockets.items().len(), 2);
             success = lock(&observer.state).last_success;
             assert!(success.is_some());
         }
@@ -603,7 +765,7 @@ fn a_stalled_sample_is_not_waited_for_past_its_deadline_and_never_published() {
     let hub = hub_with([ProcessKey::new(4242, 7)], false);
     let (observer, thread) = Observer::start(hub, tmp.path().to_path_buf()).unwrap();
     let source = Observer::new(hub_with([own_key()], false), "/proc".into());
-    let (old, _) = source.sample(0, far()).unwrap();
+    let (old, _) = source.sample(None, far()).unwrap();
     lock(&observer.state).sample = Some(Arc::new(old.clone()));
 
     let asked = Instant::now();
