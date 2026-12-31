@@ -1,0 +1,562 @@
+//! Audit-only detection on the opt-in **live** stream. Never feed this from
+//! network.list, retained history, a holder sample, a scan or alert replay.
+//! One consumer per run. Drop queued inputs and call [`NetworkDetector::clear`]
+//! on publication, pause or loss of scope. The caller gates UDP, DNS and
+//! accounting separately. No I/O, clocks, name resolution or actions here.
+
+mod evidence;
+#[cfg(test)]
+mod tests;
+mod windows;
+
+use std::hash::{BuildHasher, RandomState};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use syte_common::{
+    BootId, ByteSource, Direction, DnsEvidence, Event, EventId, EventKind, EventPayload, MonoTime,
+    NetActor, NetPhase, NetworkFact, ProcessKey, Protocol, SocketKey, WallTime,
+};
+
+pub use evidence::{
+    ActiveIndicator, Citation, IndicatorValue, ListEvidence, NetworkEvidence, NetworkFinding,
+    Signal,
+};
+use windows::{Baseline, Counters, Distinct, Period, Table, Volumes};
+
+const SECOND: u64 = 1_000_000_000;
+const MINUTE: u64 = 60 * SECOND;
+const HISTORY: u64 = 30 * MINUTE;
+
+/// Cumulative losses across clears. None of these count an agent queue drop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetworkLosses {
+    /// Invalid fact, DNS evidence or supplied indicator.
+    pub invalid: u64,
+    /// Old, duplicate or out-of-order evidence not used.
+    pub stale: u64,
+    /// State removed before its normal expiry, including duplicate guards.
+    pub evicted: u64,
+    /// Saturated destination or service sets; absence no longer proves novelty.
+    pub saturated: u64,
+    /// Discontinuous counters or unrepresentable sums, never interpreted as a transfer.
+    pub accounting: u64,
+    /// Findings refused by a per-minute output budget.
+    pub refused: u64,
+}
+
+fn bump(count: &mut u64) {
+    *count = count.saturating_add(1);
+}
+
+#[derive(Default)]
+struct Actor {
+    // Fresh on admission and on every image change. Losing an actor cannot
+    // reattach its old windows to a new entry, even with the same process key.
+    epoch: u64,
+    barrier: u64,
+    exited: bool,
+    exec: Option<Citation>,
+    file: Option<Citation>,
+    auth: Option<Citation>,
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct Subject {
+    epoch: u64,
+    netns: u64,
+}
+
+type Route = (Subject, bool, SocketAddr);
+
+#[derive(Default)]
+struct State {
+    clock: u64,
+    last_event: Option<EventId>,
+    epoch: u64,
+    hash: RandomState,
+    seen: Table<u64, bool, 4096>,
+    actors: Table<ProcessKey, Actor, 1024>,
+    services: Table<(Subject, NetPhase), Baseline, 1024>,
+    periods: Table<Route, Period, 2048>,
+    failures: Table<Route, Distinct<5>, 1024>,
+    counters: Table<SocketKey, Counters, 2048>,
+    volumes: Table<(Route, ByteSource), Volumes, 1024>,
+    labels: Table<(Subject, SocketAddr, u64), Distinct<10>, 256>,
+    budgets: [(u64, usize); 3],
+}
+
+/// Bounded, run-local state. Each call returns at most six findings. A
+/// finding contains no question, payload, command line, account or path.
+pub struct NetworkDetector {
+    boot: BootId,
+    scope: Arc<AtomicU64>,
+    state: State,
+    losses: NetworkLosses,
+}
+
+impl NetworkDetector {
+    /// Construct only for enabled detection, with the agent's event boot id.
+    pub fn new(boot: BootId) -> Self {
+        Self {
+            boot,
+            scope: Arc::default(),
+            state: State::default(),
+            losses: NetworkLosses::default(),
+        }
+    }
+
+    /// Forget all evidence and invalidate even outstanding findings.
+    pub fn clear(&mut self) {
+        self.scope = Arc::default();
+        self.state = State::default();
+    }
+
+    /// Measured loss, not proof that the input was complete.
+    pub fn losses(&self) -> NetworkLosses {
+        self.losses
+    }
+
+    // The alert consumer may be on another thread. Publish only a watermark,
+    // not a lock on the detector or a copy of its state.
+    fn advance(&mut self, at: u64) {
+        if at > self.state.clock {
+            self.state.clock = at;
+            self.scope.store(at, Ordering::Release);
+        }
+    }
+
+    /// Advance the boot clock when idle. Each table also checks age on use.
+    pub fn expire(&mut self, now: MonoTime) {
+        self.advance(now.as_nanos());
+        let state = &mut self.state;
+        let now = state.clock;
+        state.seen.expire(now, MINUTE);
+        state.actors.expire(now, HISTORY);
+        state.services.expire(now, HISTORY);
+        state.periods.expire(now, HISTORY);
+        state.failures.expire(now, HISTORY);
+        state.counters.expire(now, HISTORY);
+        state.volumes.expire(now, HISTORY);
+        state.labels.expire(now, MINUTE);
+    }
+
+    // Independent inputs may arrive out of order. Do not move expiry back,
+    // or retain identifiers (in particular DNS names) to reject duplicates.
+    fn fresh(&mut self, at: u64, fingerprint: u64) -> bool {
+        self.advance(at);
+        let state = &mut self.state;
+        if state.clock - at >= MINUTE
+            || std::mem::replace(
+                state
+                    .seen
+                    .slot(fingerprint, state.clock, MINUTE, &mut self.losses),
+                true,
+            )
+        {
+            bump(&mut self.losses.stale);
+            return false;
+        }
+        true
+    }
+
+    fn actor(&mut self, key: ProcessKey, replace: bool) -> Option<&mut Actor> {
+        let state = &mut self.state;
+        let actor = state
+            .actors
+            .slot(key, state.clock, HISTORY, &mut self.losses);
+        if actor.epoch == 0 || replace {
+            state.epoch = state.epoch.checked_add(1)?;
+            *actor = Actor {
+                epoch: state.epoch,
+                ..Actor::default()
+            };
+        }
+        Some(actor)
+    }
+
+    /// Observe once, in stamping order. These events add context, never a
+    /// second network operation. A login event identifies its reporting
+    /// process only; no association by username, IP or presumed session.
+    pub fn observe_event(&mut self, event: &Event) {
+        let Some(key) = event.proc.as_ref().map(|p| p.key) else {
+            return;
+        };
+        let at = event.ts_mono_ns.as_nanos();
+        let barrier = matches!(
+            event.kind(),
+            EventKind::ProcessExec | EventKind::ProcessExit
+        );
+        let mut citation = Citation {
+            key: event.key(),
+            at: event.ts_mono_ns,
+            kind: event.kind(),
+            file: None,
+            outcome: None,
+        };
+        match &event.payload {
+            EventPayload::ProcessExec(_) => {
+                citation.file = event
+                    .proc
+                    .as_ref()
+                    .and_then(|p| p.snapshot.as_ref()?.exe_id);
+            }
+            EventPayload::ProcessExit(_) => {}
+            EventPayload::FileSensitiveRead(read) => citation.file = read.id,
+            EventPayload::FileWriteClose(write) => citation.file = write.id,
+            EventPayload::AuthLogin(auth)
+            | EventPayload::AuthSu(auth)
+            | EventPayload::AuthSudo(auth) => {
+                citation.outcome = Some(auth.outcome);
+            }
+            _ => return,
+        }
+        if event.boot_id != self.boot || key.pid() == 0 || key.start_ns() > at || at == 0 {
+            bump(&mut self.losses.invalid);
+            return;
+        }
+        if self
+            .state
+            .last_event
+            .is_some_and(|last| last >= event.event_id)
+        {
+            bump(&mut self.losses.stale);
+            return;
+        }
+        self.state.last_event = Some(event.event_id);
+        self.advance(at);
+        let old = self.state.clock - at >= MINUTE;
+        let Some(actor) = self.actor(key, false) else {
+            return;
+        };
+        if actor.exited || actor.barrier > at || (!barrier && (old || actor.barrier == at)) {
+            bump(&mut self.losses.stale);
+            return;
+        }
+        if barrier {
+            let Some(actor) = self.actor(key, true) else {
+                return;
+            };
+            actor.barrier = at;
+            actor.exited = event.kind() == EventKind::ProcessExit;
+            if !actor.exited && !old && citation.file.is_some() {
+                actor.exec = Some(citation);
+            }
+        } else if citation.outcome.is_some() {
+            actor.auth = Some(citation);
+        } else if citation.file.is_some() {
+            actor.file = Some(citation);
+        }
+    }
+
+    fn subject(
+        &mut self,
+        process: ProcessKey,
+        netns: u64,
+        at: u64,
+        evidence: &mut NetworkEvidence,
+    ) -> Option<Subject> {
+        let actor = self.actor(process, false)?;
+        if actor.exited || actor.barrier >= at {
+            if actor.exited && at >= actor.barrier {
+                // Preserve an independent indicator match, not the conflicting attribution.
+                evidence.process = None;
+                evidence.actor = NetActor::Unknown;
+            }
+            bump(&mut self.losses.stale);
+            return None;
+        }
+        if evidence.actor == NetActor::Caller {
+            evidence.citations = [actor.exec, actor.file, actor.auth]
+                .into_iter()
+                .flatten()
+                .filter(|c| c.at.as_nanos() < at && at - c.at.as_nanos() < MINUTE)
+                .collect();
+            evidence.citations.sort_unstable_by_key(|c| c.at);
+        }
+        Some(Subject {
+            epoch: actor.epoch,
+            netns,
+        })
+    }
+
+    /// Observe a validated live socket operation without an indicator.
+    pub fn observe(&mut self, fact: &NetworkFact) -> Vec<NetworkFinding> {
+        self.observe_with(fact, fact.wall, None)
+    }
+
+    /// Observe **instead of** `observe` when checking the peer at `wall`.
+    /// An absent or invalid indicator never suppresses another rule.
+    pub fn observe_with(
+        &mut self,
+        fact: &NetworkFact,
+        wall: WallTime,
+        hit: Option<ActiveIndicator<'_>>,
+    ) -> Vec<NetworkFinding> {
+        if !fact.valid() {
+            bump(&mut self.losses.invalid);
+            return Vec::new();
+        }
+        let at = fact.at.as_nanos();
+        let fingerprint = self.state.hash.hash_one((
+            fact.at,
+            fact.socket,
+            fact.phase,
+            &fact.connection,
+            fact.process,
+        ));
+        if !self.fresh(at, fingerprint) {
+            return Vec::new();
+        }
+        let mut ev = NetworkEvidence::socket(self.boot, fact);
+        let subject = match (fact.process, fact.socket) {
+            (Some(key), Some(socket)) => {
+                let linked = if fact.actor == NetActor::Originator {
+                    fact.started.unwrap_or(fact.at)
+                } else {
+                    fact.at
+                };
+                self.subject(key, socket.netns, linked.as_nanos(), &mut ev)
+            }
+            _ => None,
+        };
+        let mut out = Vec::new();
+        if let Some(hit) = hit {
+            if let Some(list) = hit.for_peer(fact, wall) {
+                self.push(&mut out, &ev, Signal::ListedPeer(list));
+            } else {
+                bump(&mut self.losses.invalid);
+            }
+        }
+        if let Some(subject) = subject {
+            self.activity(fact, subject, &ev, &mut out);
+        }
+        if fact.traffic.is_some() {
+            self.transfers(fact, subject, &ev, &mut out);
+        }
+        out
+    }
+
+    fn activity(
+        &mut self,
+        fact: &NetworkFact,
+        subject: Subject,
+        ev: &NetworkEvidence,
+        out: &mut Vec<NetworkFinding>,
+    ) {
+        use NetPhase::*;
+        let at = fact.at.as_nanos();
+        let connection = &fact.connection;
+        let udp = connection.protocol == Protocol::Udp;
+        let remote = connection.remote.map(canonical);
+        let now = self.state.clock;
+        if fact.phase == Failed && connection.direction == Some(Direction::Outbound) {
+            if let (Some(peer), Some(socket)) = (remote, fact.socket)
+                && (fact.actor == NetActor::Caller || fact.started.is_some())
+                && !peer.ip().is_loopback()
+            {
+                let group =
+                    self.state
+                        .failures
+                        .slot((subject, udp, peer), now, HISTORY, &mut self.losses);
+                if let Some(start) = group.add(at, socket.lifetime) {
+                    self.push(out, ev, Signal::Failures { start });
+                }
+            }
+            return;
+        }
+        if fact.actor != NetActor::Caller {
+            return;
+        }
+        let endpoint = match fact.phase {
+            Listen | Accept => connection.local.map(canonical),
+            Attempt | UdpSend => remote,
+            _ => None,
+        };
+        let Some(endpoint) = endpoint else { return };
+        let local = endpoint.ip().is_loopback() || remote.is_some_and(|p| p.ip().is_loopback());
+        let outbound = matches!(fact.phase, Attempt | UdpSend);
+        let baseline =
+            self.state
+                .services
+                .slot((subject, fact.phase), now, HISTORY, &mut self.losses);
+        let (changed, new_peer) = baseline.observe(at, endpoint, outbound, local, &mut self.losses);
+        if let Some((start, count)) = changed {
+            let signal = match fact.phase {
+                Listen => Signal::Listener { start, count },
+                Accept => Signal::Inbound { start, count },
+                _ => Signal::Service { start, count },
+            };
+            self.push(out, ev, signal);
+        }
+        if new_peer {
+            self.push(out, ev, Signal::FirstPeer);
+            if ev
+                .citations
+                .iter()
+                .any(|c| c.kind == EventKind::FileSensitiveRead)
+            {
+                self.push(out, ev, Signal::AfterRead);
+            }
+        }
+        if outbound && !local && !matches!(endpoint.port(), 53 | 123 | 5353) {
+            let group =
+                self.state
+                    .periods
+                    .slot((subject, udp, endpoint), now, HISTORY, &mut self.losses);
+            if let Some(signal) = group.add(at) {
+                self.push(out, ev, signal);
+            }
+        }
+    }
+
+    fn transfers(
+        &mut self,
+        fact: &NetworkFact,
+        subject: Option<Subject>,
+        ev: &NetworkEvidence,
+        out: &mut Vec<NetworkFinding>,
+    ) {
+        let (Some(socket), Some(peer), Some(traffic)) =
+            (fact.socket, fact.connection.remote, fact.traffic)
+        else {
+            return;
+        };
+        let now = self.state.clock;
+        let at = fact.at.as_nanos();
+        let mut evidence = ev.clone();
+        let (scope, bytes) = match traffic.source {
+            ByteSource::Syscall => {
+                let Some(scope) = subject else { return };
+                (scope, [traffic.sent, traffic.received])
+            }
+            ByteSource::SocketCounter => {
+                // A UDP socket can exchange data with several peers between
+                // two samples. Only operation deltas identify its peer.
+                if fact.connection.protocol == Protocol::Udp {
+                    bump(&mut self.losses.accounting);
+                    return;
+                }
+                // Deltas can span owners. Aggregate by namespace and peer only.
+                evidence.actor = NetActor::Unknown;
+                evidence.process = None;
+                evidence.citations.clear();
+                let base = self
+                    .state
+                    .counters
+                    .slot(socket, now, HISTORY, &mut self.losses);
+                let delta = base.delta(at, &fact.connection, traffic, &mut self.losses);
+                (
+                    Subject {
+                        epoch: 0,
+                        netns: socket.netns,
+                    },
+                    delta,
+                )
+            }
+        };
+        if !bytes.iter().flatten().any(|n| *n > 0) {
+            return;
+        }
+        let route = (
+            scope,
+            fact.connection.protocol == Protocol::Udp,
+            canonical(peer),
+        );
+        let group =
+            self.state
+                .volumes
+                .slot((route, traffic.source), now, HISTORY, &mut self.losses);
+        let signals = group.add(at, bytes, traffic.source, &mut self.losses);
+        for signal in signals.into_iter().flatten() {
+            self.push(out, &evidence, signal);
+        }
+    }
+
+    /// Only validated questions count. Answers are not queries or visits.
+    /// `now` and `wall` are the lookup clocks, not inferred reply times.
+    pub fn observe_dns(
+        &mut self,
+        dns: &DnsEvidence,
+        now: MonoTime,
+        wall: WallTime,
+        hit: Option<ActiveIndicator<'_>>,
+    ) -> Vec<NetworkFinding> {
+        if !dns.valid_at(now) {
+            bump(&mut self.losses.invalid);
+            return Vec::new();
+        }
+        if dns.answer.is_some() {
+            return Vec::new();
+        }
+        self.advance(now.as_nanos());
+        let at = dns.at.as_nanos();
+        let fingerprint = self.state.hash.hash_one((
+            dns.at,
+            dns.local,
+            dns.remote,
+            dns.netns,
+            dns.qtype,
+            &dns.question,
+        ));
+        if !self.fresh(at, fingerprint) {
+            return Vec::new();
+        }
+        let mut ev = NetworkEvidence::question(self.boot, dns, wall);
+        let subject = match (dns.requester, dns.netns) {
+            (Some(key), Some(ns)) => self.subject(key, ns, at, &mut ev),
+            _ => None,
+        };
+        let mut out = Vec::new();
+        if let Some(hit) = hit {
+            if let Some(list) = hit.for_question(dns, wall) {
+                self.push(&mut out, &ev, Signal::ListedDomain(list));
+            } else {
+                bump(&mut self.losses.invalid);
+            }
+        }
+        if let Some(subject) = subject
+            && let Some((label, parent)) = windows::unusual_label(dns, &self.state.hash)
+        {
+            let group = self.state.labels.slot(
+                (subject, dns.remote, parent),
+                self.state.clock,
+                MINUTE,
+                &mut self.losses,
+            );
+            if let Some(start) = group.add(at, label) {
+                self.push(&mut out, &ev, Signal::DnsBurst { start });
+            }
+        }
+        out
+    }
+
+    // Independent caps: a browser's first destinations cannot starve a
+    // trusted list match or exhaust the shared alert dedupe table.
+    fn push(&mut self, out: &mut Vec<NetworkFinding>, ev: &NetworkEvidence, signal: Signal) {
+        let class = match signal {
+            Signal::ListedPeer(_) | Signal::ListedDomain(_) => 0,
+            Signal::FirstPeer | Signal::Periodic { .. } => 1,
+            _ => 2,
+        };
+        let (start, count) = &mut self.state.budgets[class];
+        if *start == 0 || self.state.clock - *start >= MINUTE {
+            *start = self.state.clock;
+            *count = 0;
+        }
+        if *count >= 64 {
+            bump(&mut self.losses.refused);
+            return;
+        }
+        *count += 1;
+        out.push(NetworkFinding::new(&self.scope, ev.clone(), signal));
+    }
+}
+
+pub(crate) fn canonical(peer: SocketAddr) -> SocketAddr {
+    match peer.ip().to_canonical() {
+        IpAddr::V4(v4) => SocketAddr::new(v4.into(), peer.port()),
+        IpAddr::V6(_) => peer,
+    }
+}

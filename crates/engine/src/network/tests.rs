@@ -1,0 +1,784 @@
+use std::net::Ipv4Addr;
+
+use syte_common::{
+    Argv, AuthEvent, AuthService, Connection, EventKey, Exec, Exit, FileId, HostId, NameText,
+    Outcome, PathText, ProcessRef, ProcessSnapshot, SensitiveRead, Severity, Traffic,
+};
+
+use super::*;
+use crate::alert::{AlertOutcome, Alerter};
+use crate::allowlist::{Allowlist, Entry, EntryId};
+use crate::ioc::{IocSetBuilder, parse_list};
+use crate::rules::Source;
+
+const BOOT: BootId = BootId::from_bytes([1; 16]);
+const KEY: ProcessKey = ProcessKey::new(100, 1);
+const WALL: WallTime = WallTime::from_unix_nanos(100);
+const MIB: u64 = 1024 * 1024;
+
+fn at(seconds: u64) -> MonoTime {
+    MonoTime::from_nanos(seconds * SECOND)
+}
+
+fn fact(second: u64, phase: NetPhase) -> NetworkFact {
+    let listen = phase == NetPhase::Listen;
+    let inbound = matches!(phase, NetPhase::Accept | NetPhase::UdpReceive);
+    let protocol = if matches!(phase, NetPhase::UdpSend | NetPhase::UdpReceive) {
+        Protocol::Udp
+    } else {
+        Protocol::Tcp
+    };
+    NetworkFact {
+        at: at(second),
+        wall: WALL,
+        phase,
+        socket: Some(SocketKey {
+            netns: 7,
+            lifetime: second,
+        }),
+        connection: Connection {
+            protocol,
+            direction: (!listen).then_some(if inbound {
+                Direction::Inbound
+            } else {
+                Direction::Outbound
+            }),
+            local: Some("192.0.2.1:8080".parse().unwrap()),
+            remote: (!listen).then(|| "198.51.100.4:443".parse().unwrap()),
+        },
+        process: Some(KEY),
+        actor: NetActor::Caller,
+        cgroup: None,
+        ifindex: None,
+        started: None,
+        errno: None,
+        traffic: None,
+    }
+}
+
+fn dns(second: u64, name: &str) -> DnsEvidence {
+    DnsEvidence {
+        at: at(second),
+        local: "[2001:db8::1]:40000".parse().unwrap(),
+        remote: "[2001:db8::2]:53".parse().unwrap(),
+        netns: Some(7),
+        question: NameText::from(name),
+        qtype: 1,
+        answer: None,
+        ttl_s: None,
+        expires: None,
+        requester: Some(KEY),
+    }
+}
+
+fn hit(value: IndicatorValue<'_>) -> ActiveIndicator<'_> {
+    ActiveIndicator {
+        list: "local-demo",
+        source: Source::Local,
+        value,
+        generation: 8,
+        published: WallTime::from_unix_nanos(99),
+        expires: WallTime::from_unix_nanos(101),
+    }
+}
+
+fn ip() -> ActiveIndicator<'static> {
+    let mut builder = IocSetBuilder::new();
+    builder.add(parse_list(Source::Local, "demo.ioc.txt", b"#ioc-list 1\n#type: ip\n#id: local-demo\n#source: in-house\n#license: MIT OR Apache-2.0\n198.51.100.0/24 Example\n"));
+    let set = builder.finish().into_set();
+    let matched = set.lookup_ip("198.51.100.4".parse().unwrap()).unwrap();
+    hit(IndicatorValue::Ip(matched.network()))
+}
+
+fn event(second: u64, payload: EventPayload) -> Event {
+    Event {
+        event_id: EventId::new(second),
+        boot_id: BOOT,
+        host_id: HostId::from_bytes([2; 16]),
+        ts_mono_ns: at(second),
+        ts_wall: WALL,
+        proc: Some(ProcessRef::new(KEY)),
+        payload,
+    }
+}
+
+fn exec(second: u64) -> Event {
+    let mut e = event(
+        second,
+        EventPayload::ProcessExec(Exec {
+            argv: Argv::from_args(["example"]),
+            requested_path: None,
+            cwd: None,
+            env: None,
+            stdio: None,
+            fileless: None,
+            caps: None,
+        }),
+    );
+    e.proc = Some(ProcessRef::with_snapshot(
+        KEY,
+        Arc::new(ProcessSnapshot {
+            exe_id: Some(FileId::new(1, 2)),
+            ..ProcessSnapshot::default()
+        }),
+    ));
+    e
+}
+
+fn read(second: u64) -> Event {
+    event(
+        second,
+        EventPayload::FileSensitiveRead(SensitiveRead {
+            path: PathText::from("/srv/example/document"),
+            id: Some(FileId::new(3, 4)),
+            target: None,
+        }),
+    )
+}
+
+fn rules(findings: &[NetworkFinding]) -> Vec<&'static str> {
+    findings.iter().map(NetworkFinding::rule_id).collect()
+}
+
+#[test]
+fn attempts_and_udp_sends_are_not_visits_or_alerts() {
+    let mut detector = NetworkDetector::new(BOOT);
+    let mut alerter = Alerter::new();
+    for (i, phase) in [(1, NetPhase::Attempt), (2, NetPhase::UdpSend)] {
+        let input = fact(i, phase);
+        let findings = detector.observe(&input);
+        assert_eq!(rules(&findings), ["network:first-peer"]);
+        let first = findings.into_iter().next().unwrap();
+        assert_eq!(first.severity(), Severity::Info);
+        assert_eq!(first.evidence().phase, Some(phase));
+        assert!(alerter.network(first, input.at, WALL).is_none());
+        assert!(detector.observe(&input).is_empty());
+        let mut again = fact(i + 1, phase);
+        again.connection.remote = Some("[::ffff:198.51.100.4]:80".parse().unwrap());
+        again.connection.local = None;
+        assert!(detector.observe(&again).is_empty());
+    }
+    assert!(alerter.is_empty());
+    for phase in [NetPhase::Closed, NetPhase::Established, NetPhase::Failed] {
+        let mut input = fact(5, phase);
+        input.actor = NetActor::Originator;
+        input.started = Some(at(1));
+        assert!(input.valid());
+        assert!(detector.observe(&input).is_empty());
+    }
+    let mut no_socket = fact(6, NetPhase::Attempt);
+    no_socket.socket = None;
+    assert!(detector.observe(&no_socket).is_empty());
+    let mut unknown = fact(7, NetPhase::Attempt);
+    unknown.process = None;
+    unknown.actor = NetActor::Unknown;
+    assert!(detector.observe(&unknown).is_empty());
+    unknown.actor = NetActor::Caller;
+    assert!(detector.observe(&unknown).is_empty());
+    assert_eq!(detector.losses().invalid, 1);
+}
+
+#[test]
+fn only_an_actual_service_change_after_learning_is_reported() {
+    for (phase, id) in [
+        (NetPhase::Listen, "network:listener-change"),
+        (NetPhase::Accept, "network:inbound-change"),
+        (NetPhase::Attempt, "network:service-change"),
+    ] {
+        let mut d = NetworkDetector::new(BOOT);
+        for t in [1, 4, 27, 60, 80] {
+            let hits = d.observe(&fact(t, phase));
+            assert!(hits.iter().all(|f| f.severity() == Severity::Info));
+        }
+        let changed = |t| {
+            let mut f = fact(t, phase);
+            if phase == NetPhase::Attempt {
+                f.connection.remote.as_mut().unwrap().set_port(8888);
+            } else {
+                f.connection.local.as_mut().unwrap().set_port(8888);
+            }
+            f
+        };
+        let mut other = changed(81);
+        other.socket.as_mut().unwrap().netns += 1;
+        assert!(!rules(&d.observe(&other)).contains(&id));
+        let mut reused = changed(82);
+        reused.process = Some(ProcessKey::new(KEY.pid(), 10));
+        assert!(!rules(&d.observe(&reused)).contains(&id));
+        assert_eq!(rules(&d.observe(&changed(83))), [id]);
+        assert!(d.observe(&changed(84)).is_empty());
+        d.observe_event(&exec(85));
+        assert!(!rules(&d.observe(&changed(86))).contains(&id));
+    }
+}
+
+#[test]
+fn regular_polling_is_transient_and_jitter_does_not_trigger() {
+    let mut d = NetworkDetector::new(BOOT);
+    let mut findings = Vec::new();
+    for t in [1, 21, 40, 61, 81, 101, 121, 141] {
+        findings.extend(d.observe(&fact(t, NetPhase::Attempt)));
+    }
+    assert_eq!(rules(&findings), ["network:first-peer", "network:periodic"]);
+    let periodic = findings.pop().unwrap();
+    assert_eq!(
+        periodic.signal(),
+        &Signal::Periodic {
+            start: at(1),
+            interval_ns: 20 * SECOND
+        }
+    );
+    assert!(Alerter::new().network(periodic, at(142), WALL).is_none());
+    for t in [142, 160, 201, 230, 243, 267, 315, 319, 331] {
+        assert!(d.observe(&fact(t, NetPhase::Attempt)).is_empty());
+    }
+    for t in 1..=30 {
+        let mut f = fact(400 + 30 * t, NetPhase::UdpSend);
+        f.connection.remote.as_mut().unwrap().set_port(53);
+        assert!(!rules(&d.observe(&f)).contains(&"network:periodic"));
+    }
+}
+
+#[test]
+fn five_explicit_failed_lifetimes_not_duplicates_or_cross_namespace() {
+    let mut d = NetworkDetector::new(BOOT);
+    let failed = |t| {
+        let mut f = fact(t, NetPhase::Failed);
+        f.actor = NetActor::Originator;
+        f.started = Some(at(t - 1));
+        f.errno = Some(111);
+        f
+    };
+    for t in 2..=5 {
+        assert!(d.observe(&failed(t)).is_empty());
+    }
+    let mut other = failed(6);
+    other.socket.as_mut().unwrap().netns = 8;
+    assert!(d.observe(&other).is_empty());
+    let mut repeat = failed(7);
+    repeat.socket = failed(2).socket;
+    assert!(d.observe(&repeat).is_empty());
+    let finding = d.observe(&failed(8)).pop().unwrap();
+    assert_eq!(finding.signal(), &Signal::Failures { start: at(2) });
+    assert_eq!(finding.evidence().errno, Some(111));
+    let AlertOutcome::Raise(raise) = Alerter::new().network(finding, at(9), WALL).unwrap() else {
+        panic!()
+    };
+    assert!(raise.event.proc.is_none());
+    assert!(d.observe(&failed(9)).is_empty());
+    for t in [70, 71, 72, 73, 130] {
+        assert!(d.observe(&failed(t)).is_empty());
+    }
+}
+
+#[test]
+fn correlations_need_real_stamped_caller_evidence_in_time_order() {
+    let mut d = NetworkDetector::new(BOOT);
+    let auth = event(
+        3,
+        EventPayload::AuthLogin(AuthEvent {
+            service: AuthService::Login,
+            outcome: Outcome::Failure,
+            user: None,
+            target_user: None,
+            source: None,
+            session: None,
+            tty: None,
+        }),
+    );
+    let events = [exec(1), read(2), auth];
+    for e in &events {
+        d.observe_event(e);
+    }
+    d.observe_event(&events[1]);
+    let mut findings = d.observe(&fact(4, NetPhase::Attempt));
+    assert_eq!(
+        rules(&findings),
+        ["network:first-peer", "network:after-read"]
+    );
+    let finding = findings.pop().unwrap();
+    let citations = &finding.evidence().citations;
+    assert_eq!(citations[0].file, Some(FileId::new(1, 2)));
+    assert_eq!(citations[1].file, Some(FileId::new(3, 4)));
+    assert_eq!(citations[2].outcome, Some(Outcome::Failure));
+    let AlertOutcome::Raise(raise) = Alerter::new().network(finding, at(5), WALL).unwrap() else {
+        panic!()
+    };
+    let EventPayload::AlertRaise(alert) = &raise.event.payload else {
+        panic!()
+    };
+    assert_eq!(
+        alert.evidence.events.items(),
+        &events.each_ref().map(Event::key)
+    );
+    assert_eq!(alert.evidence.processes.items()[0].key, KEY);
+    assert!(alert.evidence.user.is_none());
+    assert!(alert.evidence.login_ip.is_none());
+    assert!(alert.evidence.files.items().is_empty());
+    d.observe_event(&exec(6));
+    let mut wrong = read(7);
+    wrong.boot_id = BootId::from_bytes([3; 16]);
+    d.observe_event(&wrong);
+    let mut other = read(8);
+    other.proc = Some(ProcessRef::new(ProcessKey::new(KEY.pid(), 2)));
+    d.observe_event(&other);
+    d.observe_event(&read(10));
+    let findings = d.observe(&fact(9, NetPhase::Attempt));
+    assert_eq!(rules(&findings), ["network:first-peer"]);
+    assert_eq!(findings[0].evidence().citations.len(), 1);
+    assert_eq!(
+        rules(&d.observe(&fact(70, NetPhase::UdpSend))),
+        ["network:first-peer"]
+    );
+    d.observe_event(&event(71, EventPayload::ProcessExit(Exit::default())));
+    assert!(d.observe(&fact(72, NetPhase::Attempt)).is_empty());
+    let listed = d.observe_with(&fact(73, NetPhase::Attempt), WALL, Some(ip()));
+    assert_eq!(rules(&listed), ["network:listed-peer"]);
+    assert_eq!(listed[0].evidence().actor, NetActor::Unknown);
+    assert!(listed[0].evidence().process.is_none());
+    d.clear();
+    d.observe_event(&exec(74));
+    let mut ambiguous = read(75);
+    ambiguous.ts_mono_ns = at(74);
+    d.observe_event(&ambiguous);
+    assert_eq!(
+        rules(&d.observe(&fact(76, NetPhase::Attempt))),
+        ["network:first-peer"]
+    );
+}
+
+fn transfer(t: u64, source: ByteSource, sent: Option<u64>, received: Option<u64>) -> NetworkFact {
+    let mut f = fact(t, NetPhase::Transfer);
+    f.socket.as_mut().unwrap().lifetime = 1;
+    f.traffic = Some(Traffic {
+        source,
+        sent,
+        received,
+        sent_packets: None,
+        received_packets: None,
+    });
+    if source == ByteSource::SocketCounter {
+        f.actor = NetActor::Originator;
+    }
+    assert!(f.valid());
+    f
+}
+
+#[test]
+fn aggregate_upload_and_download_require_separate_measured_baselines() {
+    let mut d = NetworkDetector::new(BOOT);
+    for t in [1, 61, 121, 181] {
+        assert!(
+            d.observe(&transfer(t, ByteSource::Syscall, Some(MIB), Some(2 * MIB)))
+                .is_empty()
+        );
+    }
+    assert!(
+        d.observe(&transfer(241, ByteSource::Syscall, Some(32 * MIB), None))
+            .is_empty()
+    );
+    let mut other = transfer(242, ByteSource::Syscall, Some(512 * MIB), None);
+    other.process = Some(ProcessKey::new(KEY.pid(), 2));
+    assert!(d.observe(&other).is_empty());
+    let more = transfer(243, ByteSource::Syscall, Some(32 * MIB), Some(64 * MIB));
+    let findings = d.observe(&more);
+    assert_eq!(rules(&findings), ["network:upload", "network:download"]);
+    assert_eq!(
+        findings[0].signal(),
+        &Signal::Transfer {
+            start: at(241),
+            source: ByteSource::Syscall,
+            upload: true,
+            bytes: 64 * MIB,
+            peak: MIB
+        }
+    );
+    assert_eq!(findings[1].evidence().process, Some(KEY));
+    assert!(d.observe(&more).is_empty());
+    assert!(
+        d.observe(&transfer(244, ByteSource::Syscall, Some(66 * MIB), None))
+            .is_empty()
+    );
+    assert!(
+        d.observe(&transfer(301, ByteSource::Syscall, Some(120 * MIB), None))
+            .is_empty()
+    );
+    assert!(
+        d.observe(&transfer(601, ByteSource::Syscall, Some(4096 * MIB), None))
+            .is_empty()
+    );
+}
+
+#[test]
+fn socket_deltas_never_attribute_totals_to_the_originator() {
+    let mut d = NetworkDetector::new(BOOT);
+    for (i, t) in [1, 2, 62, 122, 182].into_iter().enumerate() {
+        let sample = transfer(
+            t,
+            ByteSource::SocketCounter,
+            Some((8192 + i as u64) * MIB),
+            None,
+        );
+        assert!(d.observe(&sample).is_empty());
+    }
+    assert!(
+        d.observe(&transfer(240, ByteSource::Syscall, Some(512 * MIB), None))
+            .is_empty()
+    );
+    let sample = transfer(242, ByteSource::SocketCounter, Some(8300 * MIB), None);
+    let finding = d.observe(&sample).pop().unwrap();
+    assert_eq!(
+        finding.signal(),
+        &Signal::Transfer {
+            start: at(242),
+            source: ByteSource::SocketCounter,
+            upload: true,
+            bytes: 104 * MIB,
+            peak: MIB
+        }
+    );
+    assert_eq!(finding.evidence().actor, NetActor::Unknown);
+    assert!(finding.evidence().process.is_none());
+    assert!(finding.evidence().citations.is_empty());
+    let mut changed = transfer(243, ByteSource::SocketCounter, Some(u64::MAX), None);
+    changed.connection.remote.as_mut().unwrap().set_port(444);
+    assert!(d.observe(&changed).is_empty());
+    changed.at = at(244);
+    changed.traffic.as_mut().unwrap().sent = Some(42);
+    assert!(d.observe(&changed).is_empty());
+    assert_eq!(d.losses().accounting, 2);
+    assert!(
+        d.observe(&transfer(246, ByteSource::Syscall, Some(u64::MAX), None))
+            .is_empty()
+    );
+    assert_eq!(d.losses().accounting, 3);
+}
+
+#[test]
+fn udp_traffic_requires_per_operation_deltas_and_a_verified_caller() {
+    let mut d = NetworkDetector::new(BOOT);
+    for t in [1, 61, 121, 181, 241] {
+        let bytes = if t == 241 { 128 * MIB } else { MIB };
+        let mut counter = transfer(t, ByteSource::SocketCounter, Some(bytes), None);
+        counter.connection.protocol = Protocol::Udp;
+        assert!(counter.valid());
+        assert!(d.observe(&counter).is_empty());
+        let mut op = fact(t + 1, NetPhase::UdpReceive);
+        op.traffic = Some(Traffic {
+            source: ByteSource::Syscall,
+            sent: None,
+            received: Some(bytes),
+            sent_packets: None,
+            received_packets: None,
+        });
+        let mut unlinked = op.clone();
+        unlinked.actor = NetActor::Unknown;
+        unlinked.process = None;
+        assert!(unlinked.valid());
+        assert!(d.observe(&unlinked).is_empty());
+        let findings = d.observe(&op);
+        if t == 241 {
+            assert_eq!(rules(&findings), ["network:download"]);
+            assert_eq!(findings[0].evidence().process, Some(KEY));
+        } else {
+            assert!(findings.is_empty());
+        }
+    }
+    assert_eq!(d.losses().accounting, 5);
+}
+
+#[test]
+fn loopback_workload_and_retried_questions_do_not_raise_alerts() {
+    let mut d = NetworkDetector::new(BOOT);
+    for t in 1..=120 {
+        for phase in [
+            NetPhase::Attempt,
+            NetPhase::Failed,
+            NetPhase::Listen,
+            NetPhase::Accept,
+        ] {
+            let mut operation = fact(t, phase);
+            operation.connection.local = Some("[::1]:8000".parse().unwrap());
+            if let Some(remote) = &mut operation.connection.remote {
+                *remote = format!("[::1]:{}", 9000 + t % 2).parse().unwrap();
+            }
+            assert!(operation.valid());
+            assert!(d.observe(&operation).is_empty());
+        }
+        let name = if t % 2 == 0 {
+            "abcdefghijklmnopqrstuvwxyz0123456789.example.com".to_owned()
+        } else {
+            format!("service{t}.example.com")
+        };
+        let q = dns(t, &name);
+        assert!(d.observe_dns(&q, q.at, WALL, None).is_empty());
+    }
+    assert_eq!(d.losses(), NetworkLosses::default());
+}
+
+#[test]
+fn dns_burst_needs_distinct_labels_same_requester_and_parent_not_answers() {
+    let mut d = NetworkDetector::new(BOOT);
+    let question = |i| format!("abcdefghijklmnopqrstuvwxyz0123456789{i}.example.com");
+    for i in 1..=9 {
+        let q = dns(i, &question(i));
+        assert!(d.observe_dns(&q, q.at, WALL, None).is_empty());
+    }
+    for q in [
+        dns(10, &question(1)),
+        dns(11, "simple.example.com"),
+        dns(
+            12,
+            &question(12).replace("example.com", "other.example.com"),
+        ),
+    ] {
+        assert!(d.observe_dns(&q, q.at, WALL, None).is_empty());
+    }
+    let mut other = dns(13, &question(13));
+    other.requester = None;
+    assert!(d.observe_dns(&other, other.at, WALL, None).is_empty());
+    let mut answer = dns(14, &question(14));
+    answer.answer = Some("192.0.2.2".parse().unwrap());
+    answer.ttl_s = Some(1);
+    answer.expires = Some(at(15));
+    assert!(
+        d.observe_dns(
+            &answer,
+            at(14),
+            WALL,
+            Some(hit(IndicatorValue::Domain(&question(14))))
+        )
+        .is_empty()
+    );
+    assert!(d.observe_dns(&answer, at(15), WALL, None).is_empty());
+    assert_eq!(d.losses().invalid, 1);
+    let q = dns(16, &question(16));
+    let findings = d.observe_dns(&q, q.at, WALL, None);
+    assert_eq!(findings[0].signal(), &Signal::DnsBurst { start: at(1) });
+    assert!(!format!("{findings:?}").contains("example.com"));
+    let q = dns(80, &question(80));
+    assert!(d.observe_dns(&q, q.at, WALL, None).is_empty());
+}
+
+#[test]
+fn domain_match_is_exact_transient_and_does_not_identify_a_visit() {
+    let mut d = NetworkDetector::new(BOOT);
+    let listed = hit(IndicatorValue::Domain("example.com"));
+    let q = dns(1, "other.example.com");
+    assert!(d.observe_dns(&q, q.at, WALL, Some(listed)).is_empty());
+    let q = dns(2, "example.com");
+    let mut findings = d.observe_dns(&q, q.at, WALL, Some(listed));
+    assert_eq!(rules(&findings), ["network:listed-domain"]);
+    let mut alerter = Alerter::new();
+    let AlertOutcome::Raise(raise) = alerter
+        .network(findings.pop().unwrap(), at(3), WALL)
+        .unwrap()
+    else {
+        panic!()
+    };
+    let EventPayload::AlertRaise(alert) = &raise.event.payload else {
+        panic!()
+    };
+    assert!(alert.evidence.connections.items().is_empty());
+    let json = serde_json::to_string(&alert).unwrap();
+    assert!(!json.contains("example.com"));
+    assert!(json.contains("local-demo"));
+    let q = dns(4, "example.com");
+    let finding = d.observe_dns(&q, q.at, WALL, Some(listed)).pop().unwrap();
+    assert!(alerter.network(finding, at(5), listed.expires).is_none());
+}
+
+#[test]
+fn peer_lookup_rechecks_prefix_dates_and_preserves_independent_hits() {
+    let mut d = NetworkDetector::new(BOOT);
+    let active = ip();
+    for (t, wall) in [(1, WallTime::from_unix_nanos(98)), (2, active.expires)] {
+        d.clear();
+        let input = fact(t, NetPhase::Attempt);
+        assert_eq!(
+            rules(&d.observe_with(&input, wall, Some(active))),
+            ["network:first-peer"]
+        );
+    }
+    let mut different = fact(3, NetPhase::Attempt);
+    different.connection.remote = Some("203.0.113.1:443".parse().unwrap());
+    assert_eq!(
+        rules(&d.observe_with(&different, WALL, Some(active))),
+        ["network:first-peer"]
+    );
+    for phase in [NetPhase::Listen, NetPhase::Failed] {
+        assert!(
+            d.observe_with(&fact(4, phase), WALL, Some(active))
+                .is_empty()
+        );
+    }
+    let mut input = fact(5, NetPhase::Attempt);
+    input.connection.local = None;
+    input.connection.remote = Some("[::ffff:198.51.100.4]:443".parse().unwrap());
+    assert_eq!(
+        rules(&d.observe_with(&input, WALL, Some(active))),
+        ["network:listed-peer"]
+    );
+    let mut bad = active;
+    bad.list = "local-not\ntext";
+    assert!(
+        d.observe_with(&fact(6, NetPhase::Accept), WALL, Some(bad))
+            .is_empty()
+    );
+    assert_eq!(d.losses().invalid, 6);
+}
+
+#[test]
+fn alerter_allowlist_dedupe_refresh_and_clear() {
+    let mut d = NetworkDetector::new(BOOT);
+    let active = ip();
+    let mut alerter = Alerter::new();
+    let find = |d: &mut NetworkDetector, t, active| {
+        d.observe_with(&fact(t, NetPhase::Accept), WALL, Some(active))
+            .pop()
+            .unwrap()
+    };
+    let first = find(&mut d, 1, active);
+    let rule = Entry::parse(
+        EntryId::new(7),
+        "rule",
+        first.rule_id().as_bytes(),
+        None,
+        None,
+    )
+    .unwrap();
+    alerter.set_allowlist(Arc::new(Allowlist::new(vec![rule]).unwrap()));
+    assert_eq!(
+        alerter.network(first, at(1), WALL),
+        Some(AlertOutcome::Suppressed(EntryId::new(7)))
+    );
+    assert!(alerter.is_empty());
+    alerter.set_allowlist(Arc::default());
+    let next = find(&mut d, 2, active);
+    let AlertOutcome::Raise(raise) = alerter.network(next, at(2), WALL).unwrap() else {
+        panic!()
+    };
+    let EventPayload::AlertRaise(alert) = &raise.event.payload else {
+        panic!()
+    };
+    assert_eq!(
+        alert.evidence.connections.items()[0].direction,
+        Some(Direction::Inbound)
+    );
+    let parts = &alert.evidence.dedupe.as_ref().unwrap().object;
+    assert!(!parts.is_truncated());
+    assert_eq!(
+        parts.items()[3].value.as_str(),
+        Some("Local:local-demo:8 198.51.100.0/24")
+    );
+    let key = EventKey {
+        boot_id: BOOT,
+        event_id: EventId::new(30),
+    };
+    assert!(alerter.bind(raise.ticket.unwrap(), key).is_none());
+    let again = find(&mut d, 3, active);
+    let AlertOutcome::Update(update) = alerter.network(again, at(3), WALL).unwrap() else {
+        panic!()
+    };
+    assert_eq!(update.alert, key);
+    assert_eq!(update.count.get(), 2);
+    let next = find(
+        &mut d,
+        4,
+        ActiveIndicator {
+            generation: 9,
+            ..active
+        },
+    );
+    assert!(matches!(
+        alerter.network(next, at(4), WALL),
+        Some(AlertOutcome::Raise(_))
+    ));
+    let stale = find(&mut d, 5, active);
+    d.clear();
+    assert!(alerter.network(stale, at(6), WALL).is_none());
+    let expired = find(&mut d, 6, active);
+    assert!(alerter.network(expired, at(66), WALL).is_none());
+}
+
+#[test]
+fn queued_findings_cannot_outlive_the_worker_or_its_scope() {
+    let (tx, rx) = std::sync::mpsc::sync_channel(2);
+    let mut d = NetworkDetector::new(BOOT);
+    let active = ip();
+    for t in 1..=2 {
+        let finding = d
+            .observe_with(&fact(t, NetPhase::Accept), WALL, Some(active))
+            .pop()
+            .unwrap();
+        assert_eq!(finding.evidence().boot_id, BOOT);
+        assert!(finding.current(at(t), WALL));
+        tx.try_send(finding).unwrap();
+        if t == 1 {
+            d.clear();
+        }
+    }
+    let mut alerter = Alerter::new();
+    assert!(
+        alerter
+            .network(rx.try_recv().unwrap(), at(3), WALL)
+            .is_none()
+    );
+    drop(d);
+    assert!(
+        alerter
+            .network(rx.try_recv().unwrap(), at(3), WALL)
+            .is_none()
+    );
+    assert!(alerter.is_empty());
+}
+
+#[test]
+fn bounded_pressure_is_visible_and_cannot_starve_listed_matches() {
+    let mut d = NetworkDetector::new(BOOT);
+    let mut count = 0;
+    for i in 1..=5000 {
+        let mut f = fact(1, NetPhase::Attempt);
+        f.process = Some(ProcessKey::new(i, 1));
+        count += d.observe(&f).len();
+    }
+    assert_eq!(count, 64);
+    assert_eq!(d.losses().refused, 5000 - 64);
+    assert!(d.losses().evicted >= 5000 - 1024);
+    assert_eq!(
+        rules(&d.observe_with(&fact(2, NetPhase::Attempt), WALL, Some(ip()))),
+        ["network:listed-peer"]
+    );
+    d.clear();
+    let mut first = 0;
+    for i in 1..=50 {
+        let mut f = fact(i.into(), NetPhase::Attempt);
+        f.connection.remote = Some(SocketAddr::new(Ipv4Addr::new(192, 0, 2, i).into(), 443));
+        first += d.observe(&f).len();
+    }
+    assert_eq!(first, 32);
+    assert_eq!(d.losses().saturated, 18);
+    d.expire(at(1850));
+    assert!(d.observe(&fact(10, NetPhase::Attempt)).is_empty());
+    assert_eq!(
+        rules(&d.observe(&fact(1851, NetPhase::Attempt))),
+        ["network:first-peer"]
+    );
+}
+
+#[test]
+fn boot_clock_near_max_never_wraps_into_fresh_evidence() {
+    let mut d = NetworkDetector::new(BOOT);
+    let mut f = fact(1, NetPhase::Attempt);
+    f.at = MonoTime::from_nanos(u64::MAX - 5);
+    let finding = d.observe(&f).pop().unwrap();
+    assert_eq!(finding.expires().as_nanos(), u64::MAX);
+    d.expire(MonoTime::from_nanos(u64::MAX));
+    assert!(!finding.current(f.at, WALL));
+    assert!(d.observe(&fact(2, NetPhase::Attempt)).is_empty());
+    d.clear();
+    assert_eq!(
+        rules(&d.observe(&fact(2, NetPhase::Attempt))),
+        ["network:first-peer"]
+    );
+}
