@@ -11,8 +11,8 @@ use aya::programs::fexit::FExitLinkId;
 use aya::programs::raw_trace_point::RawTracePointLinkId;
 use aya::{Btf, Ebpf};
 use syte_common::{
-    Connection, Direction, EventPayload, MonoTime, ProcessKey, ProcessRef, Protocol, SensorEvent,
-    WallTime,
+    ByteSource, Connection, Direction, EventPayload, MonoTime, NetActor, NetPhase, NetworkFact,
+    ProcessKey, ProcessRef, Protocol, SensorEvent, SocketKey, Traffic, WallTime,
 };
 use syte_sensor_linux_ebpf::connect::DecodeError;
 use syte_sensor_linux_ebpf::tcp::{self as abi, TcpRecord, counts};
@@ -33,7 +33,7 @@ const OPERATIONS: [(&str, &str); 4] = [
 /// Independent permissions within an explicitly enabled TCP stream.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TcpOptions {
-    /// Sample socket byte counters at close and on successful IO.
+    /// Sample socket byte counters at establishment, close and successful IO.
     pub accounting: bool,
     /// Also queue net.listen, net.accept and net.close in process ring order.
     /// The existing net.connect program is never duplicated.
@@ -77,6 +77,54 @@ impl TcpFact {
             self.phase,
             TcpPhase::Listen | TcpPhase::Accept | TcpPhase::Attempt
         )
+    }
+
+    /// Validated common evidence. The process on a transition is the earlier
+    /// caller only. Socket counters never identify an individual sender.
+    pub fn into_network(self) -> Option<NetworkFact> {
+        if self.lifetime >> 63 != 0
+            || self.wall.as_unix_nanos() == 0
+            || self.connection.protocol != Protocol::Tcp
+            || (self.caller() && self.started != self.at)
+        {
+            return None;
+        }
+        let fact = NetworkFact {
+            at: self.at,
+            wall: self.wall,
+            phase: match self.phase {
+                TcpPhase::Listen => NetPhase::Listen,
+                TcpPhase::Accept => NetPhase::Accept,
+                TcpPhase::Attempt => NetPhase::Attempt,
+                TcpPhase::Established => NetPhase::Established,
+                TcpPhase::Failed => NetPhase::Failed,
+                TcpPhase::Closed => NetPhase::Closed,
+                TcpPhase::Transfer => NetPhase::Transfer,
+            },
+            socket: Some(SocketKey {
+                netns: self.netns,
+                lifetime: self.lifetime,
+            }),
+            actor: if self.caller() {
+                NetActor::Caller
+            } else {
+                NetActor::Originator
+            },
+            connection: self.connection,
+            process: Some(self.process),
+            cgroup: self.cgroup,
+            ifindex: None,
+            started: Some(self.started),
+            errno: self.errno,
+            traffic: self.bytes.map(|(sent, received)| Traffic {
+                source: ByteSource::SocketCounter,
+                sent: Some(sent),
+                received: Some(received),
+                sent_packets: None,
+                received_packets: None,
+            }),
+        };
+        fact.valid().then_some(fact)
     }
 
     /// Time since the observed operation. Accept is not the handshake time.
@@ -453,7 +501,6 @@ impl ExecSensor {
     pub(super) fn drain_tcp(&self, source: &mut dyn Source, limit: usize) -> bool {
         let Some(out) = &self.tcp else { return false };
         let c = &self.counters.tcp;
-        let clock = Clock::now();
         for _ in 0..limit {
             if c.revoked.load(Ordering::Acquire) {
                 if c.hooks.swap(0, Ordering::AcqRel) != 0 {
@@ -465,9 +512,17 @@ impl ExecSensor {
             let Some(record) = source.next_tcp() else {
                 return false;
             };
-            let fact = record
-                .ok()
-                .and_then(|r| TcpFact::convert(r, clock.wall(r.at_ns), out.options.accounting));
+            let fact = record.ok().and_then(|r| {
+                TcpFact::convert(
+                    r,
+                    Clock::now().network_wall(r.at_ns)?,
+                    out.options.accounting,
+                )
+            });
+            if c.revoked.load(Ordering::Acquire) {
+                ExecCounters::add(&c.backlog_unknown, 1);
+                return false;
+            }
             let counter = match fact.map_or(Delivery::Invalid, &out.send) {
                 Delivery::Sent => &c.delivered,
                 Delivery::Invalid => &c.malformed,
@@ -540,6 +595,9 @@ mod tests {
         assert_eq!(decode(r, false).unwrap().bytes, None);
         let measured = decode(r, true).unwrap();
         assert_eq!((measured.errno, measured.bytes), (Some(111), Some((0, 0))));
+        let failed = measured.into_network().unwrap();
+        assert_eq!((failed.phase, failed.errno), (NetPhase::Failed, Some(111)));
+        assert_eq!(failed.actor, NetActor::Originator);
         r.phase = abi::TRANSFER;
         r.endpoints.state = 1;
         r.endpoints.local_port = 30_000;
@@ -551,6 +609,13 @@ mod tests {
         r.errno = 0;
         assert!(decode(r, false).is_none());
         assert_eq!(decode(r, true).unwrap().phase, TcpPhase::Transfer);
+        let mut transfer = decode(r, true).unwrap();
+        assert_eq!(
+            transfer.clone().into_network().unwrap().phase,
+            NetPhase::Transfer
+        );
+        transfer.connection.protocol = Protocol::Udp;
+        assert!(transfer.into_network().is_none());
     }
 
     #[test]

@@ -48,6 +48,7 @@ pub use records::{ConnectSnapshot, HookSnapshot, LifecycleSnapshot};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aya::Ebpf;
@@ -58,8 +59,8 @@ use aya::programs::{RawTracePoint, TracePoint};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::time::{ClockId, Timespec, clock_gettime};
 use syte_common::{
-    CheckHistory, CheckScope, CheckTimes, EventKind, Ident, MessageText, ParseError, ProcessKey,
-    SendError, Sensor, SensorContext, SensorError, WallTime,
+    CheckHistory, CheckScope, CheckTimes, EventKind, Ident, MessageText, NetworkFact, ParseError,
+    ProcessKey, SendError, Sensor, SensorContext, SensorError, WallTime,
 };
 use syte_sensor_linux_ebpf::connect::{self as connect_abi, CONNECT_ABI, FlowRecord};
 use syte_sensor_linux_ebpf::exec::{EXEC_ABI, EXEC_RECORD_MAX_SIZE, earlier_version};
@@ -535,7 +536,44 @@ pub struct ExecSensor {
     udp: Option<udp::Sink>,
 }
 
+/// Additional permissions for [`ExecSensor::with_network`]. That call is
+/// itself the TCP monitoring opt-in; without it no new hooks are attached.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NetworkOptions {
+    /// UDP socket metadata, independent of the legacy packet sampler.
+    pub udp: bool,
+    /// Successful UDP operation bytes and TCP socket counters, never packets.
+    pub accounting: bool,
+    /// Also emit ordered listen, accept and close events for the pipeline.
+    pub events: bool,
+}
+
+impl ExecCounters {
+    /// Permanently stop both optional streams. Invalidate the consumer's
+    /// queues and caches separately before serving under a narrower scope.
+    pub fn disable_network(&self) {
+        self.disable_tcp();
+        self.disable_udp();
+    }
+}
+
 impl ExecSensor {
+    /// Opt in to the common evidence stream only when monitoring is enabled.
+    /// Both sources use nonblocking delivery and independent drain quotas.
+    pub fn with_network(mut self, options: NetworkOptions, tx: SyncSender<NetworkFact>) -> Self {
+        self.udp = options
+            .udp
+            .then(|| udp::Sink::network(tx.clone(), options.accounting));
+        self.with_tcp(
+            tcp::TcpOptions {
+                accounting: options.accounting,
+                events: options.events,
+            },
+            tx,
+            tcp::TcpFact::into_network,
+        )
+    }
+
     /// A sensor that loads `object`, the bytes of the verified
     /// `exec-sensor` program, from a source the caller trusts.
     pub fn new(object: Vec<u8>) -> Result<Self, ParseError> {
@@ -1065,6 +1103,13 @@ impl Clock {
         Self { boot_ns, wall_ns }
     }
 
+    /// New evidence requires a checked correlation, not drain time as a fallback.
+    fn network_wall(&self, event_boot_ns: u64) -> Option<WallTime> {
+        let age = self.boot_ns?.checked_sub(event_boot_ns)?;
+        let wall = self.wall_ns.checked_sub(age)?;
+        (wall != 0).then(|| WallTime::from_unix_nanos(wall))
+    }
+
     /// The wall time of `event_boot_ns`. Without a boot clock reading,
     /// the wall reading itself.
     fn wall(&self, event_boot_ns: u64) -> WallTime {
@@ -1580,6 +1625,109 @@ mod tests {
             },
             ..TcpRecord::default()
         }
+    }
+
+    #[test]
+    fn common_sink_preserves_socket_and_actor_without_duplicate_connects() {
+        use syte_common::{ByteSource, NetActor, NetPhase, SocketKey};
+        use syte_sensor_linux_ebpf::tcp::{ATTEMPT, BYTES, CLOSED, ESTABLISHED};
+
+        let mut attempt = tcp_accept();
+        attempt.origin = ATTEMPT;
+        attempt.phase = ATTEMPT;
+        attempt.endpoints.state = 2;
+        attempt.endpoints.local = [0; 16];
+        attempt.endpoints.local_port = 0;
+        let mut established = tcp_accept();
+        established.origin = ATTEMPT;
+        established.phase = ESTABLISHED;
+        established.at_ns += 10;
+        established.flags = BYTES;
+        let mut close = established;
+        close.at_ns += 30;
+        close.phase = CLOSED;
+        close.endpoints.state = 7;
+        close.errno = 104;
+        close.received = 31;
+        for accounting in [false, true] {
+            let (sink, stop) = (Sink::default(), StopSignal::new());
+            let (tx, rx) = std::sync::mpsc::sync_channel(3);
+            let s = sensor().with_network(
+                NetworkOptions {
+                    accounting,
+                    ..NetworkOptions::default()
+                },
+                tx,
+            );
+            assert!(s.udp.is_none());
+            let mut script = Script::new([connect(70).to_bytes().to_vec()]);
+            script.tcp = Some(
+                [attempt, established, close]
+                    .map(|r| r.to_bytes().to_vec())
+                    .into(),
+            );
+            script.stop_on_wait = Some(&stop);
+            run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+            assert_eq!(sink.kinds(), [EventKind::NetConnect]);
+            let facts: Vec<_> = rx.try_iter().collect();
+            assert_eq!(facts.len(), 3);
+            assert!(facts.iter().all(|f| f.valid()
+                && f.wall.as_unix_nanos() > 0
+                && f.process == Some(ProcessKey::new(70, 10_000_000))
+                && f.cgroup == Some(6)
+                && f.socket
+                    == Some(SocketKey {
+                        netns: 9,
+                        lifetime: 1 << 16
+                    })
+                && f.started == Some(facts[0].at)
+                && f.ifindex.is_none()));
+            assert_eq!(facts[0].actor, NetActor::Caller);
+            assert_eq!(facts[0].phase, NetPhase::Attempt);
+            assert!(facts[0].traffic.is_none());
+            assert_eq!(facts[1].actor, NetActor::Originator);
+            assert_eq!(facts[1].phase, NetPhase::Established);
+            assert_eq!(facts[2].phase, NetPhase::Closed);
+            assert_eq!(facts[2].actor, NetActor::Originator);
+            assert_eq!(facts[2].errno, Some(104));
+            assert_eq!(facts[2].at.as_nanos() - facts[0].at.as_nanos(), 40);
+            if accounting {
+                assert_eq!(facts[1].traffic.unwrap().received, Some(0));
+                let t = facts[2].traffic.unwrap();
+                assert_eq!(t.source, ByteSource::SocketCounter);
+                assert_eq!((t.sent, t.received), (Some(0), Some(31)));
+                assert_eq!((t.sent_packets, t.received_packets), (None, None));
+            } else {
+                assert!(facts.iter().all(|f| f.traffic.is_none()));
+            }
+        }
+    }
+
+    #[test]
+    fn revoked_common_stream_never_attaches_or_delivers_queued_events() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let s = sensor().with_network(
+            NetworkOptions {
+                udp: true,
+                events: true,
+                accounting: true,
+            },
+            tx,
+        );
+        assert!(s.udp.is_some());
+        let bytes = tcp_accept().to_bytes().to_vec();
+        let mut script = Script::new([bytes.clone(), record(70)]);
+        script.tcp = Some([bytes].into());
+        let (sink, stop) = (Sink::default(), StopSignal::new());
+        script.stop_on_wait = Some(&stop);
+        s.counters.disable_network();
+        run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+        assert_eq!(script.tcp_attaches, 0);
+        assert!(s.counters.tcp_status().revoked);
+        assert!(s.counters.udp().revoked);
+        assert_eq!(s.counters.udp().failed, 0);
+        assert_eq!(sink.kinds(), [EventKind::ProcessExec]);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

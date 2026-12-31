@@ -3,8 +3,8 @@
 # crates/sensor-linux/src/exec/sensor.rs needs, without loading it: a
 # 64-bit little-endian relocatable BPF ELF; the programs sched_process_exec,
 # sched_process_fork, sched_process_exit, inet_sock_set_state and optional
-# TCP programs in their sections; the maps EXEC_RECORDS, EXEC_RECORD_DROPS,
-# LIFECYCLE_COUNTS, CONNECT_COUNTS, FLOW_*, TCP_* and EXEC_SCRATCH with
+# TCP/UDP programs in their sections; the maps EXEC_RECORDS, EXEC_RECORD_DROPS,
+# LIFECYCLE_COUNTS, CONNECT_COUNTS, FLOW_*, TCP_*, UDP_* and EXEC_SCRATCH with
 # their types; the license; BTF; and CO-RE relocation records in .BTF.ext.
 # Which fields each program relocates is ebpf-build.sh's listing check.
 #
@@ -29,7 +29,17 @@ tcp_state:raw_tp
 tcp_listen_ok:fexit/inet_listen
 tcp_accept_ok:fexit/inet_accept
 tcp_sent:fexit/tcp_sendmsg
-tcp_received:fexit/tcp_recvmsg"
+tcp_received:fexit/tcp_recvmsg
+udp4_open:fexit/inet_create
+udp4_bind:fexit/inet_bind
+udp4_send:fexit/inet_sendmsg
+udp4_recv:fexit/inet_recvmsg
+udp4_release:fentry/inet_release
+udp6_open:fexit/inet6_create
+udp6_bind:fexit/inet6_bind
+udp6_send:fexit/inet6_sendmsg
+udp6_recv:fexit/inet6_recvmsg
+udp6_release:fentry/inet6_release"
 # The map name, type, key size and value size (- for any). aya's legacy map
 # definition: seven little-endian u32 (type, key size, value size, max
 # entries, flags, id, pinning). Types: 27 ring buffer, 6 per-CPU array,
@@ -47,6 +57,9 @@ TCP_STATE:1:8:128
 TCP_SAMPLE:6:4:8
 TCP_EVENTS:27:0:0
 TCP_COUNTS:6:4:8
+UDP_POLICY:2:4:4
+UDP_EVENTS:27:0:0
+UDP_COUNTS:6:4:8
 EXEC_SCRATCH:6:4:-"
 LICENSE='Dual MIT/GPL'
 
@@ -129,7 +142,9 @@ for map in $MAPS; do
 	fi
 	case $name in
 	FLOW_EVENTS | TCP_EVENTS) max=1048576 flags=0 ;;
-	TCP_POLICY | TCP_SERIAL) max=1 flags=0 ;;
+	TCP_POLICY | TCP_SERIAL | UDP_POLICY) max=1 flags=0 ;;
+	UDP_EVENTS) max=262144 flags=0 ;;
+	UDP_COUNTS) max=4 flags=0 ;;
 	TCP_SAMPLE) max=256 flags=0 ;;
 	TCP_COUNTS) max=9 flags=0 ;;
 	TCP_STATE) max=16384 flags=17 ;; # WRONLY and NO_PREALLOC

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build the eBPF objects and check their CO-RE relocations (ADR-0010): the
 # P1.1.1 exec spike and the P1.3.1 exec sensor, which also holds the P1.3.2
-# fork and exit programs, the P2.2.1 connect program and optional TCP
+# fork and exit programs, the P2.2.1 connect program and optional TCP/UDP
 # programs. Builds nothing for the host and loads nothing into the kernel.
 #
 # Usage: sh scripts/ebpf-build.sh [exec-spike | exec-sensor]
@@ -33,7 +33,7 @@
 # inside sched_process_exec, for each field in FORK_FIELDS inside
 # sched_process_fork, for each field in EXIT_FIELDS inside
 # sched_process_exit, and for each field in CONNECT_FIELDS inside
-# inet_sock_set_state, for the TCP fields in their named programs, and
+# inet_sock_set_state, for TCP/UDP fields in their named programs, and
 # scripts/ebpf-object-check.sh accepts the sensor
 # object's programs, maps, license, BTF and CO-RE records. The CO-RE
 # checks require inlined shim reads. The LLVM versions
@@ -69,18 +69,21 @@ signal_struct::live signal_struct::group_exit_code signal_struct::flags"
 CONNECT_FIELDS="sock::__sk_common.skc_family sock::__sk_common.skc_v6_daddr
 sock::sk_protocol sock::sk_socket tcp_sock::bytes_sent tcp_sock::bytes_received
 task_struct::flags task_struct::group_leader task_struct::start_boottime"
-TCP_FIELDS="sock::__sk_common.skc_family sock::__sk_common.skc_num
-sock::__sk_common.skc_net sock::__sk_common.skc_rcv_saddr
+SOCKET_FIELDS="sock::__sk_common.skc_family sock::__sk_common.skc_num
+sock::__sk_common.skc_net.net sock::sk_protocol net::ns.inum"
+TCP_FIELDS="$SOCKET_FIELDS sock::__sk_common.skc_rcv_saddr sock::__sk_common.skc_daddr
 sock::__sk_common.skc_v6_rcv_saddr sock::__sk_common.skc_v6_daddr
-sock::sk_protocol sock::sk_socket net::ns"
-TCP_CALLER="task_struct::flags task_struct::group_leader task_struct::start_boottime"
+sock::__sk_common.skc_state sock::__sk_common.skc_dport sock::sk_socket"
+UDP_FIELDS="$SOCKET_FIELDS socket::sk sock::sk_type"
+UDP_MESSAGE="msghdr::msg_name msghdr::msg_namelen msghdr::msg_flags"
+CALLER="task_struct::flags task_struct::group_leader task_struct::start_boottime"
 TCP_BYTES="tcp_sock::bytes_sent tcp_sock::bytes_received"
 
-# check_core LISTING SCOPE FIELDS: print CO-RE records only from the
+# check_core LISTING SCOPE FIELDS [SECTION]: print CO-RE records only from the
 # expected program and section. Fail if a required field is missing, even
 # if it occurs in a standalone shim: its name does not prove a call.
 check_core() {
-	core=$(awk -v scope="$2" '
+	core=$(awk -v scope="$2" -v target="${4-}" '
 		/^Disassembly of section / { sec = $4; sub(/:$/, "", sec); fn = ""; next }
 		/^[0-9a-f]+ <[^>]+>:$/ { fn = $2; gsub(/[<>:]/, "", fn); next }
 		/CO-RE/ && (((scope == "program" || scope == "sensor") &&
@@ -91,18 +94,20 @@ check_core() {
 				fn == "sched_process_exit") ||
 			(scope == "connect" && sec == "raw_tp/inet_sock_set_state" &&
 				fn == "inet_sock_set_state") ||
-			(scope == fn && ((fn == "tcp_state" && sec == "raw_tp") ||
-				(fn == "tcp_listen_ok" && sec == "fexit/inet_listen") ||
-				(fn == "tcp_accept_ok" && sec == "fexit/inet_accept") ||
-				(fn == "tcp_sent" && sec == "fexit/tcp_sendmsg") ||
-				(fn == "tcp_received" && sec == "fexit/tcp_recvmsg")))) { print }
+			(scope == fn && sec == target && target != "")) { print }
 	' "$1")
 	printf '%s\n' "$core"
 	ok=0
 	# shellcheck disable=SC2086 # FIELDS is a list split on purpose.
 	for field in $3; do
-		if ! printf '%s\n' "$core" |
-			grep -q -E "CO-RE <byte_off> \[[0-9]+\] struct ${field%%::*}::(<anon [0-9]+>\.)*${field#*::}[ .[]"; then
+		if ! printf '%s\n' "$core" | awk -v field="$field" '
+			/CO-RE <byte_off> \[[0-9]+\] struct / {
+				sub(/^.*CO-RE <byte_off> \[[0-9]+\] struct /, "")
+				# Normalize nested anonymous unions for matching only.
+				gsub(/<anon [0-9]+>\./, "")
+				if (index($0, field) == 1 && substr($0, length(field)+1, 1) ~ /[ .[]/) found = 1
+			}
+			END {exit !found}'; then
 			printf 'ebpf-build: no CO-RE record for %s (%s)\n' "$field" "$2" >&2
 			ok=1
 		fi
@@ -117,12 +122,24 @@ check_lifecycle_sensor() {
 	check_core "$1" fork "$FORK_FIELDS" || all=1
 	check_core "$1" exit "$EXIT_FIELDS" || all=1
 	check_core "$1" connect "$CONNECT_FIELDS" || all=1
-	check_core "$1" tcp_state "$TCP_FIELDS $TCP_CALLER $TCP_BYTES sock::sk_err" || all=1
-	for program in tcp_listen_ok tcp_accept_ok; do
-		check_core "$1" "$program" "$TCP_FIELDS $TCP_CALLER socket::sk" || all=1
-	done
-	for program in tcp_sent tcp_received; do
-		check_core "$1" "$program" "$TCP_FIELDS $TCP_BYTES" || all=1
+	check_core "$1" tcp_state "$TCP_FIELDS $CALLER $TCP_BYTES sock::sk_err" raw_tp || all=1
+	check_core "$1" tcp_listen_ok "$TCP_FIELDS $CALLER socket::sk" fexit/inet_listen || all=1
+	check_core "$1" tcp_accept_ok "$TCP_FIELDS $CALLER socket::sk" fexit/inet_accept || all=1
+	check_core "$1" tcp_sent "$TCP_FIELDS $TCP_BYTES" fexit/tcp_sendmsg || all=1
+	check_core "$1" tcp_received "$TCP_FIELDS $TCP_BYTES" fexit/tcp_recvmsg || all=1
+	for family in 4 6; do
+		case $family in
+		4) prefix=inet addr=skc_rcv_saddr ;;
+		6) prefix=inet6 addr=skc_v6_rcv_saddr ;;
+		esac
+		base="$UDP_FIELDS sock::__sk_common.$addr"
+		check_core "$1" "udp${family}_open" "$base $CALLER" "fexit/${prefix}_create" || all=1
+		base="$base socket::file"
+		check_core "$1" "udp${family}_release" "$base" "fentry/${prefix}_release" || all=1
+		check_core "$1" "udp${family}_bind" "$base $CALLER" "fexit/${prefix}_bind" || all=1
+		for op in send recv; do
+			check_core "$1" "udp${family}_$op" "$base $CALLER $UDP_MESSAGE" "fexit/${prefix}_${op}msg" || all=1
+		done
 	done
 	return "$all"
 }
@@ -207,9 +224,12 @@ build() {
 		-fdebug-prefix-map="$root"=/src -fdebug-prefix-map="$out"=/build \
 		-I "$out" -I "$LIBBPF_INCLUDE" \
 		-c "crates/sensor-linux-ebpf/shim/$2.c" -o "$out/$2.bc"
+	# Cargo tracks linker arguments, not the contents of external bitcode.
+	# A shim-only change must relink the production object too.
+	shim_hash=$(sha256sum <"$out/$2.bc" | cut -d' ' -f1)
 	# Separated by 0x1f so paths with spaces survive.
 	s=$(printf '\037')
-	CARGO_ENCODED_RUSTFLAGS="-Cdebuginfo=2$s-Clink-arg=--btf$s-Clink-arg=$out/$2.bc\
+	CARGO_ENCODED_RUSTFLAGS="-Cdebuginfo=2$s-Clink-arg=--btf$s-Clink-arg=$out/$2.bc$s-Cmetadata=$shim_hash\
 $s--remap-path-prefix=$root=/src$s--remap-path-prefix=$cargo_home=/cargo\
 $s--remap-path-prefix=$sysroot=/rustc$s--remap-path-prefix=$target_dir=/target" \
 		cargo "+$toolchain" build --locked --release \

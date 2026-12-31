@@ -2,17 +2,21 @@
 //! or the packet sampler. No caller is inferred from a previous operation.
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError};
 
-use aya::maps::{MapData, PerCpuArray, RingBuf};
+use aya::maps::{Array, MapData, PerCpuArray, RingBuf};
 use aya::programs::fentry::FEntryLink;
 use aya::programs::fexit::FExitLink;
 use aya::programs::{FEntry, FExit};
 use aya::{Btf, Ebpf};
-use syte_common::{Connection, Direction, MonoTime, ProcessKey, Protocol, SendError, WallTime};
+use syte_common::{
+    ByteSource, Connection, Direction, MonoTime, NetActor, NetPhase, NetworkFact, ProcessKey,
+    Protocol, SendError, SocketKey, Traffic, WallTime,
+};
 use syte_sensor_linux_ebpf::{
     connect::{AF_INET, AF_INET6},
-    udp::{BIND, OPEN, RECEIVE, RELEASE, SEND, UdpRecord, counts},
+    udp::{ACCOUNTING, ACTIVE, BIND, OPEN, RECEIVE, RELEASE, SEND, UdpRecord, counts},
 };
 
 use super::{Clock, ExecCounters, ExecSensor, sum};
@@ -62,7 +66,7 @@ pub struct UdpFacts {
     pub cgroup: Option<u64>,
     pub ipv6_socket: bool,
     pub connection: Connection,
-    /// One successful return, including zero. Never a packet count.
+    /// One measured return, including zero. None without accounting.
     pub bytes: Option<u64>,
 }
 
@@ -80,6 +84,59 @@ fn endpoint(family: u16, addr: [u8; 16], port: u16, scope: u32) -> SocketAddr {
 }
 
 impl UdpFacts {
+    /// Convert only evidence the common protocol can express. A bind is
+    /// not an open, and a message with no explicit peer has no guessed peer.
+    pub fn into_network(self) -> Option<NetworkFact> {
+        const UDP_TAG: u64 = 1 << 63;
+        if self.cookie == 0 || self.cookie >= UDP_TAG || self.wall.as_unix_nanos() == 0 {
+            return None;
+        }
+        let phase = match self.operation {
+            Operation::Open => NetPhase::UdpOpen,
+            Operation::Bind => return None,
+            Operation::Send => NetPhase::UdpSend,
+            Operation::Receive => NetPhase::UdpReceive,
+            Operation::Release => NetPhase::UdpClose,
+        };
+        let mut connection = self.connection;
+        if let (Some(local), Some(peer)) = (connection.local, connection.remote)
+            && local.is_ipv6()
+            && local.ip().is_unspecified()
+            && peer.is_ipv4()
+        {
+            // A dual-stack wildcard is not a measured IPv4 source.
+            connection.local = None;
+        }
+        let fact = NetworkFact {
+            at: self.at,
+            wall: self.wall,
+            phase,
+            socket: Some(SocketKey {
+                netns: self.netns,
+                lifetime: UDP_TAG | self.cookie,
+            }),
+            connection,
+            actor: if self.operation == Operation::Release {
+                NetActor::Unknown
+            } else {
+                NetActor::Caller
+            },
+            process: self.process,
+            cgroup: self.cgroup,
+            ifindex: None,
+            started: None,
+            errno: None,
+            traffic: self.bytes.map(|bytes| Traffic {
+                source: ByteSource::Syscall,
+                sent: (self.operation == Operation::Send).then_some(bytes),
+                received: (self.operation == Operation::Receive).then_some(bytes),
+                sent_packets: None,
+                received_packets: None,
+            }),
+        };
+        fact.valid().then_some(fact)
+    }
+
     fn from_record(r: UdpRecord, clock: &Clock) -> Option<Self> {
         let (operation, direction) = match r.operation {
             OPEN => (Operation::Open, None),
@@ -91,7 +148,7 @@ impl UdpFacts {
         };
         Some(Self {
             at: MonoTime::from_nanos(r.at_ns),
-            wall: clock.wall(r.at_ns),
+            wall: clock.network_wall(r.at_ns)?,
             operation,
             netns: u64::from(r.netns),
             cookie: r.cookie,
@@ -106,18 +163,43 @@ impl UdpFacts {
                 remote: (r.remote_family != 0)
                     .then(|| endpoint(r.remote_family, r.remote, r.remote_port, r.remote_scope)),
             },
-            bytes: direction.map(|_| u64::from(r.bytes)),
+            bytes: (r.measured == 1).then_some(u64::from(r.bytes)),
         })
     }
 }
 
 pub(super) struct Sink {
+    accounting: bool,
     active: Box<dyn Fn() -> bool + Send>,
-    publish: Box<dyn Fn(UdpFacts) -> Result<(), SendError> + Send>,
+    publish: Box<dyn Fn(UdpFacts) -> Result<bool, SendError> + Send>,
+}
+
+impl Sink {
+    pub(super) fn network(tx: SyncSender<NetworkFact>, accounting: bool) -> Self {
+        Self {
+            accounting,
+            active: Box::new(|| true),
+            publish: Box::new(move |facts| {
+                let Some(fact) = facts.into_network() else {
+                    return Ok(false);
+                };
+                match tx.try_send(fact) {
+                    Ok(()) => Ok(true),
+                    Err(TrySendError::Full(_)) => Err(SendError::Full),
+                    Err(TrySendError::Disconnected(_)) => Err(SendError::Closed),
+                }
+            }),
+        }
+    }
+
+    fn enabled(&self, c: &Counters) -> bool {
+        !c.revoked.load(Ordering::Acquire) && (self.active)()
+    }
 }
 
 impl ExecSensor {
-    /// Explicit opt-in. Both callbacks run on the process reader and must
+    /// Explicit opt-in to raw UDP facts including operation byte counts.
+    /// Both callbacks run on the process reader and must
     /// not block. Use a generation check and try_send; invalidate the
     /// consumer separately on scope changes. Inactivity or a closed sink
     /// detaches UDP and discards its backlog until the next sensor start.
@@ -127,8 +209,9 @@ impl ExecSensor {
         publish: impl Fn(UdpFacts) -> Result<(), SendError> + Send + 'static,
     ) -> Self {
         self.udp = Some(Sink {
+            accounting: true,
             active: Box::new(active),
-            publish: Box::new(publish),
+            publish: Box::new(move |facts| publish(facts).map(|()| true)),
         });
         self
     }
@@ -136,6 +219,8 @@ impl ExecSensor {
 
 #[derive(Debug, Default)]
 pub(super) struct Counters {
+    revoked: AtomicBool,
+    unrepresented: AtomicU64,
     attached: AtomicU64,
     failed: AtomicU64,
     kernel: [AtomicU64; counts::LEN as usize],
@@ -151,6 +236,10 @@ pub(super) struct Counters {
 /// links have stopped. Neither attachment nor zero losses proves coverage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
+    pub revoked: bool,
+    /// Valid raw records that cannot be represented on the selected sink.
+    /// Includes binds and unknown peers on the common sink; not queue losses.
+    pub unrepresented: u64,
     pub attached: u64,
     pub failed: u64,
     pub ring_lost: u64,
@@ -166,12 +255,25 @@ pub struct Snapshot {
 }
 
 impl ExecCounters {
+    /// Revoke UDP for this run. Also invalidate the consumer's queue;
+    /// a send already in progress can race this gate.
+    pub fn disable_udp(&self) {
+        self.udp.revoked.store(true, Ordering::Release);
+    }
+
     pub fn udp(&self) -> Snapshot {
         let c = &self.udp;
         let get = |n: &AtomicU64| n.load(Ordering::Relaxed);
         let [lost, unreadable, worker, excluded] = &c.kernel;
+        let revoked = c.revoked.load(Ordering::Acquire);
         Snapshot {
-            attached: c.attached.load(Ordering::Acquire),
+            revoked,
+            unrepresented: get(&c.unrepresented),
+            attached: if revoked {
+                0
+            } else {
+                c.attached.load(Ordering::Acquire)
+            },
             failed: get(&c.failed),
             ring_lost: get(lost),
             unreadable: get(unreadable),
@@ -212,6 +314,7 @@ impl Links {
 }
 
 pub(super) struct Reader<'a> {
+    policy: Array<MapData, u32>,
     ring: RingBuf<MapData>,
     counts: PerCpuArray<MapData, u64>,
     links: Links,
@@ -225,21 +328,22 @@ impl<'a> Reader<'a> {
         sink: &'a Sink,
         counters: &'a Counters,
     ) -> Option<Self> {
-        if !(sink.active)() {
+        if !sink.enabled(counters) {
             return None;
         }
         counters.failed.store(ALL, Ordering::Relaxed);
         let ebpf = ebpf?;
         let ring = RingBuf::try_from(ebpf.take_map("UDP_EVENTS")?).ok()?;
         let counts = PerCpuArray::try_from(ebpf.take_map("UDP_COUNTS")?).ok()?;
-        if counts.len() != counts::LEN {
+        let mut policy = Array::<MapData, u32>::try_from(ebpf.take_map("UDP_POLICY")?).ok()?;
+        if counts.len() != counts::LEN || policy.len() != 1 {
             return None;
         }
         let btf = Btf::from_sys_fs().ok()?;
         let mut links = Links::default();
         let mut attached = 0;
         for (i, (name, target)) in HOOKS.iter().enumerate() {
-            if !(sink.active)() {
+            if !sink.enabled(counters) {
                 counters.failed.store(0, Ordering::Relaxed);
                 return None;
             }
@@ -247,9 +351,15 @@ impl<'a> Reader<'a> {
                 attached |= 1 << i;
             }
         }
+        if attached == 0 || !sink.enabled(counters) {
+            return None;
+        }
+        let flags = ACTIVE | if sink.accounting { ACCOUNTING } else { 0 };
+        policy.set(0, &flags, 0).ok()?;
         counters.failed.store(ALL ^ attached, Ordering::Relaxed);
         counters.attached.store(attached, Ordering::Release);
-        (attached != 0).then_some(Self {
+        Some(Self {
+            policy,
             ring,
             counts,
             links,
@@ -286,6 +396,9 @@ impl<'a> Reader<'a> {
 impl Drop for Reader<'_> {
     fn drop(&mut self) {
         self.counters.attached.store(0, Ordering::Release);
+        if self.policy.set(0, &0, 0).is_err() {
+            ExecCounters::add(&self.counters.backlog_unknown, 1);
+        }
         self.links.release.clear();
         self.links.success.clear();
         self.sample();
@@ -301,29 +414,30 @@ fn drain(
     sink: &Sink,
     c: &Counters,
 ) -> Option<bool> {
-    let mut clock = None;
     for _ in 0..BATCH {
-        if !(sink.active)() {
+        if !sink.enabled(c) {
             return None;
         }
         let Some(record) = next() else {
             return Some(false);
         };
-        let Some(facts) =
-            record.and_then(|r| UdpFacts::from_record(r, clock.get_or_insert_with(Clock::now)))
+        let Some(facts) = record
+            .filter(|r| sink.accounting || r.measured == 0)
+            .and_then(|r| UdpFacts::from_record(r, &Clock::now()))
         else {
             ExecCounters::add(&c.malformed, 1);
             continue;
         };
-        if !(sink.active)() {
+        if !sink.enabled(c) {
             ExecCounters::add(&c.rejected, 1);
             return None;
         }
-        if facts.bytes.is_some() && facts.connection.remote.is_none() {
+        if facts.connection.direction.is_some() && facts.connection.remote.is_none() {
             ExecCounters::add(&c.unknown_peer, 1);
         }
         match (sink.publish)(facts) {
-            Ok(()) => ExecCounters::add(&c.forwarded, 1),
+            Ok(true) => ExecCounters::add(&c.forwarded, 1),
+            Ok(false) => ExecCounters::add(&c.unrepresented, 1),
             Err(e) => {
                 ExecCounters::add(&c.rejected, 1);
                 if e == SendError::Closed {
@@ -347,6 +461,7 @@ mod tests {
         UdpRecord {
             abi: UDP_ABI,
             operation: SEND,
+            measured: 1,
             family: AF_INET,
             local_port: 50_000,
             remote_family: AF_INET,
@@ -448,6 +563,7 @@ mod tests {
     fn protocol_lifecycle_never_invents_an_owner_or_traffic() {
         let mut r = UdpRecord {
             operation: OPEN,
+            measured: 0,
             remote_family: 0,
             remote: [0; 16],
             remote_port: 0,
@@ -479,9 +595,120 @@ mod tests {
     }
 
     #[test]
+    fn common_stream_preserves_operation_bytes_and_refuses_aliases() {
+        let send = decode(transfer()).unwrap().into_network().unwrap();
+        let receive = decode(UdpRecord {
+            operation: RECEIVE,
+            tgid: 8,
+            bytes: 42,
+            ..transfer()
+        })
+        .unwrap()
+        .into_network()
+        .unwrap();
+        assert!(send.valid() && receive.valid());
+        assert_eq!(send.actor, NetActor::Caller);
+        assert_eq!(send.socket, receive.socket);
+        assert_eq!(
+            send.socket,
+            Some(SocketKey {
+                netns: 4,
+                lifetime: (1 << 63) | 90
+            })
+        );
+        assert_ne!(send.process, receive.process);
+        assert_eq!(send.phase, NetPhase::UdpSend);
+        assert_eq!(receive.phase, NetPhase::UdpReceive);
+        let a = send.traffic.unwrap();
+        let b = receive.traffic.unwrap();
+        assert_eq!(
+            (a.source, b.source),
+            (ByteSource::Syscall, ByteSource::Syscall)
+        );
+        assert_eq!(
+            (a.sent, a.received, b.sent, b.received),
+            (Some(0), None, None, Some(42))
+        );
+        assert_eq!((a.sent_packets, b.received_packets), (None, None));
+        assert!(
+            decode(UdpRecord {
+                cookie: (1 << 63) | 90,
+                ..transfer()
+            })
+            .unwrap()
+            .into_network()
+            .is_none()
+        );
+        let mapped = decode(UdpRecord {
+            family: AF_INET6,
+            ..transfer()
+        })
+        .unwrap()
+        .into_network()
+        .unwrap();
+        assert_eq!(mapped.connection.local, None);
+        assert_eq!(mapped.connection.remote, send.connection.remote);
+    }
+
+    #[test]
+    fn common_sink_separates_bind_peer_and_queue_gaps_without_accounting() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(3);
+        let sink = Sink::network(tx, false);
+        let stats = ExecCounters::default();
+        let message = UdpRecord {
+            measured: 0,
+            ..transfer()
+        };
+        let unnamed = UdpRecord {
+            remote_family: 0,
+            remote: [0; 16],
+            remote_port: 0,
+            ..message
+        };
+        let open = UdpRecord {
+            operation: OPEN,
+            local_port: 0,
+            ..unnamed
+        };
+        let bind = UdpRecord {
+            operation: BIND,
+            ..unnamed
+        };
+        let release = UdpRecord {
+            operation: RELEASE,
+            tgid: 0,
+            start_boottime_ns: 0,
+            cgroup: 0,
+            ..unnamed
+        };
+        let mut items = [open, bind, message, unnamed, release, message, transfer()]
+            .into_iter()
+            .map(|r| UdpRecord::decode(&r.to_bytes()));
+        assert_eq!(drain(|| items.next(), &sink, &stats.udp), Some(false));
+        let facts: Vec<_> = rx.try_iter().collect();
+        assert_eq!(facts.len(), 3);
+        assert_eq!(facts[0].phase, NetPhase::UdpOpen);
+        assert_eq!(facts[1].phase, NetPhase::UdpSend);
+        assert_eq!(facts[2].phase, NetPhase::UdpClose);
+        assert_eq!(facts[2].actor, NetActor::Unknown);
+        assert_eq!((facts[2].process, facts[2].cgroup), (None, None));
+        assert!(
+            facts
+                .iter()
+                .all(|f| f.valid() && f.traffic.is_none() && f.socket == facts[0].socket)
+        );
+        let c = stats.udp();
+        assert_eq!((c.forwarded, c.unrepresented, c.unknown_peer), (3, 2, 1));
+        assert_eq!((c.rejected, c.malformed), (1, 1));
+        stats.disable_udp();
+        assert_eq!(drain(|| panic!("revoked"), &sink, &stats.udp), None);
+    }
+
+    #[test]
     fn quota_includes_malformed_and_rejected_records() {
         let stats = ExecCounters::default();
         let sink = Sink {
+            accounting: true,
             active: Box::new(|| true),
             publish: Box::new(|_| Err(SendError::Full)),
         };
@@ -502,6 +729,7 @@ mod tests {
         let active = Arc::new(AtomicBool::new(true));
         let check = Arc::clone(&active);
         let sink = Sink {
+            accounting: true,
             active: Box::new(move || check.load(Ordering::Acquire)),
             publish: Box::new(|_| panic!("published after revocation")),
         };
@@ -515,6 +743,7 @@ mod tests {
             None
         );
         let closed = Sink {
+            accounting: true,
             active: Box::new(|| true),
             publish: Box::new(|_| Err(SendError::Closed)),
         };
@@ -526,11 +755,12 @@ mod tests {
     fn unaddressed_messages_are_forwarded_without_packet_guesses() {
         let stats = ExecCounters::default();
         let sink = Sink {
+            accounting: true,
             active: Box::new(|| true),
             publish: Box::new(|facts| {
                 assert!(facts.connection.remote.is_none());
                 assert_eq!(facts.bytes, Some(0));
-                Ok(())
+                Ok(true)
             }),
         };
         let mut item = Some(Some(UdpRecord {

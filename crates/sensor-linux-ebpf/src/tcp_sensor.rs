@@ -272,6 +272,9 @@ fn transition(key: u64, old: i32, new: i32, policy: u32) {
                 return;
             }
             tracked.record.phase = ESTABLISHED;
+            if policy & ACCOUNTING != 0 {
+                bytes(sk, &mut tracked.record);
+            }
         }
         Step::Closed | Step::Failed => {
             if TCP_STATE.remove(&key).is_err() {

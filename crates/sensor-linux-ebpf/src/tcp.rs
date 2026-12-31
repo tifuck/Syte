@@ -149,6 +149,7 @@ impl TcpRecord {
         if !valid_phase
             || !valid_state
             || self.lifetime == 0
+            || self.lifetime >> 63 != 0
             || self.tgid == 0
             || self.start_boottime_ns == 0
             || self.start_boottime_ns > self.started_ns
@@ -156,7 +157,8 @@ impl TcpRecord {
             || self.flags & !BYTES != 0
             || (self.flags == 0 && (self.sent != 0 || self.received != 0))
             || (self.flags == BYTES
-                && (self.origin == LISTEN || !matches!(self.phase, TRANSFER | CLOSED | FAILED)))
+                && (self.origin == LISTEN
+                    || !matches!(self.phase, ESTABLISHED | TRANSFER | CLOSED | FAILED)))
             || !(0..=4095).contains(&self.errno)
             || (self.errno != 0 && !matches!(self.phase, CLOSED | FAILED))
             || e.reserved != [0; 3]

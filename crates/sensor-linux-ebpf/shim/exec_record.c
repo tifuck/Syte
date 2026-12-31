@@ -400,6 +400,8 @@ struct am_tcp_endpoints {
 	__u8 state, reserved[3];
 };
 
+// Each program needs its own CO-RE relocations in the linked object.
+__attribute__((always_inline))
 int am_tcp_endpoints(const void *sock, struct am_tcp_endpoints *out)
 {
 	const struct sock *sk = sock;

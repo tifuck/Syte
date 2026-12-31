@@ -6,7 +6,10 @@ use core::mem::{offset_of, size_of};
 
 use crate::connect::{AF_INET, AF_INET6};
 
-pub const UDP_ABI: u32 = (4 << 16) | 1;
+pub const UDP_ABI: u32 = (5 << 16) | 1;
+/// UDP_POLICY bits, set only on explicit opt-in.
+pub const ACTIVE: u32 = 1;
+pub const ACCOUNTING: u32 = 2;
 pub const UDP_RECORD_SIZE: usize = 96;
 pub const OPEN: u16 = 1;
 pub const BIND: u16 = 2;
@@ -45,7 +48,9 @@ pub struct UdpRecord {
     pub local_port: u16,
     pub remote_port: u16,
     pub remote_family: u16,
-    pub reserved: u16,
+    /// A measured zero-byte operation is different from accounting off.
+    pub measured: u8,
+    pub reserved: u8,
     pub local: [u8; 16],
     pub remote: [u8; 16],
 }
@@ -100,7 +105,8 @@ impl UdpRecord {
             local_port: get!(local_port, u16),
             remote_port: get!(remote_port, u16),
             remote_family: get!(remote_family, u16),
-            reserved: get!(reserved, u16),
+            measured: b[offset_of!(Self, measured)],
+            reserved: b[offset_of!(Self, reserved)],
             local: b[offset_of!(Self, local)..offset_of!(Self, remote)]
                 .try_into()
                 .ok()?,
@@ -125,8 +131,9 @@ impl UdpRecord {
             return None;
         }
         match r.operation {
-            SEND | RECEIVE if r.bytes <= i32::MAX as u32 => {}
-            OPEN | BIND | RELEASE if r.bytes == 0 && r.remote_family == 0 => {}
+            SEND | RECEIVE if r.measured == 1 && r.bytes <= i32::MAX as u32 => {}
+            SEND | RECEIVE if r.measured == 0 && r.bytes == 0 => {}
+            OPEN | BIND | RELEASE if r.measured == 0 && r.bytes == 0 && r.remote_family == 0 => {}
             _ => return None,
         }
         match r.remote_family {
@@ -163,6 +170,7 @@ impl UdpRecord {
             local_port,
             remote_port,
             remote_family,
+            measured,
             reserved
         );
         b[offset_of!(Self, local)..offset_of!(Self, remote)].copy_from_slice(&self.local);
@@ -190,6 +198,7 @@ mod tests {
             tgid: 3,
             start_boottime_ns: 12_345_678,
             at_ns: 15_000_000,
+            measured: 1,
             bytes: 40,
             cgroup: 81,
             remote,
@@ -266,6 +275,14 @@ mod tests {
             },
             UdpRecord {
                 remote: [1; 16],
+                ..record
+            },
+            UdpRecord {
+                measured: 0,
+                ..record
+            },
+            UdpRecord {
+                measured: 2,
                 ..record
             },
             UdpRecord {

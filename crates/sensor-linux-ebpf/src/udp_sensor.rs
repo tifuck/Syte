@@ -15,16 +15,19 @@ use aya_ebpf::{
         },
     },
     macros::{fentry, fexit, map},
-    maps::{PerCpuArray, RingBuf},
+    maps::{Array, PerCpuArray, RingBuf},
     programs::{FEntryContext, FExitContext},
 };
 use syte_sensor_linux_ebpf::{
     connect::{AF_INET, AF_INET6},
     udp::{
-        BIND, OPEN, RECEIVE, RELEASE, SEND, UDP_ABI, UdpRecord, counts, peer_header, transfer_bytes,
+        ACCOUNTING, ACTIVE, BIND, OPEN, RECEIVE, RELEASE, SEND, UDP_ABI, UdpRecord, counts,
+        peer_header, transfer_bytes,
     },
 };
 
+#[map]
+static UDP_POLICY: Array<u32> = Array::with_max_entries(1, 0);
 #[map]
 static UDP_EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
 #[map]
@@ -136,6 +139,10 @@ fn observe(
 ) -> Result<(), u32> {
     const SOCK_DGRAM: u16 = 2;
     const IPPROTO_UDP: u16 = 17;
+    let policy = UDP_POLICY.get(0).copied().unwrap_or_default();
+    if policy & ACTIVE == 0 {
+        return Ok(());
+    }
     if socket.is_null() {
         return Err(counts::UNREADABLE);
     }
@@ -177,7 +184,11 @@ fn observe(
         let mut msg = Message::default();
         // SAFETY: the wrapper's kernel msghdr is live until it returns.
         unsafe { am_udp_message(t.msg, &mut msg) };
-        r.bytes = transfer_bytes(t.result, t.size, t.flags | msg.flags).ok_or(counts::EXCLUDED)?;
+        let n = transfer_bytes(t.result, t.size, t.flags | msg.flags).ok_or(counts::EXCLUDED)?;
+        if policy & ACCOUNTING != 0 {
+            r.measured = 1;
+            r.bytes = n;
+        }
         peer(&msg, &mut r)?;
     }
     if operation != RELEASE {
