@@ -25,7 +25,11 @@ def record(seq, phase='attempt', key=CHILD, **extra):
     protocol = 'udp' if phase.startswith('udp_') else 'tcp'
     conn = dict(protocol=protocol, local=LOCAL, remote=PEER, direction='outbound')
     fact = dict(at='70', wall='99', phase=phase, socket=SOCK, connection=conn, actor='caller', process=key)
+    if phase in ('udp_send', 'udp_receive'):
+        fact['peer_source'] = 'message'
     fact.update(extra)
+    if 'remote' not in fact['connection']:
+        fact.pop('peer_source', None)
     return dict(boot_id='current', seq=str(seq), fact=fact)
 
 
@@ -145,7 +149,7 @@ class EvidenceChecks(unittest.TestCase):
         data = page(net.UDP, record(1, 'udp_send', traffic=dict(source='syscall', sent='90')))
         fact = data['records'][0]['fact']
         bucket = dict(start='10', end='90', socket=SOCK, process=CHILD,
-                      connection=fact['connection'], traffic=fact['traffic'])
+                      connection=fact['connection'], peer_source='message', traffic=fact['traffic'])
         data['traffic'].append(bucket)
         validate(data, net.UDP)
         net.check_bucket(data, fact, 'sent', 90)
@@ -154,6 +158,79 @@ class EvidenceChecks(unittest.TestCase):
         bucket['traffic'] = dict(source='socket_counter', sent='90')
         with self.assertRaisesRegex(RuntimeError, 'socket delta attributed'):
             validate(data, net.UDP)
+
+    def test_udp_open_and_bind_need_one_linked_lifetime(self):
+        opened = record(1, 'udp_open', PARENT, at='60', connection=dict(protocol='udp'))
+        bind = record(2, 'udp_bind', PARENT, at='65', connection=dict(protocol='udp', local=LOCAL))
+        data = page(net.UDP, bind, opened)
+        validate(data, net.UDP)
+        args = (LOCAL, SOCK, PARENT, '42', 50, 70)
+        net.check_lifecycle(data, *args)
+        for missing in (page(net.UDP, bind), page(net.UDP, opened)):
+            with self.assertRaisesRegex(net.Unavailable, 'missing udp_'):
+                net.check_lifecycle(missing, *args)
+        with self.assertRaisesRegex(net.Unavailable, 'missing udp_open'):
+            net.check_lifecycle(data, LOCAL, dict(SOCK, lifetime='91'), *args[2:])
+        with self.assertRaisesRegex(RuntimeError, 'wrong UDP open'):
+            net.check_lifecycle(data, LOCAL, SOCK, CHILD, *args[3:])
+        with self.assertRaisesRegex(RuntimeError, 'bind lifetime'):
+            net.check_lifecycle(data, *args[:-1], 64)
+        for change in (dict(remote=PEER), dict(direction='inbound')):
+            bad = record(2, 'udp_bind', PARENT, connection=dict(protocol='udp', local=LOCAL, **change))
+            with self.assertRaisesRegex(RuntimeError, 'invalid UDP bind'):
+                validate(page(net.UDP, bad), net.UDP)
+
+    def test_unknown_peer_is_absent_and_never_merged(self):
+        unnamed = dict(protocol='udp', local=LOCAL, direction='outbound')
+        traffic = dict(source='syscall', sent='90')
+        data = page(net.UDP, record(1, 'udp_send', connection=unnamed, traffic=traffic))
+        fact = data['records'][0]['fact']
+        bucket = dict(start='10', end='90', socket=SOCK, process=CHILD, connection=unnamed, traffic=traffic)
+        data['traffic'].append(bucket)
+        validate(data, net.UDP)
+        args = ('udp_send', LOCAL, SOCK, CHILD, '42', 60, 90)
+        self.assertIs(net.check_peerless(data, *args), fact)
+        net.check_bucket(data, fact, 'sent', 90)
+        with self.assertRaisesRegex(RuntimeError, 'wrong operation delta'):
+            net.check_peerless(data, *args[:-1], 89)
+        guessed = dict(bucket, connection=dict(unnamed, remote=PEER), peer_source='connected_socket')
+        data['traffic'].append(guessed)
+        validate(data, net.UDP)
+        with self.assertRaisesRegex(RuntimeError, 'credited to a known'):
+            net.check_peerless(data, *args)
+        data['traffic'].remove(guessed)
+        del bucket['socket']
+        with self.assertRaisesRegex(RuntimeError, 'bucket without a peer'):
+            validate(data, net.UDP)
+        data['traffic'].clear()
+        del fact['socket']
+        with self.assertRaisesRegex(RuntimeError, 'without direction, peer or socket'):
+            validate(data, net.UDP)
+
+    def test_peer_source_is_required_and_never_interchangeable(self):
+        traffic = dict(source='syscall', sent='90')
+        data = page(net.UDP, record(1, 'udp_send', peer_source='connected_socket', traffic=traffic))
+        validate(data, net.UDP)
+        fact = data['records'][0]['fact']
+        args = (data, 'udp_send', LOCAL, PEER, 'outbound', 'caller', CHILD, '42', 60)
+        net.operation(*args, 'connected_socket')
+        with self.assertRaisesRegex(RuntimeError, 'wrong peer source'):
+            net.operation(*args)
+        bucket = dict(start='10', end='90', socket=SOCK, process=CHILD, connection=fact['connection'],
+                      peer_source='message', traffic=traffic)
+        data['traffic'].append(bucket)
+        with self.assertRaisesRegex(net.Unavailable, 'missing caller accounting'):
+            net.check_measured(data, fact, 90)
+        bucket['peer_source'] = 'connected_socket'
+        net.check_measured(data, fact, 90)
+        for item in (bucket, fact):
+            del item['peer_source']
+            with self.assertRaisesRegex(RuntimeError, 'peer without its source'):
+                validate(data, net.UDP)
+            item['peer_source'] = 'connected_socket'
+        tcp = page(net.TCP, record(1, peer_source='message'))
+        with self.assertRaisesRegex(RuntimeError, 'source without a UDP peer'):
+            validate(tcp, net.TCP)
 
     def test_dns_wires_and_expiry(self):
         for family, _ in net.FAMILIES:

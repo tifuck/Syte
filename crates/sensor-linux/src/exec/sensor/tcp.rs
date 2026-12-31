@@ -111,6 +111,7 @@ impl TcpFact {
                 NetActor::Originator
             },
             connection: self.connection,
+            peer_source: None,
             process: Some(self.process),
             cgroup: self.cgroup,
             ifindex: None,

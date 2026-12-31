@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
 use syte_common::{
-    BootId, Connection, NameText, NetPhase, NetworkPage, NetworkRecord, ProcessKey, SocketKey,
-    Traffic,
+    BootId, Connection, NameText, NetPhase, NetworkPage, NetworkRecord, PeerSource, ProcessKey,
+    Protocol, SocketKey, Traffic,
 };
 
 use super::{reported, text};
@@ -28,9 +28,14 @@ fn actor(boot: BootId, process: Option<ProcessKey>) -> String {
     reported(process.map(|p| format!("{boot}/{p}")))
 }
 
-fn endpoints(c: &Connection, socket: Option<SocketKey>) -> String {
+fn endpoints(c: &Connection, source: Option<PeerSource>, socket: Option<SocketKey>) -> String {
+    let source = if c.protocol == Protocol::Udp && c.remote.is_some() {
+        format!(" peer_source={}", reported(source))
+    } else {
+        String::new()
+    };
     format!(
-        "{} direction={} local={} peer={} netns={} lifetime={}",
+        "{} direction={} local={} peer={}{source} netns={} lifetime={}",
         c.protocol,
         reported(c.direction),
         reported(c.local),
@@ -61,7 +66,7 @@ fn record(out: &mut String, row: &NetworkRecord) {
         row.boot_id,
         row.seq,
         f.at.as_nanos(),
-        endpoints(&f.connection, f.socket),
+        endpoints(&f.connection, f.peer_source, f.socket),
     );
     let _ = write!(
         out,
@@ -174,7 +179,7 @@ fn traffic(out: &mut String, page: &NetworkPage, filter: &NetworkFilter) {
             "  start_ns={} end_ns={} {}\n    caller={} exe_id={} {} up_B/s={} down_B/s={}",
             b.start.as_nanos(),
             b.end.as_nanos(),
-            endpoints(&b.connection, b.socket),
+            endpoints(&b.connection, b.peer_source, b.socket),
             actor(page.boot_id, b.process),
             reported(b.executable),
             counts(b.traffic),

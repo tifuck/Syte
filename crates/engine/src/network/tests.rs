@@ -1,8 +1,8 @@
 use std::net::Ipv4Addr;
 
 use syte_common::{
-    Argv, AuthEvent, AuthService, Connection, EventKey, Exec, Exit, FileId, HostId, NameText,
-    Outcome, PathText, ProcessRef, ProcessSnapshot, SensitiveRead, Severity, Traffic,
+    Argv, AuthEvent, AuthService, Confidence, Connection, EventKey, Exec, Exit, FileId, HostId,
+    NameText, Outcome, PathText, ProcessRef, ProcessSnapshot, SensitiveRead, Severity, Traffic,
 };
 
 use super::*;
@@ -21,9 +21,10 @@ fn at(seconds: u64) -> MonoTime {
 }
 
 fn fact(second: u64, phase: NetPhase) -> NetworkFact {
-    let listen = phase == NetPhase::Listen;
+    let listen = matches!(phase, NetPhase::Listen | NetPhase::UdpBind);
     let inbound = matches!(phase, NetPhase::Accept | NetPhase::UdpReceive);
-    let protocol = if matches!(phase, NetPhase::UdpSend | NetPhase::UdpReceive) {
+    let message = matches!(phase, NetPhase::UdpSend | NetPhase::UdpReceive);
+    let protocol = if message || phase == NetPhase::UdpBind {
         Protocol::Udp
     } else {
         Protocol::Tcp
@@ -46,6 +47,7 @@ fn fact(second: u64, phase: NetPhase) -> NetworkFact {
             local: Some("192.0.2.1:8080".parse().unwrap()),
             remote: (!listen).then(|| "198.51.100.4:443".parse().unwrap()),
         },
+        peer_source: message.then_some(PeerSource::Message),
         process: Some(KEY),
         actor: NetActor::Caller,
         cgroup: None,
@@ -184,6 +186,7 @@ fn only_an_actual_service_change_after_learning_is_reported() {
         (NetPhase::Listen, "network:listener-change"),
         (NetPhase::Accept, "network:inbound-change"),
         (NetPhase::Attempt, "network:service-change"),
+        (NetPhase::UdpBind, "network:udp-bind-change"),
     ] {
         let mut d = NetworkDetector::new(BOOT);
         for t in [1, 4, 27, 60, 80] {
@@ -485,6 +488,181 @@ fn udp_traffic_requires_per_operation_deltas_and_a_verified_caller() {
         }
     }
     assert_eq!(d.losses().accounting, 5);
+}
+
+#[test]
+fn unknown_peers_never_feed_peer_service_timing_or_volume_evidence() {
+    let mut d = NetworkDetector::new(BOOT);
+    for i in 0..8 {
+        let t = 1 + 60 * i;
+        for phase in [NetPhase::UdpSend, NetPhase::UdpReceive] {
+            let send = phase == NetPhase::UdpSend;
+            let bytes = Some(if i > 4 { 128 * MIB } else { MIB });
+            let mut f = fact(t + u64::from(send), phase);
+            f.connection.remote = None;
+            f.peer_source = None;
+            f.traffic = Some(Traffic {
+                source: ByteSource::Syscall,
+                sent: bytes.filter(|_| send),
+                received: bytes.filter(|_| !send),
+                sent_packets: None,
+                received_packets: None,
+            });
+            assert!(f.valid());
+            assert!(d.observe(&f).is_empty());
+        }
+    }
+    assert_eq!(d.losses(), NetworkLosses::default());
+    // Nothing above established a baseline for the first known peer.
+    assert_eq!(
+        rules(&d.observe(&fact(500, NetPhase::UdpSend))),
+        ["network:first-peer"]
+    );
+    let mut unknown = fact(501, NetPhase::UdpSend);
+    unknown.connection.remote = None;
+    unknown.peer_source = None;
+    assert!(d.observe_with(&unknown, WALL, Some(ip())).is_empty());
+    assert_eq!(d.losses().invalid, 1);
+}
+
+fn measured(second: u64, phase: NetPhase, source: PeerSource, bytes: u64) -> NetworkFact {
+    let mut f = fact(second, phase);
+    let send = phase == NetPhase::UdpSend;
+    f.peer_source = Some(source);
+    f.traffic = Some(Traffic {
+        source: ByteSource::Syscall,
+        sent: send.then_some(bytes),
+        received: (!send).then_some(bytes),
+        sent_packets: None,
+        received_packets: None,
+    });
+    assert!(f.valid());
+    f
+}
+
+#[test]
+fn a_connected_socket_peer_is_never_evidence_of_who_sent_a_datagram() {
+    for source in [Some(PeerSource::ConnectedSocket), None] {
+        let mut d = NetworkDetector::new(BOOT);
+        for t in [1, 61, 121, 181, 241] {
+            let bytes = if t == 241 { 128 * MIB } else { MIB };
+            let mut f = measured(t, NetPhase::UdpReceive, PeerSource::Message, bytes);
+            f.peer_source = source;
+            assert!(f.valid() && f.peer_evidence().is_none());
+            assert!(d.observe_with(&f, WALL, Some(ip())).is_empty());
+        }
+        // An unusable association is not a malformed input.
+        assert_eq!(d.losses(), NetworkLosses::default());
+    }
+    let mut d = NetworkDetector::new(BOOT);
+    let named = fact(1, NetPhase::UdpReceive);
+    assert_eq!(
+        rules(&d.observe_with(&named, WALL, Some(ip()))),
+        ["network:listed-peer"]
+    );
+}
+
+#[test]
+fn connected_sends_feed_evidence_but_stay_labelled_and_apart_from_named_peers() {
+    let mut d = NetworkDetector::new(BOOT);
+    let mut alerter = Alerter::new();
+    let raise = |alerter: &mut Alerter, finding: NetworkFinding| {
+        let t = finding.evidence().at;
+        let Some(AlertOutcome::Raise(raise)) = alerter.network(finding, t, WALL) else {
+            panic!("expected a new alert")
+        };
+        let EventPayload::AlertRaise(alert) = raise.event.payload else {
+            panic!()
+        };
+        alert
+    };
+    let source = PeerSource::ConnectedSocket;
+    let mut hits = d.observe_with(
+        &measured(1, NetPhase::UdpSend, source, MIB),
+        WALL,
+        Some(ip()),
+    );
+    assert_eq!(rules(&hits), ["network:listed-peer", "network:first-peer"]);
+    assert_eq!(hits[0].evidence().peer_source, Some(source));
+    let alert = raise(&mut alerter, hits.remove(0));
+    let title = alert.title.as_str().unwrap();
+    assert!(title.starts_with("UDP send matched an indicator"));
+    assert!(title.ends_with("(peer from the connected socket, not the message)"));
+    let parts = &alert.evidence.dedupe.as_ref().unwrap().object;
+    assert!(!parts.is_truncated() && !alert.title.is_truncated());
+    assert!(
+        parts
+            .items()
+            .iter()
+            .any(|p| p.value.as_str() == Some("udp:198.51.100.4:443 connected_socket"))
+    );
+    // The same named peer is a separate alert, not another count of this one.
+    let named = measured(2, NetPhase::UdpSend, PeerSource::Message, MIB);
+    let mut hits = d.observe_with(&named, WALL, Some(ip()));
+    assert_eq!(rules(&hits), ["network:listed-peer"]);
+    let alert = raise(&mut alerter, hits.remove(0));
+    assert!(!alert.title.as_str().unwrap().contains("connected socket"));
+
+    // Volume baselines of one source never vouch for the other.
+    let mut d = NetworkDetector::new(BOOT);
+    d.observe(&measured(1, NetPhase::UdpSend, source, MIB));
+    for t in [61, 121, 181] {
+        assert!(
+            d.observe(&measured(t, NetPhase::UdpSend, source, MIB))
+                .is_empty()
+        );
+    }
+    let named = measured(241, NetPhase::UdpSend, PeerSource::Message, 128 * MIB);
+    assert!(d.observe(&named).is_empty());
+    let findings = d.observe(&measured(242, NetPhase::UdpSend, source, 128 * MIB));
+    assert_eq!(rules(&findings), ["network:upload"]);
+
+    let mut d = NetworkDetector::new(BOOT);
+    let mut findings = Vec::new();
+    for t in [1, 21, 41, 61, 81, 101] {
+        findings.extend(d.observe(&measured(t, NetPhase::UdpSend, source, 1)));
+    }
+    assert_eq!(rules(&findings), ["network:first-peer", "network:periodic"]);
+}
+
+#[test]
+fn a_new_udp_port_is_informational_only_after_a_stable_baseline() {
+    let mut d = NetworkDetector::new(BOOT);
+    let bind = |t, local: &str| {
+        let mut f = fact(t, NetPhase::UdpBind);
+        f.connection.local = Some(local.parse().unwrap());
+        assert!(f.valid());
+        f
+    };
+    for t in [1, 20, 40, 65] {
+        assert!(d.observe(&bind(t, "0.0.0.0:5500")).is_empty());
+    }
+    assert!(d.observe(&bind(66, "127.0.0.1:5600")).is_empty());
+    let finding = d.observe(&bind(67, "0.0.0.0:5700")).pop().unwrap();
+    assert_eq!(finding.rule_id(), "network:udp-bind-change");
+    assert_eq!(finding.severity(), Severity::Info);
+    let Some(AlertOutcome::Raise(raise)) = Alerter::new().network(finding, at(68), WALL) else {
+        panic!()
+    };
+    let EventPayload::AlertRaise(alert) = raise.event.payload else {
+        panic!()
+    };
+    assert_eq!(
+        (alert.severity, alert.confidence),
+        (Severity::Info, Confidence::Low)
+    );
+    assert_eq!(
+        alert.title.as_str(),
+        Some("UDP socket bound to a new port after 5 binds; no traffic implied")
+    );
+    let evidence = alert.evidence.connections.items();
+    assert_eq!((evidence[0].remote, evidence[0].direction), (None, None));
+    // A process that uses many ports has no stable baseline to change.
+    let mut d = NetworkDetector::new(BOOT);
+    for t in 0..20 {
+        let f = bind(1 + 20 * t, &format!("0.0.0.0:{}", 40_000 + t));
+        assert!(d.observe(&f).is_empty());
+    }
 }
 
 #[test]

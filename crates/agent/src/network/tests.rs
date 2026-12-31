@@ -37,6 +37,7 @@ fn attempt() -> NetworkFact {
             local: Some("192.0.2.1:40000".parse().unwrap()),
             remote: Some("192.0.2.4:443".parse().unwrap()),
         },
+        peer_source: None,
         process: Some(ProcessKey::new(7, 1)),
         actor: NetActor::Caller,
         cgroup: Some(7),

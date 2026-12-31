@@ -21,8 +21,8 @@ use aya_ebpf::{
 use syte_sensor_linux_ebpf::{
     connect::{AF_INET, AF_INET6},
     udp::{
-        ACCOUNTING, ACTIVE, BIND, OPEN, RECEIVE, RELEASE, SEND, UDP_ABI, UdpRecord, counts,
-        peer_header, transfer_bytes,
+        ACCOUNTING, ACTIVE, BIND, OPEN, PEER_CONNECTED, PEER_MESSAGE, RECEIVE, RELEASE, SEND,
+        UDP_ABI, UdpRecord, counts, peer_header, transfer_bytes,
     },
 };
 
@@ -32,6 +32,16 @@ static UDP_POLICY: Array<u32> = Array::with_max_entries(1, 0);
 static UDP_EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
 #[map]
 static UDP_COUNTS: PerCpuArray<u64> = PerCpuArray::with_max_entries(counts::LEN, 0);
+
+#[repr(C)]
+#[derive(Default)]
+struct Peer {
+    daddr: u32,
+    ifindex: i32,
+    port: u16,
+    state: u8,
+    reserved: u8,
+}
 
 #[repr(C)]
 #[derive(Default)]
@@ -57,6 +67,8 @@ unsafe extern "C" {
     fn am_udp_netns(sk: *const c_void) -> u32;
     fn am_udp_local4(sk: *const c_void) -> u32;
     fn am_udp_local6(sk: *const c_void) -> *const [u8; 16];
+    fn am_udp_peer(sk: *const c_void, out: *mut Peer);
+    fn am_udp_peer6(sk: *const c_void) -> *const [u8; 16];
     fn am_udp_message(msg: *const c_void, out: *mut Message);
     fn am_task_flags(task: *const c_void, out: *mut u32) -> i32;
     fn am_exec_start(task: *const c_void, out: *mut u64) -> i32;
@@ -66,7 +78,7 @@ unsafe extern "C" {
 // only the declared address fields; never follow msg_iter or control data.
 #[inline(always)]
 fn peer(msg: &Message, r: &mut UdpRecord) -> Result<(), u32> {
-    if msg.name == 0 || msg.len == 0 {
+    if msg.len == 0 {
         return Ok(());
     }
     if msg.len < 4 {
@@ -95,6 +107,40 @@ fn peer(msg: &Message, r: &mut UdpRecord) -> Result<(), u32> {
             _ => return Err(counts::UNREADABLE),
         }
     }
+    r.peer = PEER_MESSAGE;
+    Ok(())
+}
+
+// The destination a nameless operation used, or was filtered by. UDP marks
+// a connected socket TCP_ESTABLISHED; anything else has no peer to report.
+#[inline(always)]
+fn connected(sk: *const c_void, r: &mut UdpRecord) -> Result<(), u32> {
+    const TCP_ESTABLISHED: u8 = 1;
+    let mut p = Peer::default();
+    // SAFETY: the caller's typed live socket and writable scalar storage.
+    unsafe { am_udp_peer(sk, &mut p) };
+    if p.state != TCP_ESTABLISHED || p.port == 0 {
+        return Ok(());
+    }
+    let mut remote = [0; 16];
+    if r.family == AF_INET {
+        remote[..4].copy_from_slice(&p.daddr.to_ne_bytes());
+    } else {
+        // SAFETY: a field address in the same live socket, probe-read.
+        remote =
+            unsafe { bpf_probe_read_kernel(am_udp_peer6(sk)) }.map_err(|_| counts::UNREADABLE)?;
+    }
+    if u128::from_ne_bytes(remote) == 0 {
+        return Ok(());
+    }
+    // Only a link-local destination is scoped, by the bound interface.
+    if r.family == AF_INET6 && remote[0] == 0xfe && remote[1] & 0xc0 == 0x80 {
+        r.remote_scope = p.ifindex as u32;
+    }
+    r.remote = remote;
+    r.remote_family = r.family;
+    r.remote_port = u16::from_be(p.port);
+    r.peer = PEER_CONNECTED;
     Ok(())
 }
 
@@ -139,6 +185,7 @@ fn observe(
 ) -> Result<(), u32> {
     const SOCK_DGRAM: u16 = 2;
     const IPPROTO_UDP: u16 = 17;
+    const SOCKADDR_IN: i32 = 16;
     let policy = UDP_POLICY.get(0).copied().unwrap_or_default();
     if policy & ACTIVE == 0 {
         return Ok(());
@@ -147,6 +194,7 @@ fn observe(
         return Err(counts::UNREADABLE);
     }
     let mut meta = Socket::default();
+    let sk;
     let mut r = UdpRecord {
         abi: UDP_ABI,
         operation,
@@ -156,7 +204,7 @@ fn observe(
     // SAFETY: socket is the hook's typed argument, still live on return
     // (on entry for release). The shims read only CO-RE socket fields.
     unsafe {
-        let sk = am_udp_sk(socket);
+        sk = am_udp_sk(socket);
         if sk.is_null() || (operation != OPEN && am_udp_file(socket).is_null()) {
             return Ok(());
         }
@@ -189,7 +237,15 @@ fn observe(
             r.measured = 1;
             r.bytes = n;
         }
-        peer(&msg, &mut r)?;
+        if msg.name == 0 {
+            connected(sk, &mut r)?;
+        } else if family == AF_INET6 && operation == SEND && msg.len == SOCKADDR_IN {
+            // Kernels before 6.3 without the stable fix return from an
+            // IPv4-mapped send with msg_name in udpv6_sendmsg's dead frame.
+            // It looks like a caller's sockaddr_in, so the peer is unknown.
+        } else {
+            peer(&msg, &mut r)?;
+        }
     }
     if operation != RELEASE {
         caller(&mut r)?;

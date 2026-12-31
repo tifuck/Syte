@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use syte_common::{
     BootId, ByteSource, Direction, DnsEvidence, Event, EventId, EventKind, EventPayload, MonoTime,
-    NetActor, NetPhase, NetworkFact, ProcessKey, Protocol, SocketKey, WallTime,
+    NetActor, NetPhase, NetworkFact, PeerSource, ProcessKey, Protocol, SocketKey, WallTime,
 };
 
 pub use evidence::{
@@ -82,7 +82,7 @@ struct State {
     periods: Table<Route, Period, 2048>,
     failures: Table<Route, Distinct<5>, 1024>,
     counters: Table<SocketKey, Counters, 2048>,
-    volumes: Table<(Route, ByteSource), Volumes, 1024>,
+    volumes: Table<(Route, ByteSource, Option<PeerSource>), Volumes, 1024>,
     labels: Table<(Subject, SocketAddr, u64), Distinct<10>, 256>,
     budgets: [(u64, usize); 3],
 }
@@ -322,7 +322,10 @@ impl NetworkDetector {
             _ => None,
         };
         let mut out = Vec::new();
-        if let Some(hit) = hit {
+        // A peer only associated with a receive is not a sender to look up.
+        if let Some(hit) = hit
+            && (fact.connection.remote.is_none() || fact.peer_evidence().is_some())
+        {
             if let Some(list) = hit.for_peer(fact, wall) {
                 self.push(&mut out, &ev, Signal::ListedPeer(list));
             } else {
@@ -370,7 +373,8 @@ impl NetworkDetector {
             return;
         }
         let endpoint = match fact.phase {
-            Listen | Accept => connection.local.map(canonical),
+            Listen | Accept | UdpBind => connection.local.map(canonical),
+            // A send to an unknown peer has no destination to compare.
             Attempt | UdpSend => remote,
             _ => None,
         };
@@ -386,6 +390,7 @@ impl NetworkDetector {
             let signal = match fact.phase {
                 Listen => Signal::Listener { start, count },
                 Accept => Signal::Inbound { start, count },
+                UdpBind => Signal::Bind { start, count },
                 _ => Signal::Service { start, count },
             };
             self.push(out, ev, signal);
@@ -418,8 +423,10 @@ impl NetworkDetector {
         ev: &NetworkEvidence,
         out: &mut Vec<NetworkFinding>,
     ) {
+        // Volume baselines are per peer. Never pool or guess unknown peers, or
+        // credit received bytes to a peer the message did not name.
         let (Some(socket), Some(peer), Some(traffic)) =
-            (fact.socket, fact.connection.remote, fact.traffic)
+            (fact.socket, fact.peer_evidence(), fact.traffic)
         else {
             return;
         };
@@ -464,10 +471,12 @@ impl NetworkDetector {
             fact.connection.protocol == Protocol::Udp,
             canonical(peer),
         );
-        let group =
-            self.state
-                .volumes
-                .slot((route, traffic.source), now, HISTORY, &mut self.losses);
+        let group = self.state.volumes.slot(
+            (route, traffic.source, fact.peer_source),
+            now,
+            HISTORY,
+            &mut self.losses,
+        );
         let signals = group.add(at, bytes, traffic.source, &mut self.losses);
         for signal in signals.into_iter().flatten() {
             self.push(out, &evidence, signal);
@@ -537,7 +546,7 @@ impl NetworkDetector {
     fn push(&mut self, out: &mut Vec<NetworkFinding>, ev: &NetworkEvidence, signal: Signal) {
         let class = match signal {
             Signal::ListedPeer(_) | Signal::ListedDomain(_) => 0,
-            Signal::FirstPeer | Signal::Periodic { .. } => 1,
+            Signal::FirstPeer | Signal::Periodic { .. } | Signal::Bind { .. } => 1,
             _ => 2,
         };
         let (start, count) = &mut self.state.budgets[class];

@@ -16,6 +16,10 @@ document.addEventListener('DOMContentLoaded', () => {
   const udp = { protocol: 'udp', local: '192.0.2.1:4300', remote: '192.0.2.2:53', direction: 'outbound' };
   const fact = { connection, socket, process, at: at(2), wall, phase: 'failed', actor: 'originator', errno: 111, started: at(4), cgroup: '7', ifindex: 5 };
   const sent = { start: at(4), end: at(2), process, executable, socket, connection: udp, traffic: { source: 'syscall', sent: '4096' } };
+  // A connected socket names no peer. A bind has neither a peer nor a direction.
+  const unnamed = { protocol: 'udp', local: udp.local, direction: 'outbound' };
+  const operation = { at: at(2), wall, phase: 'udp_send', actor: 'caller', socket, process, connection: unnamed, traffic: { source: 'syscall', sent: '512' } };
+  const bind = { at: at(3), wall, phase: 'udp_bind', actor: 'caller', socket, process, connection: { protocol: 'udp', local: '[::]:4300' } };
   const dns = { at: at(2), local: udp.local, remote: udp.remote, netns: socket.netns, question: 'example.com', qtype: 1, requester: process };
   const context = { peer: '2001:db8::2', prefix: '2001:db8::', prefix_len: 32, source: 'Example local snapshot', generation,
     country: 'Example', country_code: 'XX', asn: 64512, organization: '<Example> ASN', published: '1', expires: String(BigInt(wall) + 60000000000n) };
@@ -132,9 +136,25 @@ document.addEventListener('DOMContentLoaded', () => {
       p => { p.dns[0].question = '<bad>'; }, p => { p.dns[0].payload = 'extra'; }, p => { p.dns[1].expires = p.at; },
       p => { p.dns[1].ttl_s = 1; }, p => { p.traffic[0].start = p.traffic[0].end; }, p => { p.traffic[0].traffic.sent = 1; },
       p => { p.traffic.at(-1).process = process; }, p => { p.traffic = Array(65).fill(sent); }, p => { p.records = { items: [], truncated: true }; },
+      p => { p.records[0].fact = { ...operation, connection: { ...unnamed, remote: '0.0.0.0:0' } }; },
+      p => { p.records[0].fact = { ...operation, connection: { ...unnamed, direction: 'inbound' } }; },
+      p => { p.records[0].fact = { ...operation, connection: { ...unnamed, direction: undefined } }; },
+      p => { p.records[0].fact = { ...operation, socket: undefined }; },
+      p => { p.records[0].fact = { ...bind, connection: { ...bind.connection, remote: '[2001:db8::2]:53' } }; },
+      p => { p.records[0].fact = { ...bind, connection: { ...bind.connection, direction: 'inbound' } }; },
+      p => { p.records[0].fact = { ...bind, connection: { protocol: 'udp' } }; },
+      p => { p.records[0].fact = { ...bind, connection: { ...bind.connection, protocol: 'tcp' } }; },
+      p => { p.records[0].fact = { ...bind, actor: 'unknown', process: undefined }; delete p.records[0].executable; },
+      p => { p.records[0].fact = { ...bind, traffic: operation.traffic }; },
+      p => { p.traffic[0].connection = { ...unnamed, remote: '0.0.0.0:0' }; }, p => { p.traffic[0].connection = { ...unnamed, protocol: 'tcp' }; },
+      p => { p.traffic[0].connection = { protocol: 'udp', local: udp.local }; }, p => { p.traffic[0].connection = unnamed; delete p.traffic[0].socket; },
+      p => { p.traffic.at(-1).connection = unnamed; },
+      p => { p.records[0].fact = { ...operation, peer_source: 'message' }; }, p => { p.records[0].fact = { ...bind, peer_source: 'message' }; },
+      p => { p.records[0].fact.peer_source = 'message'; }, p => { p.traffic[0].peer_source = 'resolver'; }, p => { p.traffic.at(-1).peer_source = 'message'; },
       p => { p.context[0].expires = p.wall; }, p => { p.context[0].prefix = '2001:db8:1::'; }, p => { p.context[0].peer = '192.0.2.7'; }
     ]) {
-      change = mutation;
+      // Drop undefined members, as a real JSON reply would.
+      change = p => { mutation(p); for (const row of Array.isArray(p.records) ? p.records : []) row.fact = JSON.parse(JSON.stringify(row.fact)); };
       const rejected = await Agent.network({}, { boot_id }).then(() => false, e => e.title === 'Invalid response');
       assert(rejected, `Accepted malformed network reply: ${mutation}`);
     }
@@ -183,6 +203,34 @@ document.addEventListener('DOMContentLoaded', () => {
       Desktop.go('network', 'evidence');
       await ready();
     }
+    change = p => {
+      p.records = [
+        { boot_id, seq: '55', executable, fact: { ...operation, phase: 'udp_receive', peer_source: 'connected_socket', connection: { ...udp, direction: 'inbound' }, traffic: { source: 'syscall', received: '64' } } },
+        { boot_id, seq: '54', executable, fact: { ...operation, peer_source: 'message', connection: udp } },
+        { boot_id, seq: '53', executable, fact: operation }, { boot_id, seq: '52', fact: bind },
+        { boot_id, seq: '51', fact: { ...bind, at: at(4), phase: 'udp_open', connection: { protocol: 'udp' } } }
+      ];
+      p.traffic = [{ ...sent, peer_source: 'message' }, { ...sent, connection: unnamed, traffic: operation.traffic },
+        { ...sent, peer_source: 'connected_socket', traffic: { source: 'syscall', sent: '256' } },
+        { ...sent, peer_source: 'connected_socket', connection: { ...udp, direction: 'inbound' }, traffic: { source: 'syscall', received: '64' } }];
+      delete p.context;
+    };
+    click('Newest');
+    await ready();
+    q('.net-app details').open = true;
+    checkWidth();
+    const peers = [...document.querySelectorAll('.net-app section')].map(s => s.textContent);
+    assert(has('Sent 4.75 KiB') && document.querySelectorAll('.net-app').length === 1 && peers.length === 4 &&
+      peers.some(s => s.includes('Peer 192.0.2.2:53 (named by message)') && s.includes('Bytes sent: 4096 ')) &&
+      peers.some(s => s.includes('Peer 192.0.2.2:53 (from connected socket)') && s.includes('Bytes sent: 256 ')) &&
+      peers.some(s => s.includes('Peer 192.0.2.2:53 (from connected socket, sender not verified)') && s.includes('Received: 64 ')) &&
+      peers.some(s => s.includes('Unknown peer') && s.includes('Bytes sent: 512 ') && !s.includes('192.0.2.2')), 'Unknown or connected peer omitted or merged into a named one');
+    click('History');
+    const summaries = [...document.querySelectorAll('.net-results summary')].map(s => s.textContent);
+    assert(summaries[0].includes('UDP Received · 192.0.2.2:53 (from connected socket, sender not verified)') && has('(named by message)') &&
+      summaries[2].includes('UDP Sent · Unknown peer') && summaries[3].includes('UDP Bound · [::]:4300') && summaries[4].includes('UDP Opened') &&
+      has('No peer reported') && has('neither a listener nor inbound traffic') && !has('0.0.0.0'), 'Misreported bind, open or unknown peer');
+    click('Applications');
     change = p => {
       p.coverage.history_ms = 0;
       p.next_before = '50';

@@ -6,7 +6,7 @@ use core::mem::{offset_of, size_of};
 
 use crate::connect::{AF_INET, AF_INET6};
 
-pub const UDP_ABI: u32 = (5 << 16) | 1;
+pub const UDP_ABI: u32 = (5 << 16) | 2;
 /// UDP_POLICY bits, set only on explicit opt-in.
 pub const ACTIVE: u32 = 1;
 pub const ACCOUNTING: u32 = 2;
@@ -16,6 +16,14 @@ pub const BIND: u16 = 2;
 pub const SEND: u16 = 3;
 pub const RECEIVE: u16 = 4;
 pub const RELEASE: u16 = 5;
+/// The remote endpoint was supplied or returned with this message.
+pub const PEER_MESSAGE: u8 = 1;
+/// The message named no address; the remote endpoint is the destination of
+/// the connected socket when the operation returned. Another thread can
+/// connect or disconnect the socket during the call, a corked send keeps an
+/// earlier destination, and a datagram queued before connect(2) can come
+/// from another source. Never proof of who sent a received datagram.
+pub const PEER_CONNECTED: u8 = 2;
 
 /// Indexes of the per-CPU UDP_COUNTS map. Failed operations and non-UDP
 /// sockets are not losses. Runs skipped by the kernel cannot be counted.
@@ -29,8 +37,8 @@ pub mod counts {
 
 /// Host byte order except addresses. The local endpoint is a socket
 /// snapshot, possibly a wildcard, not a routed source or destination.
-/// Only a name explicitly supplied or returned with this operation can
-/// populate the remote endpoint; a zero family denotes no such name.
+/// A zero remote family denotes an unknown peer. Otherwise `peer` tells
+/// where the remote endpoint came from.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UdpRecord {
@@ -50,7 +58,8 @@ pub struct UdpRecord {
     pub remote_family: u16,
     /// A measured zero-byte operation is different from accounting off.
     pub measured: u8,
-    pub reserved: u8,
+    /// Zero, `PEER_MESSAGE` or `PEER_CONNECTED`.
+    pub peer: u8,
     pub local: [u8; 16],
     pub remote: [u8; 16],
 }
@@ -106,14 +115,13 @@ impl UdpRecord {
             remote_port: get!(remote_port, u16),
             remote_family: get!(remote_family, u16),
             measured: b[offset_of!(Self, measured)],
-            reserved: b[offset_of!(Self, reserved)],
+            peer: b[offset_of!(Self, peer)],
             local: b[offset_of!(Self, local)..offset_of!(Self, remote)]
                 .try_into()
                 .ok()?,
             remote: b[offset_of!(Self, remote)..].try_into().ok()?,
         };
         if r.abi != UDP_ABI
-            || r.reserved != 0
             || r.at_ns == 0
             || r.cookie == 0
             || r.netns == 0
@@ -140,6 +148,14 @@ impl UdpRecord {
             0 if r.remote_port == 0 && r.remote_scope == 0 && r.remote == [0; 16] => {}
             AF_INET if r.remote_scope == 0 && r.remote[4..] == [0; 12] => {}
             AF_INET6 if r.family == AF_INET6 => {}
+            _ => return None,
+        }
+        match r.peer {
+            0 if r.remote_family == 0 => {}
+            PEER_MESSAGE if r.remote_family != 0 => {}
+            // The socket's own family, and never a cleared destination.
+            PEER_CONNECTED
+                if r.remote_family == r.family && r.remote_port != 0 && r.remote != [0; 16] => {}
             _ => return None,
         }
         Some(r)
@@ -171,7 +187,7 @@ impl UdpRecord {
             remote_port,
             remote_family,
             measured,
-            reserved
+            peer
         );
         b[offset_of!(Self, local)..offset_of!(Self, remote)].copy_from_slice(&self.local);
         b[offset_of!(Self, remote)..].copy_from_slice(&self.remote);
@@ -192,6 +208,7 @@ mod tests {
             family: AF_INET,
             remote_family: AF_INET,
             remote_port: 7,
+            peer: PEER_MESSAGE,
             local_port: 40123,
             cookie: u64::MAX,
             netns: 2,
@@ -239,6 +256,21 @@ mod tests {
             assert!(UdpRecord::decode(&bytes[..n]).is_none());
         }
         assert!(UdpRecord::decode(&[0; UDP_RECORD_SIZE + 1]).is_none());
+        for valid in [
+            UdpRecord {
+                peer: PEER_CONNECTED,
+                ..record
+            },
+            UdpRecord {
+                peer: 0,
+                remote_family: 0,
+                remote_port: 0,
+                remote: [0; 16],
+                ..record
+            },
+        ] {
+            assert_eq!(UdpRecord::decode(&valid.to_bytes()), Some(valid));
+        }
         for invalid in [
             UdpRecord {
                 abi: UDP_ABI + 1,
@@ -249,8 +281,28 @@ mod tests {
                 ..record
             },
             UdpRecord { netns: 0, ..record },
+            UdpRecord { peer: 0, ..record },
+            UdpRecord { peer: 3, ..record },
             UdpRecord {
-                reserved: 1,
+                peer: PEER_CONNECTED,
+                remote_port: 0,
+                ..record
+            },
+            UdpRecord {
+                peer: PEER_CONNECTED,
+                remote: [0; 16],
+                ..record
+            },
+            UdpRecord {
+                peer: PEER_CONNECTED,
+                family: AF_INET6,
+                ..record
+            },
+            UdpRecord {
+                peer: PEER_CONNECTED,
+                remote_family: 0,
+                remote_port: 0,
+                remote: [0; 16],
                 ..record
             },
             UdpRecord {

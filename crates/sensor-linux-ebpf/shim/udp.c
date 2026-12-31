@@ -46,6 +46,29 @@ const struct in6_addr *am_udp_local6(const struct sock *sk)
 	return __builtin_preserve_access_index(&sk->__sk_common.skc_v6_rcv_saddr);
 }
 
+struct am_udp_peer {
+	__u32 daddr;
+	__s32 ifindex;
+	__be16 port;
+	__u8 state, reserved;
+};
+
+// The destination of a connected socket (sock_common, network byte order).
+// Disconnect clears the state, port and IPv4 address, not the IPv6 one, so
+// neither address means anything without TCP_ESTABLISHED and a port.
+void am_udp_peer(const struct sock *sk, struct am_udp_peer *out)
+{
+	out->state = __builtin_preserve_access_index(sk->__sk_common.skc_state);
+	out->port = __builtin_preserve_access_index(sk->__sk_common.skc_dport);
+	out->daddr = __builtin_preserve_access_index(sk->__sk_common.skc_daddr);
+	out->ifindex = __builtin_preserve_access_index(sk->__sk_common.skc_bound_dev_if);
+}
+
+const struct in6_addr *am_udp_peer6(const struct sock *sk)
+{
+	return __builtin_preserve_access_index(&sk->__sk_common.skc_v6_daddr);
+}
+
 struct am_udp_message {
 	__u64 name;
 	__s32 len;

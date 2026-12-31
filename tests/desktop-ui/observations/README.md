@@ -48,7 +48,7 @@ Use an offline browser with UTC and en-US. Open the file with
 then run `await window.checkNetwork()` on a fresh document at 1280×800,
 900×600 and 450×300. This supplement includes the older observation cases
 above. The new case checks interval rates, missing directions, zero bytes,
-exact large counts, unattributed counters, filters, earlier runs, opaque
+exact large counts, unattributed counters, unknown UDP peers, binds, filters, earlier runs, opaque
 pagination, coverage, stale replies, DNS expiry, policy changes, disabled,
 paused, refused and unsupported reads. The local address context is synthetic,
 not a data source. No bridge request contacts a real CLI or agent.

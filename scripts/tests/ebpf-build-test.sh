@@ -77,7 +77,16 @@ fields() {
 			type=socket fields sk
 			if [ "$op" != open ]; then type=socket fields file; fi
 			if [ "$op" != release ]; then type=task_struct fields flags group_leader start_boottime; fi
-			case $op in send | recv) type=msghdr fields msg_name msg_namelen msg_flags ;; esac
+			case $op in
+			send | recv)
+				type=msghdr fields msg_name msg_namelen msg_flags
+				type=sock fields __sk_common.skc_state __sk_common.skc_dport
+				case $f in
+				4) type=sock fields __sk_common.skc_daddr ;;
+				6) type=sock fields __sk_common.skc_v6_daddr __sk_common.skc_bound_dev_if ;;
+				esac
+				;;
+			esac
 		done
 	done
 	# A shared shim with the right field but no call from any program.
@@ -134,5 +143,18 @@ for scope in udp4_send udp6_recv; do
 		exit 1
 	fi
 	grep -Fxq "ebpf-build: no CO-RE record for msghdr::msg_name ($scope)" "$tmp/error"
+done
+for want in udp4_send:skc_state udp4_recv:skc_daddr udp6_send:skc_v6_daddr udp6_recv:skc_dport udp6_send:skc_bound_dev_if; do
+	scope=${want%:*}
+	field=__sk_common.${want#*:}
+	awk -v name="<$scope>:" -v field="$field " '
+		/^[0-9a-f]+ </ { omit = ($2 == name) }
+		!omit || !index($0, "sock::" field)
+	' "$tmp/full" >"$tmp/missing"
+	if sh scripts/ebpf-build.sh --check-sensor-listing "$tmp/missing" >/dev/null 2>"$tmp/error"; then
+		echo "FAIL: $scope borrowed a connected peer read" >&2
+		exit 1
+	fi
+	grep -Fxq "ebpf-build: no CO-RE record for sock::$field ($scope)" "$tmp/error"
 done
 echo 'PASS: complete sensor listing, program-local, flow, TCP and UDP fields'

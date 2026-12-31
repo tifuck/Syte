@@ -96,8 +96,20 @@ Programs and record layouts:
   stream and, separately, successful operation byte counts. `UDP_EVENTS`
   (256 KiB) carries 96-byte `UDP_ABI` records, including socket namespace
   and cookie. No packet counts, payload, ancillary data or pointer values.
-  A measured zero is explicit. A transfer without a message address has
-  no peer. No coverage claims for routing, forwarding, tunnel interfaces,
+  A measured zero is explicit. `peer` tells where the remote endpoint came
+  from. `PEER_MESSAGE` was supplied or returned with the message. Without a
+  message address, `PEER_CONNECTED` is the socket's destination on return,
+  only in state `TCP_ESTABLISHED` (how UDP marks connect(2)) with a nonzero
+  port and address. Disconnect clears the state, port and IPv4 address but
+  leaves the old IPv6 address, which is therefore never read alone. IPv6
+  sockets hold an IPv4 destination in mapped form; only a link-local one has
+  a scope, from the bound interface. The connected source is weaker: another
+  thread can reconnect or disconnect during the call, a datagram queued
+  before connect(2) can come from elsewhere, and a corked send keeps an
+  earlier destination. Otherwise there is no peer. An `AF_INET6` send with a
+  16-byte address also has none: kernels before 6.3 without the stable fix
+  leave `msg_name` of an IPv4-mapped send in a dead stack frame that looks
+  the same. No coverage claims for routing, forwarding, tunnel interfaces,
   offload or delivery. `UDP_COUNTS` separates output losses, unreadable
   fields, excluded workers and excluded transfers (including peeks and
   truncated reads). Neither optional stream measures kernel-skipped runs.
