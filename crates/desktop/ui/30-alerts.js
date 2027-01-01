@@ -292,7 +292,7 @@
       }
     });
     copy.setAttribute('aria-label', row.activity ? 'Copy activity ID' : 'Copy alert ID');
-    bar.append(el('span', `alert-tag ${tone(row.severity)}`, titleCase(row.severity) || 'Severity unknown'),
+    bar.append(el('span', `alert-tag pill ${tone(row.severity)}`, titleCase(row.severity) || 'Severity unknown'),
       el('span', 'alert-state', row.activity ? 'Activity' : titleCase(row.state)));
     const when = wall(evt.payload.evidence.last_seen ?? evt.ts_wall);
     const info = el('p', 'muted', `${when} UTC · Rule `);

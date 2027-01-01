@@ -87,10 +87,10 @@ summary::before {
   width: 14px;
   height: 14px;
   color: var(--muted);
-  background: linear-gradient(currentColor, currentColor) center / 12px 1.5px no-repeat,
-              linear-gradient(currentColor, currentColor) center / 1.5px 12px no-repeat;
+  background: linear-gradient(currentColor, currentColor) center / 12px 2px no-repeat,
+              linear-gradient(currentColor, currentColor) center / 2px 12px no-repeat;
 }
-details[open] > summary::before { background-size: 12px 1.5px, 0 0; color: var(--accent); }
+details[open] > summary::before { background-size: 12px 2px, 0 0; color: var(--accent); }
 summary:hover { color: var(--accent); }
 button[aria-pressed="true"] { background-color: var(--text); color: var(--side); }
 button:hover:not(:disabled), select:hover:not(:disabled) { background-color: var(--picked); color: var(--text); }

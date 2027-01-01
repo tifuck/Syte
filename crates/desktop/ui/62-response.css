@@ -55,7 +55,7 @@
   text-align: left;
   line-height: 1.35;
 }
-.records-page.selected .records-row[aria-current] { background: var(--picked); }
+.records-page.selected .records-row[aria-current] { background: var(--raise); }
 .records-page .records-row > *, .records-page .records-main > * {
   display: block;
   min-width: 0;
@@ -89,9 +89,9 @@
   gap: 4px 10px;
   padding: 8px var(--gap);
   font-size: 13px;
-  border-bottom: 1px solid var(--line2);
 }
-.records-page .records-back { display: flex; gap: 4px; align-items: center; margin-right: auto; }
+.records-page .records-back { margin-right: auto; padding-inline: 8px; color: var(--accent); background: transparent; font-weight: 550; }
+.records-page .records-detail h2 { font-size: 22px; }
 .records-page .records-detail details { margin-top: var(--gap); border-top: 1px solid var(--line); font-size: 13px; }
 .records-page .records-detail summary { padding-top: 8px; }
 .records-page .records-scroll { container-type: inline-size; padding: var(--gap); overflow: auto; overscroll-behavior: contain; }

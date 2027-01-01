@@ -378,7 +378,7 @@ const agentCoverage = (() => {
 
   function alertLink(a) {
     const row = button('', () => focusAlert(a), 'ov-link');
-    row.append(el('span', '', a.title), el('small', '', `${a.severity} · ${a.state}`));
+    row.append(el('span', '', a.title), el('small', 'ov-facts', `${a.severity} · ${a.state}`));
     return row;
   }
 
@@ -653,7 +653,6 @@ const agentCoverage = (() => {
       const art = svg('svg', { viewBox: '0 0 20 100', preserveAspectRatio: 'none', 'aria-hidden': true });
       art.append(svg('rect', { x: 0, y: 100 - height, width: 20, height, rx: 1.5 }));
       const marker = el('span', open ? 'ov-marker' : '', bin.length);
-      if (open) art.append(svg('circle', { cx: 10, cy: 100 - height + 5, r: 3, fill: 'var(--bg)' }));
       bar.append(marker, art);
       bars.append(bar);
     });

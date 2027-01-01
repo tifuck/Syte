@@ -113,7 +113,7 @@
   padding: 20px;
   outline-offset: -3px;
 }
-.alert-page .alert-body h2 { font-size: 18px; }
+.alert-page .alert-body h2 { font-size: 22px; }
 .alert-page .alert-body .muted, .alert-page .alert-note { font-size: 13px; color: var(--muted); }
 .alert-page .alert-warning { color: var(--mid); margin: 6px 0; }
 .alert-page .alert-context summary { font-size: 13px; color: var(--accent); gap: 6px; }

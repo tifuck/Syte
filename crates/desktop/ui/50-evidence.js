@@ -258,7 +258,7 @@ const networkEvidence = (() => {
     const { process, executable, traffic } = rows[0];
     const names = new Set(rows.map(b => imageName(b.process, b.executable)));
     const name = names.size === 1 && names.values().next().value;
-    heading.append(el('h3', '', name || (process ? 'Unnamed application' : 'Unattributed')), el('small', '', source(traffic)));
+    heading.append(name ? Desktop.tile(name) : Desktop.glyph('processes'), el('h3', '', name || (process ? 'Unnamed application' : 'Unattributed')), el('small', '', source(traffic)));
     if (process) {
       const history = button('Filter history', () => inspect(history, executable ?? key(process)), 'shell-link');
       heading.append(history);

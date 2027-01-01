@@ -9,7 +9,8 @@
 .net-evidence .net-state { margin-right: auto; font-size: 13px; }
 .net-evidence .net-state:not(:first-child) { margin-left: 6px; }
 .net-evidence .net-line h2 { font-size: 18px; }
-.net-evidence .net-line input { flex: 1 1 180px; }
+.net-evidence .net-line input { flex: 1 1 180px; max-width: clamp(320px, 33vw, 440px); }
+.net-evidence .net-filters > button { margin-left: auto; }
 .net-evidence .net-tabs button { border-color: transparent; }
 .net-evidence .net-tabs button[aria-pressed="false"]:not(:hover) { background-color: transparent; color: var(--muted); }
 .net-evidence .net-report { font-size: 13px; }
@@ -65,6 +66,8 @@
 .net-evidence .net-sent meter::-webkit-meter-optimum-value { background: var(--text); }
 .net-evidence .net-received meter::-webkit-meter-optimum-value { background: var(--accent); }
 .net-evidence .net-received { color: var(--accent); }
+.net-evidence .net-app header { column-gap: 16px; }
+.net-evidence .net-app > :not(header) { margin-left: 56px; }
 @media (max-width: 939px) {
   .net-evidence { grid-template-columns: minmax(0, 1fr); gap: 8px; }
 }

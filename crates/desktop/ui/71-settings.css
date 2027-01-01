@@ -10,12 +10,12 @@
 .settings-mode, .settings-configured { text-transform: capitalize; }
 .settings-mode {
   justify-self: start;
-  color: var(--accent);
-  background: var(--tint);
-  padding: 2px 10px;
-  border-radius: 8px;
-  font-weight: 600;
+  padding: 3px 12px;
+  border-radius: 99px;
+  background: var(--raise);
+  font-weight: 550;
 }
+.settings-group > summary:hover { color: var(--text); }
 .settings-audit { color: var(--mid); }
 .settings-view label, .settings-actions {
   display: flex;

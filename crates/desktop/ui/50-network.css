@@ -101,7 +101,7 @@
   gap: 8px;
   flex: none;
 }
-.obs-view .obs-detail header { justify-content: space-between; padding: 8px 10px 8px 20px; border-bottom: 1px solid var(--line2); }
+.obs-view .obs-detail header { justify-content: space-between; padding: 8px 10px 0 20px; }
 .obs-view .obs-detail header button { border-color: transparent; }
 .obs-view .obs-detail footer { padding: 12px 20px; border-top: 1px solid var(--line2); }
 .obs-view .obs-facts { container-type: inline-size; flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 20px; scroll-padding: 20px; }

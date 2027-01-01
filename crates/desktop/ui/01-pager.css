@@ -38,8 +38,9 @@
 }
 .page-list > button { background: transparent; border: 0; border-radius: 16px; }
 .page-list > button[aria-pressed="true"] { background: var(--raise); color: var(--text); }
+.page-list > button:is([aria-pressed="true"], [aria-current]) .glyph:not(.hot, .warm) { background: var(--picked); }
 .page-list > button strong { font-size: 15px; font-weight: 550; letter-spacing: -.01em; }
-.page-list > button:hover:not(:disabled) { background-color: var(--panel); }
+.page-list > button:hover:not(:disabled, [aria-pressed="true"]) { background-color: var(--panel); }
 @media (max-height: 700px) { .page-list { --page-row: 56px; } }
 .page-list > button:focus-visible { outline-offset: -3px; }
 .page-footer {
