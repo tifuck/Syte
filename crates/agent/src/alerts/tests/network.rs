@@ -361,6 +361,55 @@ fn network_disabled_has_no_hooks_work_counters_or_rows() {
 }
 
 #[test]
+fn disabled_startup_reports_a_failed_purge_until_old_rows_are_erased() {
+    let tmp = TempDir::new("network-off-purge");
+    let state = tmp.path().join("state");
+    kept(&state);
+    let (mut path, _client, requests, stats) = detached();
+    let (mut writer, _forgotten) = worker_with(&tmp, Arc::clone(&path.shared));
+    let Some(refusing) = read_only(&state, || Store::open(&state).unwrap()) else {
+        return;
+    };
+    let writable = std::mem::replace(&mut writer.store, refusing);
+    let (_hooks, _link) = path.connect_network(BOOT, &Config::default()).unwrap();
+    writer.run(requests.try_recv().unwrap());
+    writer.maintain_network();
+    let current = || {
+        let mut page =
+            Network::disabled_page(BOOT, NetworkParams::default(), &Default::default()).unwrap();
+        stats.include_network_purge(&mut page.coverage.checks);
+        assert!(page.valid() && !page.coverage.enabled && page.records.items().is_empty());
+        assert_eq!(page.gaps, Default::default());
+        page.coverage.checks
+    };
+    let checks = current();
+    assert!(
+        checks
+            .items()
+            .iter()
+            .any(|c| c.name.as_str() == "network_purge"
+                && c.state.as_str() == "degraded"
+                && c.reason.as_str() == "history_purge_failed")
+    );
+    assert!(
+        stats
+            .counters()
+            .iter()
+            .all(|c| !c.name.as_str().contains("network"))
+    );
+    writer.store = writable;
+    let deadline = Instant::now() + WAIT;
+    while let Some(history) = &writer.network {
+        assert!(Instant::now() < deadline);
+        thread::sleep(history.wake().saturating_duration_since(Instant::now()));
+        writer.maintain_network();
+        writer.turn_network();
+    }
+    assert!(rows(&state).is_empty());
+    assert!(current().items().iter().all(|c| c.state.as_str() == "off"));
+}
+
+#[test]
 fn history_stores_batches_serves_only_the_current_scope_and_clears_on_opt_out() {
     let mut fx = Fixture::new("network-history");
     let stats = fx.stats();

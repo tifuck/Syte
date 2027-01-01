@@ -134,7 +134,7 @@ pub(crate) struct OutputSample {
     pub indicators: State,
     pub store_available: bool,
     pub store_lost: bool,
-    pub prune_failed: bool,
+    pub purge_failed: bool,
 }
 
 pub(super) type Outputs = Box<
@@ -275,7 +275,7 @@ impl Network {
                 ("unavailable", "store_stopped")
             } else if let Some(reason) = inbox.history_error {
                 ("unavailable", reason)
-            } else if report.as_ref().is_some_and(|r| r.prune_failed) {
+            } else if report.as_ref().is_some_and(|r| r.purge_failed) {
                 ("degraded", "history_prune_failed")
             } else if store_loss.or(inbox.gaps.store).is_some_and(|n| n > 0)
                 || report.as_ref().is_some_and(|r| r.store_lost)
@@ -682,7 +682,7 @@ mod tests {
                 indicators: ("off", "no_approved_lists"),
                 store_available: true,
                 store_lost: false,
-                prune_failed: false,
+                purge_failed: false,
             })
         }));
         assert_eq!(read(), (Some(0), Some(0), Some(0)));

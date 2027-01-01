@@ -91,7 +91,7 @@ impl History {
         }
         match store.maintain_network(&scope, now, max_bytes) {
             Ok((_, sacrificed)) => {
-                self.link.stats.prune_failed.store(false, Ordering::Relaxed);
+                self.link.stats.purge_failed.store(false, Ordering::Relaxed);
                 if sacrificed != 0 {
                     self.no_space(sacrificed);
                 }
@@ -100,7 +100,7 @@ impl History {
                 scope.history_ms != 0
             }
             Err(e) => {
-                self.link.stats.prune_failed.store(true, Ordering::Relaxed);
+                self.link.stats.purge_failed.store(true, Ordering::Relaxed);
                 self.failed("removing old records", &e);
                 self.prune_at = Instant::now() + PRUNE_SOON;
                 true
@@ -120,13 +120,13 @@ impl History {
         let (removed, sacrificed) = match store.maintain_network(&scope, now, 0) {
             Ok(counts) => counts,
             Err(e) => {
-                self.link.stats.prune_failed.store(true, Ordering::Relaxed);
+                self.link.stats.purge_failed.store(true, Ordering::Relaxed);
                 self.failed("making room for alerts", &e);
                 self.alert_stored();
                 return false;
             }
         };
-        self.link.stats.prune_failed.store(false, Ordering::Relaxed);
+        self.link.stats.purge_failed.store(false, Ordering::Relaxed);
         if sacrificed != 0 {
             self.no_space(sacrificed);
         }

@@ -237,7 +237,7 @@ struct Stats {
     stored: AtomicU64,
     /// Refused, expired in the queue, or given up for alert space.
     store_lost: AtomicU64,
-    prune_failed: AtomicBool,
+    purge_failed: AtomicBool,
     /// Episodes without space beside the alerts, each logged once. Not in
     /// `status`: the records are in `store_lost`.
     cleared: AtomicU64,
@@ -339,7 +339,7 @@ impl Link {
                     && !s.stopping.load(Ordering::Acquire)
                     && !s.failed.load(Ordering::Acquire)
             }),
-            prune_failed: self.stats.prune_failed.load(Ordering::Relaxed),
+            purge_failed: self.stats.purge_failed.load(Ordering::Relaxed),
             store_lost: self.stats.store_lost.load(Ordering::Relaxed) != 0,
         }
     }
@@ -364,6 +364,46 @@ impl Link {
             ),
         ];
         self.configured.then_some(counters).into_iter().flatten()
+    }
+}
+
+impl AlertStats {
+    /// Opt-out stops reads at once, but an earlier run's rows can still await
+    /// erasure. Keep the policy off and report the failed purge separately,
+    /// including at startup when there is no network worker.
+    pub(crate) fn include_network_purge<const N: usize>(
+        &self,
+        checks: &mut syte_common::List<syte_common::CoverageCheck, N>,
+    ) {
+        let Some(link) = self.shared.network.get() else {
+            return;
+        };
+        if !link.stats.purge_failed.load(Ordering::Relaxed)
+            || checks.is_truncated()
+            || checks.items().len() == N
+        {
+            return;
+        }
+        let policy = link.policy();
+        if policy.scope.history_ms != 0 && !policy.scope.paused {
+            // The active worker already reports this under network_history.
+            return;
+        }
+        let (Ok(name), Ok(state), Ok(reason)) = (
+            Ident::new("network_purge"),
+            Ident::new("degraded"),
+            Ident::new("history_purge_failed"),
+        ) else {
+            return;
+        };
+        let warning = syte_common::CoverageCheck {
+            name,
+            state,
+            reason,
+            required: false,
+            last_success_age_s: None,
+        };
+        *checks = checks.items().iter().cloned().chain([warning]).collect();
     }
 }
 

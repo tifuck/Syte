@@ -434,6 +434,9 @@ impl StatusSource {
                     .chain(net.output_checks()),
             );
         }
+        if let Some(alerts) = &self.alerts {
+            alerts.include_network_purge(&mut coverage.checks);
+        }
         status.coverage = Some(Box::new(coverage));
         status
     }
