@@ -3,9 +3,9 @@
 **Linux preview, not the MVP.** The `v0.1.5` tag contains pack v10 (10
 experimental behavior rules, including two sequences). This page describes
 the **source tree** with pack v12 (13 experimental behavior rules,
-including three sequences), not a release. Guest acceptance of the
-[socket monitor](#inspect-network-activity) is open. Check `syte-ctl rules list`
-for the active pack and modes.
+including three sequences), not a release. See the [socket monitor](#inspect-network-activity)
+and [guest evidence](#network-guest-evidence) for tested coverage and limits.
+Check `syte-ctl rules list` for the active pack and modes.
 
 By default the packaged agent attempts to observe **process exec, fork and
 exit**, **outbound TCP attempts**, selected TCP transitions and **changes at
@@ -165,11 +165,9 @@ used both opt-ins and local hashes, not defaults.
 
 ## Inspect network activity
 
-**Audit only.** Earlier [guest checks](../../tests/integration/README.md#network-acceptance)
-do not establish acceptance of this source. See
-[open gates](REMAINING.md#wave-11a-inbound-tcp-and-connection-history).
-Use matching agent and clients. Root or the control socket's admin group
-can read **host-wide** data. Neither client enables monitoring.
+**Audit only.** Use matching agent and clients. Root or the control socket's
+admin group can read **host-wide** data. Neither client enables monitoring.
+See [guest evidence](#network-guest-evidence) and [open gates](REMAINING.md#wave-11a-inbound-tcp-and-connection-history).
 
 - **What's open?** Use **Network → Socket holders** or `syte-ctl observations`
   for sampled listeners and TCP states. A holder is not necessarily the
@@ -199,7 +197,10 @@ can read **host-wide** data. Neither client enables monitoring.
   accounting scope began, including unfinished seconds (`totals` in JSON).
   Direction filters omit them. Do not add those totals, window deltas and
   cumulative TCP readings. Socket counter differences remain unassigned.
-  Gaps can reduce both views. Neither measures packet totals or wire bytes.
+  Sampled call bytes are **lower bounds** on bytes accepted or copied.
+  A TCP close can flag an unmeasured direction in `gaps.traffic` and mark
+  participating totals `incomplete` without identifying a missing caller.
+  An unflagged group can still miss calls. Neither view measures wire bytes.
 - **DNS.** With both `udp_monitor` and `dns_queries`, the socket page can
   show [questions and matched answers](../architecture/LINUX-SENSORS.md#dns-evidence)
   with TTL. Only verified sends identifying one caller can add a requester,
@@ -209,11 +210,13 @@ can read **host-wide** data. Neither client enables monitoring.
   process, for example `syte-ctl network --protocol tcp --direction inbound`.
   [Desktop Network](../../crates/desktop/README.md#network--traffic--history)
   adds peer and image search and optional five-second foreground refresh.
-  A sampled name requires matching boot, process key and image ID. The
-  history graph counts matching records on this page, not connections or
-  bytes. **Find older matches** checks up to four more pages. Open Processes
-  only for a current-run key. Check retained alerts for exact event citations,
-  then retained incidents for confirmed alert membership. These bounded
+  **Follow traffic** stops for inspection, including when focus moves into
+  the results while a read is pending. A sampled name requires matching
+  boot, process key and image ID. The history graph counts matching
+  records on this page, not connections or bytes. **Find older matches**
+  checks up to four more pages. Open Processes only for a current-run key.
+  Check retained alerts for exact event citations, then retained incidents
+  for confirmed alert membership. These bounded
   searches can miss links. An event key is not an alert ID.
 - **Peer context.** Only [approved local data](../../crates/agent/NETWORK-SOURCES.md)
   can label a record peer with a current country, ASN and organization
@@ -245,6 +248,42 @@ can read **host-wide** data. Neither client enables monitoring.
 Network fixture](../../tests/desktop-ui/observations/README.md#traffic--history)
 passed at 1280×800, 900×600 and 450×300. This checks the browser document,
 not native GTK/WebKitGTK, an installed service, live sensors or notifications.
+
+### Network guest evidence
+
+On `7aa1459b`, all seven fresh, egress-restricted KVM guests passed on the
+first attempt with a locked release-mode build linked to the hash-verified
+production sensor. Six ran the [network fixtures](../../tests/integration/README.md#network-acceptance)
+on Debian 13 x86_64, kernel 6.12.123:
+
+- `network-visibility.py`: one baseline and three independent topology
+  runs each checked IPv4 and IPv6 with UDP off, UDP alone and UDP with DNS. All
+  three loopback address changes exercised pause and recovery with zero
+  reported UDP drops. **All 12 configurations reported incomplete sampled
+  observations**; the last successful complete sample remained unknown.
+  Passing the traffic checks does not mean every socket was observed.
+- `network-evidence.py` **15/15 stages**: checked disabled pages, both IP
+  families, TCP listen, establishment before accept, refusal and close.
+  After the connecting child exited, the parent used the shared socket.
+  Caller deltas and running totals were checked separately from cumulative
+  socket counters. UDP caller and peer checks, DNS off, requester and
+  answer matching, TTL expiry, two-caller ambiguity, paging, reload,
+  opt-out and history across restart passed. No checked page reported
+  `loss_since_start` for detection. Scope alone did not prove a match.
+  The late DNS send-return case was covered offline, not observed live.
+- `network-detection.py` **14/14 subcases**: checked stored alerts for TCP
+  attempts and accepts with listed peers, connected UDP sends, a DNS
+  question, five failed sockets and a changed UDP bind. Covered ordinary
+  and approved lists, expired and tampered approvals, CLI agreement,
+  restart and opt-outs.
+  Six periodic sends produced transient Activity, no alert or incident
+  and no alert-stream publication. No response actions were recorded.
+
+The seventh guest, Fedora 45, passed all four runs of the default
+[live-alert.sh regression](../../tests/integration/README.md#live-alertsh).
+That regression did not test the optional socket hooks. These staged runs
+are not installer, upgrade, live journal, native desktop or kernel-matrix
+acceptance. They do not explain losses on earlier builds.
 
 ## Detect and investigate
 
@@ -349,8 +388,9 @@ not native GTK/WebKitGTK, an installed service, live sensors or notifications.
   messages are collected by this reader. Missing structured audit fields,
   a fast exit or a clock gap can prevent attribution. This is not session
   tracking or proof of a login. The `network_auth` check on `network.list`
-  reports source health, not the reports themselves. Its age dates queue
-  admission, not a login. Live journal acceptance remains open.
+  reports source health, not the reports themselves. Only a verified queue
+  admission less than five seconds old can supply a success age and `live`.
+  This does not date a login. Live journal acceptance remains open.
 - **First seen** means the store first recorded a verified executable
   path after its 24-hour learning period. Learning starts with the first
   stored executable path. Recorded paths stay known across restarts.
@@ -787,7 +827,8 @@ refreshed the UDP check, not DNS. The topology change failed the zero-loss
 check (exit 3): an address recheck discarded two unpublished pending
 slots. No kernel drops or failed statistics reads were reported. On resume,
 UDP and DNS retained `loss_since_start`. The counts identify neither the
-packets nor the cause of the earlier two drops.
+packets nor the cause of the earlier two drops. The [later restricted
+guest runs](#network-guest-evidence) used a different build.
 
 A separate staged audit fixture used local rules after pack refusal, not
 an installed stock pack or fixed system roots. For Downloads and user

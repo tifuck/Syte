@@ -535,8 +535,10 @@ Linux-specific interfaces behind shared types.
     `since` dates the scope, `last` the latest included observation.
     This is neither a login session nor lifetime traffic. Missing directions
     are unknown; a missing list is unavailable, an empty list means no
-    measurements reported. Counter deltas stay unassigned. Eviction or
-    saturation can mark a subtotal incomplete; always check losses.
+    measurements reported. Counter deltas stay unassigned. Eviction,
+    saturation or an [unmeasured TCP direction](LINUX-SENSORS.md#socket-monitor)
+    can mark participating subtotals incomplete. Even without the flag,
+    sampled caller bytes are lower bounds. Check `gaps.traffic` separately.
   - `context` labels record peers at read time, not as of the event.
     [DNS](LINUX-SENSORS.md#dns-evidence) and [Activity](DETECTION.md#network-audit)
     are transient. The server rechecks scope, packet and context generations
@@ -1097,9 +1099,13 @@ reenabling reads or counting an invented row loss.
   and `alerts.network_store_lost` concern history, not alert commits.
 - `network.list` reports `network_auth` in `coverage.checks`, not as a
   separate policy bit. With a network worker, `status` includes the same
-  check. Only a verified report admitted to the queue in the last five
-  seconds can show `live` and a success age. The check carries no reporter
-  or session details. When registered, the sensor also appears in `status`:
+  check. Only a verified report admitted to the queue less than five
+  boot-clock seconds ago in this scope can show `live` and a success age.
+  Waiting or idle is `unknown`, not evidence of no authentication. A full
+  queue is `degraded`; unavailable structured data, a stopped reader or a
+  missing detector can give `unavailable`. A changed check or expired age
+  revokes queued pages. The check carries no reporter or session details.
+  When registered, the sensor also appears in `status`:
   `seen`, `filtered`, `sent` and `dropped` count reader and queue outcomes,
   not logins. Neither registration nor zero drops proves that the journal
   supplies the required fields.

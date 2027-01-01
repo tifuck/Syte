@@ -964,15 +964,21 @@ events and records. Kernel-skipped runs need not increment any counter.
 - **Accounting** (`agent.network_accounting`) records successful UDP
   operation lengths and positive `tcp_sendmsg`/`tcp_recvmsg` results for
   tracked sockets, with the caller at return. TCP transfers recheck the
-  socket lifetime. Reads can continue after half-close. TCP direction is
-  the opener's, not the byte direction. Peeks, truncated reads, worker
+  socket lifetime. Reads can continue after half-close. `tcp_recvmsg` flags
+  are at zero-based argument 3 for four or five arguments, 4 for six.
+  Other arities count as read errors. TCP direction is the opener's,
+  not the byte direction. Peeks, truncated reads, worker
   calls and paths bypassing the probes are not measured. TCP deltas yield
   above half the ring unread and are limited to 4,000/s per CPU with a
   burst of 256. A measured UDP zero is not missing data. TCP establishment
   and terminal counters are cumulative socket readings; accept alone gives
   no baseline. Only linked differences can supply unattributed intervals.
-  Never add the terminal counter to caller deltas. Neither measures packets
-  or wire totals.
+  Sampled call bytes are lower bounds, not wire totals. Do not add or
+  subtract socket counters and calls: retransmissions and unread data
+  can differ. If a close shows activity beyond one possible FIN byte in
+  a direction with no measured call, `gaps.traffic` can increase. Without
+  a baseline this signals activity, not a delta. Never infer who performed
+  missing calls or assume a sampled direction is complete.
 
 ### DNS evidence
 
@@ -988,20 +994,27 @@ one empty OPT. No TCP DNS, encrypted DNS or resolver-chain inference.
 
 Settle the packet window before publishing. Reused IDs within five seconds,
 conflicts, malformed candidates, loss or overflow can suppress a match.
-The matcher bounds pending questions at 128 and sends at 256. A requester
-needs a successful send within the preceding 250 ms with matching
-namespace, explicit local endpoint, resolver and length, a valid socket and
-process lifetime and a complete send window. Competing sends rule out
-attribution except for an isolated A/AAAA pair with two distinct compatible
-sends from the same process and socket. A refused reply can prevent an
-address link without invalidating an independently verified question.
-Without accounting only UDP/53 send lengths are requested for DNS, and the
-page omits traffic. An answer can match a question without a known caller.
+Keep at most 128 pending questions, 256 sends and 256 receive records.
+A requester needs a drained window, matching namespace, explicit local
+endpoint, resolver and length, and verified socket and process lifetimes.
+
+- Normally the successful send returns within 250 ms **before** the
+  question is read. Competing sends rule out attribution except for an
+  isolated A/AAAA pair with two distinct compatible sends from the same
+  process and socket. Without accounting only UDP/53 send lengths are
+  requested for DNS. An answer need not have a known requester.
+- A send returning **after** the question needs accounting and independent
+  corroboration. Require an isolated question, a single eligible send,
+  an unexpired matched answer and exactly one matching measured receive
+  of that reply length by the same process on the same socket. Both calls
+  must name the resolver in the message. The reply observation and receive
+  must both be at or after the send return and within 250 ms of the
+  question. Proximity alone never identifies the caller.
+
 The send watermark is provisional. An empty drain and successful counter
-sample allow 500 ms for in-flight hooks. A send up to 250 ms **after**
-the packet read can contest, never prove, its requester. Backlog can make
-`dns_requester` unknown. A late record invalidates proof without implying
-that the operation was lost. With replies enabled, the packet filters
+sample allow 500 ms for in-flight hooks. Backlog can make `dns_requester`
+unknown. A record arriving behind the watermark invalidates proof without
+implying that the operation was lost. With replies enabled, the packet filters
 partition ordinary UDP and DNS into separate queues. Ordinary packet
 loss alone cannot invalidate a match; DNS gaps reset the matching window.
 A stub resolver may itself be the caller. No visit, ownership of an answer
@@ -1010,10 +1023,11 @@ address or link to a later connection follows.
 `network.list` holds at most 64 question/answer rows, questions for up to
 five minutes and answers no longer than TTL or 60 seconds from the question.
 Packet pause or scope loss revokes that window, not unrelated TCP evidence.
-`network.dns.matched` counts matched addresses; `network.dns.lost` combines
-unsupported, unmatched, ambiguous, expired and dropped input and gaps, not
-all absent callers or unanswered queries. See [network audit](DETECTION.md#network-audit)
-for live inputs, not replay.
+`network.dns.matched` counts matched addresses. `network.dns.lost` counts
+refused questions, ambiguity, expiry, drops and gaps. An unsupported or
+unsolicited reply alone is not a loss. A refused reply can preclude an
+address link without invalidating an independently verified question.
+See [network audit](DETECTION.md#network-audit) for live inputs, not replay.
 
 ### Planned coverage
 

@@ -260,8 +260,10 @@ It consumes [live socket and DNS evidence](LINUX-SENSORS.md#socket-monitor),
 never sampled holders, stored history, scans or alerts. No score or action.
 Use boot time, process lifetime and socket namespace. Observed exec starts
 a new image window. Exit seals the last one: a delayed operation strictly
-before exit can still use its earlier context. At or after exit, an independent
-indicator hit can survive without attributing it to the departed caller.
+before exit can still use its earlier context. A socket can outlive its
+originator. Check the linked start, not the later outcome, against the
+originator's lifetime. For a caller, check the operation itself. At or after
+exit an independent indicator hit can survive without a caller.
 Tables expire within 30 minutes or earlier on eviction, scope change or
 detector reset. Reloading indicators resets learning.
 A 512-entry live queue holds expiring references, not copies for replay.
@@ -302,6 +304,9 @@ separately to 64 per minute each. Severity is low unless noted.
   and measurement basis separately. Operation deltas use the caller;
   linked TCP counter deltas use the namespace without an actor. No unknown
   peer or connected-only receive identifies a sender for this comparison.
+  A TCP close revealing an unmeasured direction resets participating caller
+  baselines, not unrelated peers. Track at most eight caller routes per
+  socket. A further caller cannot seed a baseline on that socket.
 - `dns-burst` needs an attributed requester and ten distinct alphanumeric
   leading labels under one parent at one resolver in under a minute. Each
   needs at least 32 characters, four letters, four digits and 12 distinct

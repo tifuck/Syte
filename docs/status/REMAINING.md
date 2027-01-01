@@ -68,7 +68,8 @@ deterministically as unverified.
   across generations. Confirm that accepted reloads reset detector and
   manual scan ages, not same-run sensor history. The staged tree result
   does not establish installed coverage. A positive `observations` age
-  still needs a complete sample.
+  still needs a complete sample. All 12 [Debian visibility configurations](README.md#network-guest-evidence)
+  reported incomplete samples, independently of the traffic checks.
   Stock system watches use fixed roots such as `/etc/cron.d`. Replacing
   a child file or a home watch does not replace the system root. Leave
   replacement unverified rather than disrupt live system directories.
@@ -83,8 +84,9 @@ deterministically as unverified.
 - **Clients.** Compare CLI, tray, Overview and Settings for those gaps on
   installed GNOME Wayland. Exercise topology changes with active UDP and
   DNS traffic. Reconcile [drop sources](../architecture/LINUX-SENSORS.md#udp-gaps)
-  on the installed clients. The staged result does not explain the earlier
-  losses. Resolve the Network role mismatch separately from checking that
+  on the installed clients. The three staged topology passes on `7aa1459b`
+  neither explain earlier losses nor test the installed desktop. Resolve
+  the Network role mismatch separately from checking that
   the controls work. Distinguish per-rule overrides and report-only behavior
   from pre-exec arming. Stock builds lack the permission responder even in
   `protect`. Positive arming belongs to the [separate lab
@@ -205,14 +207,15 @@ for the evidence and limits of each case.
 ### Wave 11a. Inbound TCP and connection history
 
 **Acceptance open for 11a–c.** Wave 10 and the safety gates still apply.
-The **network sensor lead** owns the event and evidence schema. Repeat
-[network acceptance](../../tests/integration/README.md#network-acceptance)
-on one final stock revision in isolated KVM guests. An earlier build's live
-run and synthetic checks do not qualify the [current implementation](README.md#inspect-network-activity).
-Verify both installed clients and the tray separately. (P2.2.1, P3.5.5)
+The **network sensor lead** owns the event and evidence schema. Extend
+[staged Debian checks](README.md#network-guest-evidence) to installed CLI,
+native desktop and tray. Verify upgrades, older client and agent behavior
+and schema migration separately. (P2.2.1, P3.5.5)
 
-- **Sensor.** Verify optional hook compatibility across the kernel matrix,
-  including missing trampolines, helpers, BTF fields and partial attachment.
+- **Sensor.** Extend [network acceptance](../../tests/integration/README.md#network-acceptance)
+  across the kernel and architecture matrix, including older kernels,
+  four-argument TCP receive, missing helpers or trampolines, BTF differences
+  and partial attachment. The Fedora regression did not enable these hooks.
   Check that opt-ins off leave legacy hooks and event counts intact.
   Measure missed transitions under load, after detachment and on restart.
   Legacy LRU evictions and skipped kernel runs are not fully countable.
@@ -244,17 +247,18 @@ cannot prove the sending process or authorize a response.
 After 11a, the **observations lead** owns attribution and retention fields.
 (P2.2.4, P6.7.1, P6.7.2)
 
-- **Traffic.** Reconcile caller reads and writes with separate TCP transition
-  counters. Test UDP named, connected, mapped, unknown and changing peers,
-  partial hooks, transferred descriptors and missing closes. Check per-peer
-  intervals against current-scope caller subtotals, cap eviction and gaps.
+- **Traffic.** Extend the inherited TCP socket and UDP caller checks to
+  descriptor transfers, concurrent owners, partial hooks and missed closes.
+  Verify that unmeasured directions flag affected groups without assigning
+  a socket delta to a caller. Check interval and running totals under pressure.
   Per-peer packet totals are missing. Do not assume complete application
   totals or route and tunnel coverage. A socket call is not a wire packet.
-- **DNS.** Require unambiguous sender evidence, including two compatible
-  sends for an isolated A/AAAA pair. Verify both families, TTL, retries,
-  conflicts, shared addresses, unknown callers, late sends, independent
-  queues, capture loss, unsupported replies and resolver processes. No
-  encrypted DNS visibility or inferred visits from shared addresses.
+- **DNS.** The live positive and ambiguity checks did not exercise a send
+  returning after the question was observed. Verify [reply corroboration](../architecture/LINUX-SENSORS.md#dns-evidence)
+  and its negative controls live, including missing accounting or a competing
+  receive. Exercise dual A/AAAA sends, retries, shared addresses, unsupported
+  replies, queue loss and resolver processes. No encrypted DNS visibility or
+  inferred visits from shared addresses.
 - **Privacy and clients.** Test accounting-only opt-out, a valid restriction
   with refused rules, UDP/DNS pause, access loss and expiry during slow reads.
   Check Settings, graphs, filters, scope changes, lost cursors, retained
@@ -360,10 +364,11 @@ in Alerts and the CLI. The **engine lead** owns correlation and scoring.
   Link journal authentication to session lifetimes before learning logins
   and sudo. A session leader is not authentication. Do not feed asynchronous
   first-seen results into sequences as contemporaneous events.
-- **Network audit.** Verify all [live detector criteria](../architecture/DETECTION.md#network-audit)
-  in stock guests, including baseline changes, volume spikes, repeated
-  failures and DNS bursts. Verify regular polling and novelty alone create
-  no alert, incident or notification. Check same-key exec and write-close
+- **Network audit.** Extend [live detector checks](../architecture/DETECTION.md#network-audit)
+  beyond the staged IP, domain, failure, bind and activity cases. Verify
+  listener, inbound and outbound service changes, upload and download spikes,
+  DNS bursts and near misses. Check installed notification behavior for
+  polling and novelty, not only `alerts.tail`. Check same-key exec and write-close
   citations against unrelated, stale and reordered events. Sensitive reads
   still need a live producer. Verify the separately consented [PAM reader](../architecture/LINUX-SENSORS.md#auth-sensor)
   on stock guests with and without structured audit fields. Require a

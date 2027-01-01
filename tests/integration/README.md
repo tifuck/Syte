@@ -117,18 +117,27 @@ Preserve timeouts, guest guards, digest checks and `--in-disposable-vm`;
 never use `--keep`.
 
 - [network-evidence.py](network-evidence.py) stages the agent and
-  `network-visibility.py`. Check an explicit disabled page, both IP
-  families, listen, accept, refusal, close, TCP caller deltas **separate**
-  from socket counters, UDP lifetimes and peers, DNS off, TTL and ambiguity,
-  paging, reload, opt-out and restart. Detector scope is not a positive match.
+  `network-visibility.py`. Require all 15 stages. For enabled starts, wait
+  for live requested socket hooks and measured zero gaps across a full
+  one-second feed interval within the startup deadline. Do not subtract
+  startup losses. Check disabled pages, both IP families, listen, accept,
+  refusal, close, UDP lifetimes and peers. Verify caller bytes in operations,
+  intervals and running totals separately from cumulative TCP counters.
+  The child connects; only the parent transfers data after the child exits.
+  Check DNS off, matched answers and TTL, deliberate two-caller ambiguity,
+  paging, reload, opt-out and restart. Only count a late send return as
+  exercised if the fixture reports the independent measured receive.
+  Detector scope is not a positive match.
 - [network-detection.py](network-detection.py) additionally stages the CLI,
   rules and `network-evidence.py`. Pass the binary and pack digests exactly
   as shown. Check ordinary versus approved lists, bad approvals, accept
   versus handshake, connected UDP, failures, periodic and first contacts,
   bind change, DNS, restart, withdrawal, CLI agreement and no actions.
-  Its defaults stage includes a local list, not a pristine install. Check
-  alerts, incidents and the notification **input** separately. This stages
-  files at installed paths, not a package, service or desktop test.
+  Require all 14 subcases, counting the three approval variants, both
+  stage 6 cases and the final audit check separately. Its defaults stage
+  includes a local list, not a pristine install. Check alerts, incidents
+  and the notification **input** separately. The test stages files at
+  installed paths; it is not a package, service or desktop test.
 
 Require every stage and runner exit 0. Fixture exit 1 is a contradiction or
 harness failure; 2 is unavailable evidence, not a pass. Neither fixture
@@ -161,7 +170,9 @@ sh scripts/vm-test.sh --accel kvm --timeout 180 debian13 "$B/syte-agent" "$B/syt
   namespace. It reads the agent socket directly, not the CLI or desktop.
   Use the [network prerequisites](#network-acceptance) above. Append
   `--topology` only in a separate fresh guest for the loopback address
-  change; recovery with reported loss is not a zero-loss pass.
+  change; recovery with reported loss is not a zero-loss pass. Report
+  sample completeness for each configuration separately. The traffic
+  checks can pass with `observations` success unknown.
 - `visibility-files.py` runs in a separate network namespace. It requires
   pack v12 (19 members, 13 behavior rules) and the literal manifest header
   `#min_agent: 0.1.6`. Recheck this fixture whenever the minimum changes.
