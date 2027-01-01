@@ -51,6 +51,8 @@ pub(crate) struct Datagrams {
     queries: AtomicU64,
     history: CheckHistory,
     stop: AtomicBool,
+    /// Fixed at construction, also when the scope narrows later.
+    answers: bool,
     state: Mutex<State>,
 }
 
@@ -106,8 +108,6 @@ impl fmt::Debug for Datagrams {
 
 impl CounterSource for Datagrams {
     fn counters(&self, out: &mut Vec<Counter>) {
-        let state = self.state();
-        let dns = &state.dns.counts;
         let active = self.active.load(Ordering::Acquire);
         let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
         // Derive the total from the same samples even across a worker update.
@@ -128,22 +128,23 @@ impl CounterSource for Datagrams {
             ("network.udp.invalid", load(&self.invalid)),
             ("network.dns.enabled", load(&self.enabled)),
             ("network.dns.queries", load(&self.queries)),
-            (
-                "network.dns.answer_tracking",
-                u64::from(state.dns.epoch().is_some()),
-            ),
-            ("network.dns.matched", dns.matched),
-            ("network.dns.unsupported", dns.unsupported),
-            ("network.dns.unmatched", dns.unmatched),
-            ("network.dns.ambiguous", dns.ambiguous),
-            ("network.dns.timeouts", dns.timeout),
-            ("network.dns.unattributed", dns.unattributed),
-            ("network.dns.expired", dns.expired),
-            ("network.dns.dropped", dns.dropped),
-            ("network.dns.gaps", dns.gaps),
         ] {
             if let Ok(name) = Ident::new(name) {
                 out.push(Counter { name, value });
+            }
+        }
+        // Only where answers are collected. `network.list` has the rest.
+        if self.answers {
+            let state = self.state();
+            let matched = state.dns.counts.matched;
+            drop(state);
+            for (name, value) in [
+                ("network.dns.matched", matched),
+                ("network.dns.lost", self.dns_losses()),
+            ] {
+                if let Ok(name) = Ident::new(name) {
+                    out.push(Counter { name, value });
+                }
             }
         }
     }
@@ -186,6 +187,22 @@ impl Datagrams {
         let mut state = self.state();
         state.queue.extend(packet);
         self.active.store(1, Ordering::Release);
+    }
+
+    /// A captured question and a later idle check, without a socket.
+    #[cfg(test)]
+    pub(crate) fn asked(&self, at: MonoTime, local: &str, remote: &str, query: &[u8]) {
+        let packet = UdpObservation {
+            at,
+            outbound: true,
+            local: local.parse().unwrap(),
+            remote: remote.parse().unwrap(),
+            bytes: u32::try_from(query.len()).unwrap(),
+            query: None,
+        };
+        let mut state = self.state();
+        state.dns.record(&packet, dns::parse(query, false));
+        state.dns.checked(crate::alerts::boot_ns());
     }
 
     /// A verified capture window for answers, without a socket.
@@ -413,6 +430,7 @@ impl Datagrams {
                 scope: Scope::Answers,
                 ..State::default()
             }),
+            answers: true,
             ..Self::default()
         }
     }

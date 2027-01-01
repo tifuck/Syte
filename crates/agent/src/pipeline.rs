@@ -18,7 +18,8 @@
 //! before walking `/proc`. Publication wakes even an idle consumer.
 //!
 //! Stop, within one deadline: cancel the walk, stop the sensors and wait
-//! for their threads; close the queue (late sends get `Closed`); let the consumer
+//! for their threads; let the caller forward what they delivered outside the
+//! queue, while the consumer still runs; close the queue (late sends get `Closed`); let the consumer
 //! drain what is left and wait for it. Events still queued when the
 //! deadline passes are lost with the process. Join the walk last; a blocked
 //! read never holds up event draining.
@@ -176,11 +177,18 @@ impl Pipeline {
     /// Stops the sensors, closes the queue and lets the consumer drain it,
     /// all by `deadline`.
     pub fn shutdown(self, deadline: Instant) -> ShutdownReport {
+        self.shutdown_after(deadline, || ())
+    }
+
+    /// [`shutdown`](Self::shutdown), calling `flush` between the end of the
+    /// sensors and that of the queue.
+    pub(crate) fn shutdown_after(self, deadline: Instant, flush: impl FnOnce()) -> ShutdownReport {
         let stats = self.stats();
         if let Some(worker) = &self.seed {
             worker.startup.cancel();
         }
         let hung_sensors = self.runner.stop(deadline);
+        flush();
         self.queue.close();
         let consumer_finished = self.stage.join(deadline);
         ShutdownReport {

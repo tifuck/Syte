@@ -296,7 +296,7 @@ pub(super) fn checks(s: &Sample) -> Vec<Health> {
 
 /// Socket sensor totals for `status`, added only with `network_monitor`.
 /// Its counter list is nearly full, so these stay few; `network.list` has the
-/// state of each hook.
+/// state of each hook and the kind of each loss.
 pub(crate) struct SocketCounters(pub Arc<ExecCounters>);
 
 impl fmt::Debug for SocketCounters {
@@ -308,17 +308,13 @@ impl fmt::Debug for SocketCounters {
 impl CounterSource for SocketCounters {
     fn counters(&self, out: &mut Vec<Counter>) {
         let (tcp, udp) = (self.0.tcp_status(), self.0.udp());
-        let [tracking, ring, invalid, refused, _] = totals(&tcp, &udp, 0);
         for (name, value) in [
-            ("network.socket.tcp.attached", tcp.state.into()),
-            ("network.socket.udp.hooks", udp.attached.count_ones().into()),
+            ("network.socket.attached", tcp.state.into()),
             (
                 "network.socket.delivered",
                 tcp.delivered.saturating_add(udp.forwarded),
             ),
-            ("network.socket.lost", ring),
-            ("network.socket.missed", tracking.saturating_add(invalid)),
-            ("network.socket.refused", refused),
+            ("network.socket.lost", sum(totals(&tcp, &udp, 0))),
         ] {
             if let Ok(name) = Ident::new(name) {
                 out.push(Counter { name, value });

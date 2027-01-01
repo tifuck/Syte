@@ -3059,7 +3059,6 @@ fn production_status_has_room_for_opt_ins_and_detects_stopped_workers() {
     use syte_trusted_files::config_file::Origin;
 
     use crate::alerts::{AlertService, KEEP_ALL};
-    use crate::daemon::datagrams::Datagrams;
     use crate::pipeline::{Pipeline, SHUTDOWN_DEADLINE};
     use crate::probe::features::Features;
     use crate::probe::{Host, Namespaces, NsState};
@@ -3096,12 +3095,15 @@ fn production_status_has_room_for_opt_ins_and_detects_stopped_workers() {
     fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
     let config = Config::from_toml_str(&format!(
         "[agent]\nudp_monitor = true\ndns_queries = true\nscan_downloads = true\n\
-         watch_user_persistence = true\n[rules]\npackaged_dir = {pack:?}\nlocal_dir = {:?}",
+         watch_user_persistence = true\nnetwork_monitor = true\n\
+         network_accounting = true\nnetwork_detection = true\n\
+         [store]\nnetwork_history_ms = 60000\n[rules]\npackaged_dir = {pack:?}\nlocal_dir = {:?}",
         tmp.path().join("local")
     ))
     .unwrap();
     let rules = crate::rules::load(&config, None, &tmp.path().join("passwd")).unwrap();
     assert!(rules.pack().is_some());
+    let opted_in = config.clone();
     let config = Arc::new(ConfigState::new(config, Origin::File, rules));
     let host = Host {
         namespaces: Namespaces {
@@ -3126,8 +3128,11 @@ fn production_status_has_room_for_opt_ins_and_detects_stopped_workers() {
         pipeline.add_counters(counters);
     }
     pipeline.add_counters(Lineage::new(registered.health.seed.clone()).stats());
-    pipeline.add_counters(Arc::<Datagrams>::default());
-    let (service, path) = AlertService::start(&tmp.path().join("state"), KEEP_ALL).unwrap();
+    for counters in crate::daemon::optional_counters() {
+        pipeline.add_counters(counters);
+    }
+    let (service, mut path) = AlertService::start(&tmp.path().join("state"), KEEP_ALL).unwrap();
+    let _outputs = path.connect_network(boot_id, &opted_in).unwrap();
     let hub = Arc::new(Hub::new(1 << 20, 1 << 22).unwrap());
     let (observer, observe_thread) = Observer::start(Arc::clone(&hub), tmp.path().into()).unwrap();
     let (scanner, scan_thread) = Scanner::start(
@@ -3159,8 +3164,27 @@ fn production_status_has_room_for_opt_ins_and_detects_stopped_workers() {
     assert!(service.shutdown(deadline));
     assert!(pipeline.shutdown(deadline).is_clean());
     assert!(!status.pipeline.is_truncated());
-    // Leave room for daemon-private file, home and pre-exec counter sources.
-    assert!(status.pipeline.items().len() + 18 + 11 + 12 <= STATUS_COUNTERS_MAX);
+    // Every opt-in of the largest build, with room for a few more. Merge or
+    // drop counters before this fails; clients reject a truncated list.
+    const LAB: usize = 12;
+    const ROOM: usize = 12;
+    let lab = status
+        .pipeline
+        .items()
+        .iter()
+        .filter(|c| c.name.as_str().starts_with("preexec."))
+        .count();
+    let expected = if cfg!(feature = "preexec-lab") {
+        LAB
+    } else {
+        0
+    };
+    assert_eq!(lab, expected);
+    let largest = status.pipeline.items().len() - lab + LAB;
+    assert!(largest + ROOM <= STATUS_COUNTERS_MAX, "{largest}");
+    let unique: std::collections::HashSet<_> =
+        status.pipeline.items().iter().map(|c| &c.name).collect();
+    assert_eq!(unique.len(), status.pipeline.items().len());
     for key in [
         "sensor.process.records.no_key",
         "sensor.process.fork.records.no_key",
@@ -3171,6 +3195,11 @@ fn production_status_has_room_for_opt_ins_and_detects_stopped_workers() {
         "tree.seeds_rejected",
         "network.udp.active",
         "network.dns.enabled",
+        "network.dns.lost",
+        "network.socket.lost",
+        "alerts.network_lost",
+        "sensor.file.lost.overflow",
+        "sensor.home.lost.overflow",
     ] {
         assert!(
             status

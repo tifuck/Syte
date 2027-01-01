@@ -438,7 +438,8 @@ impl Detection {
         let trigger = start.map(|s| s.event.key()).or(record.event);
         let reported = start.is_some_and(|s| s.direct);
         let now = self.link.utc();
-        let peer = fact.connection.remote.filter(|_| {
+        // Never the remote itself: a receive need not prove its sender.
+        let peer = fact.peer_evidence().filter(|_| {
             !reported
                 && matches!(
                     fact.phase,

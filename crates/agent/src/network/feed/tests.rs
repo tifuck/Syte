@@ -26,6 +26,7 @@ fn sources(host: bool) -> Sources {
     Sources {
         exec: Some(Arc::default()),
         datagrams: Some(Arc::new(datagrams)),
+        control: None,
         host,
         proc_root: "/proc".into(),
     }
@@ -36,6 +37,11 @@ fn start(text: &str, sources: Sources) -> (Feed, SyncSender<NetworkFact>, Tap) {
     let (inputs, facts, tap) = Inputs::new();
     let feed = Feed::start(network, worker, inputs, sources).unwrap();
     (feed, facts, tap)
+}
+
+fn stop(mut feed: Feed) -> bool {
+    let deadline = Instant::now() + WAIT;
+    feed.flush(deadline) && feed.finish(deadline)
 }
 
 fn page(network: &Network) -> NetworkPage {
@@ -117,14 +123,14 @@ fn an_opt_out_revokes_readers_sensors_and_packets_and_an_opt_in_waits() {
     let before = wait_for(&network, |p| !p.records.items().is_empty());
     assert!(before.coverage.udp && before.coverage.dns);
     assert!(!exec.udp().revoked && !exec.tcp_status().revoked);
-    assert!(!feed.restrict(&config(ALL)));
+    assert!(!feed.narrow(&config(ALL)));
 
     let no_dns = ALL.replace("dns_queries = true", "");
-    assert!(feed.restrict(&config(&no_dns)));
+    assert!(feed.narrow(&config(&no_dns)));
     assert!(datagrams.dns_epoch().is_none());
     assert!(!exec.udp().revoked);
     let tcp = "[agent]\nnetwork_monitor = true";
-    assert!(feed.restrict(&config(tcp)));
+    assert!(feed.narrow(&config(tcp)));
     let narrowed = page(&network);
     assert!(narrowed.records.items().is_empty());
     assert!(narrowed.generation > before.generation);
@@ -132,7 +138,8 @@ fn an_opt_out_revokes_readers_sensors_and_packets_and_an_opt_in_waits() {
     assert!(exec.udp().revoked && !exec.tcp_status().revoked);
 
     // Asking for more again changes nothing in this run.
-    assert!(!feed.restrict(&config(ALL)));
+    assert!(!feed.narrow(&config(ALL)));
+    feed.reload(&config(ALL), false);
     let again = page(&network);
     assert_eq!(again.generation, narrowed.generation);
     for name in ["udp_monitor", "dns_queries", "network_accounting"] {
@@ -141,12 +148,12 @@ fn an_opt_out_revokes_readers_sensors_and_packets_and_an_opt_in_waits() {
             "{name}"
         );
     }
-    assert!(feed.restrict(&Config::default()));
+    assert!(feed.narrow(&Config::default()));
     assert!(exec.tcp_status().revoked);
     let off = page(&network);
     assert!(!off.coverage.enabled && off.records.items().is_empty());
     assert!(is(state(&off, "network_monitor"), "off", "disabled"));
-    assert!(feed.shutdown(Instant::now() + WAIT));
+    assert!(stop(feed));
     assert!(network.page(Default::default()).is_none());
 }
 
@@ -174,7 +181,7 @@ fn an_unverified_host_never_admits_udp_or_names_but_keeps_tcp() {
         "unavailable",
         "not_attached"
     ));
-    assert!(feed.shutdown(Instant::now() + WAIT));
+    assert!(stop(feed));
 }
 
 #[test]
@@ -316,7 +323,7 @@ fn records_cite_only_their_own_event_and_an_image_seen_on_both_sides() {
     );
     assert_eq!(late.fact, second);
     assert_eq!((late.event, late.executable), (None, None));
-    assert!(feed.shutdown(Instant::now() + WAIT));
+    assert!(stop(feed));
 }
 
 #[test]
@@ -344,7 +351,7 @@ fn images_never_reach_back_before_they_were_seen() {
 }
 
 #[test]
-fn a_tap_ignores_connects_and_reports_overflow_without_waiting() {
+fn a_tap_notes_connects_and_reports_overflow_without_waiting() {
     let (inputs, _facts, mut tap) = Inputs::new();
     let mut ids = EventStamper::new(BOOT, HostId::from_bytes([2; 16]));
     let mut observe = |payload| {
@@ -357,7 +364,7 @@ fn a_tap_ignores_connects_and_reports_overflow_without_waiting() {
         tap.observe(&ids.stamp(event).unwrap());
     };
     observe(EventPayload::NetConnect(fact(NetPhase::Attempt).connection));
-    assert!(inputs.notes.try_recv().is_err());
+    assert!(matches!(inputs.notes.try_recv(), Ok(Note::Cite(_))));
     for _ in 0..NOTES {
         observe(EventPayload::ProcessExit(Exit::default()));
     }
@@ -376,7 +383,10 @@ fn only_complete_sends_can_name_a_requester() {
     assert_eq!((sent.at, sent.requester), (f.at, Some(me())));
     let mut web = f.clone();
     web.connection.remote = Some("192.0.2.4:443".parse().unwrap());
+    web.peer_source = Some(PeerSource::Message);
     assert!(matches!(send(&web), Send::Other));
+    web.peer_source = Some(PeerSource::ConnectedSocket);
+    assert!(matches!(send(&web), Send::Unknown));
     let wildcard: SocketAddr = "0.0.0.0:40000".parse().unwrap();
     for change in [
         (|f: &mut NetworkFact, _| f.connection.remote = None) as fn(&mut NetworkFact, SocketAddr),
@@ -412,44 +422,49 @@ fn only_complete_sends_can_name_a_requester() {
     assert!(question.valid() && question.requester.is_none());
 }
 
-fn attached(forwarded: u64) -> udp::Snapshot {
+fn through(at: u64) -> udp::Snapshot {
     udp::Snapshot {
         attached: UDP_SENDS,
-        forwarded,
+        drained: Some(at + SECOND / 2),
+        sampled: Some(at + SECOND / 2),
         ..udp::Snapshot::default()
     }
 }
 
-/// A proof for an operation at ten seconds, one check before it is ready.
-fn proving() -> SendProof {
+/// A quiet system: nothing was ever sent, both stamps keep moving.
+fn proven() -> SendProof {
     let mut p = SendProof::default();
-    assert!(!p.check(attached(0), SECOND));
-    p.operation(10 * SECOND, 10 * SECOND + 5);
-    assert!(!p.check(attached(1), 10 * SECOND + 6));
-    // A second record too soon after the first proves nothing.
-    p.operation(10 * SECOND + 900, 10 * SECOND + 901);
-    assert!(!p.check(attached(200), 10 * SECOND + 902));
-    p.operation(11 * SECOND + 5, 11 * SECOND + 6);
-    assert!(!p.check(attached(201), 11 * SECOND + 7));
-    assert!(!p.check(attached(233), 11 * SECOND + 8), "one batch");
-    assert!(p.ready.is_none());
-    assert!(!p.check(attached(234), 11 * SECOND + 9));
-    assert!(p.watermark(11 * SECOND + 9).is_none());
+    assert!(!p.check(through(SECOND), true, SECOND));
+    for s in 2..=10 {
+        assert!(!p.check(through(s * SECOND), true, s * SECOND));
+        let end = p.watermark(s * SECOND).map(MonoTime::as_nanos);
+        assert_eq!(end, (s >= 6).then_some(s * SECOND));
+    }
     p
 }
 
 #[test]
-fn a_watermark_needs_a_later_batch_and_a_fresh_look_at_the_losses() {
-    let mut p = proving();
-    assert!(!p.check(attached(234), 11 * SECOND + 10));
-    let at = MonoTime::from_nanos(10 * SECOND);
-    assert_eq!(p.watermark(11 * SECOND + 10), Some(at));
-    assert_eq!(p.watermark(14 * SECOND), Some(at));
+fn a_quiet_stream_proves_itself_and_a_stalled_one_stops_doing_so() {
+    let mut p = proven();
+    // Facts may still wait in the channel: nothing new is proven.
+    assert!(!p.check(through(11 * SECOND), false, 11 * SECOND));
+    let at = Some(MonoTime::from_nanos(10 * SECOND));
+    assert_eq!(p.watermark(11 * SECOND), at);
+    assert_eq!(p.watermark(14 * SECOND), at);
     assert_eq!(p.watermark(14 * SECOND + 1), None, "do not hold questions");
+    let silent = udp::Snapshot {
+        sampled: None,
+        ..through(0)
+    };
+    let mut p = SendProof::default();
+    for s in 1..=10 {
+        assert!(!p.check(silent, true, s * SECOND));
+        assert_eq!(p.watermark(s * SECOND), None);
+    }
 }
 
 #[test]
-fn loss_and_unknown_peers_withdraw_the_watermark() {
+fn loss_and_hidden_sends_withdraw_the_watermark() {
     type Change = fn(&mut udp::Snapshot);
     let losses: [Change; 4] = [
         |s| s.ring_lost = 1,
@@ -457,25 +472,108 @@ fn loss_and_unknown_peers_withdraw_the_watermark() {
         |s| s.rejected = 1,
         |s| s.count_read_failed = 1,
     ];
-    let unknown: [Change; 3] = [
-        |s| s.unknown_peer = 1,
+    let hidden: [Change; 3] = [
+        |s| s.hidden_sends = 1,
         |s| s.worker = 1,
         |s| s.attached = 1 << 2,
     ];
     let changes = losses.map(|c| (c, true)).into_iter();
-    for (change, gap) in changes.chain(unknown.map(|c| (c, false))) {
-        let mut p = proving();
-        let mut s = attached(234);
+    for (change, gap) in changes.chain(hidden.map(|c| (c, false))) {
+        let mut p = proven();
+        let mut s = through(11 * SECOND);
         change(&mut s);
-        assert_eq!(p.check(s, 11 * SECOND + 10), gap);
-        assert!(p.watermark(11 * SECOND + 10).is_none());
-        assert!(!p.check(s, 11 * SECOND + 11), "a loss counts once");
-        assert!(p.watermark(11 * SECOND + 11).is_none());
+        assert_eq!(p.check(s, true, 11 * SECOND), gap);
+        assert!(p.watermark(11 * SECOND).is_none());
+        assert!(!p.check(s, true, 12 * SECOND), "a loss counts once");
+        assert!(p.watermark(12 * SECOND).is_none());
     }
-    let mut p = proving();
-    p.doubt(11 * SECOND + 9);
-    assert!(!p.check(attached(234), 11 * SECOND + 10));
-    assert!(p.watermark(11 * SECOND + 10).is_none());
+}
+
+#[test]
+fn a_quiet_system_names_the_caller_of_an_exactly_matching_send() {
+    let query = b"\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x07example\x03com\0\0\x01\0\x01";
+    let now = boot_ns();
+    let at = MonoTime::from_nanos(now - 3 * SECOND);
+    // Older than the send, unlike this test.
+    let caller = ProcessKey::new(7, 1);
+    let ask = |change: &dyn Fn(&mut NetworkFact), proven: bool| {
+        let datagrams = Datagrams::with_dns_answers();
+        datagrams.activate_dns(5);
+        let mut sent = fact(NetPhase::UdpSend);
+        sent.at = at;
+        sent.process = Some(caller);
+        sent.peer_source = Some(PeerSource::ConnectedSocket);
+        change(&mut sent);
+        let mut proof = SendProof::default();
+        for s in (0..=6).rev() {
+            proof.check(through(now - s * SECOND), true, now - s * SECOND);
+        }
+        match send(&sent) {
+            Send::Dns(send) => datagrams.observe_dns_send(send),
+            Send::Other => {}
+            Send::Unknown => proof.uncertain(&sent, now),
+        }
+        datagrams.asked(at, "192.0.2.1:40000", "192.0.2.4:53", query);
+        let through = proof.watermark(now).filter(|_| proven);
+        let (_, mut rows) = datagrams.drain_dns(through).unwrap();
+        assert_eq!(rows.len(), 1, "the question itself is always shown");
+        let row = rows.pop().unwrap();
+        (!proof.contested(&row)).then_some(row.requester).flatten()
+    };
+    // The length of this query, as the sensor reports it without accounting.
+    assert_eq!(query.len(), 29);
+    assert_eq!(ask(&|_| (), true), Some(caller));
+    assert_eq!(ask(&|_| (), false), None, "incomplete stream");
+    let any: SocketAddr = "0.0.0.0:40000".parse().unwrap();
+    let changes: [&dyn Fn(&mut NetworkFact); 7] = [
+        &|f| f.traffic.as_mut().unwrap().sent = Some(30),
+        &|f| f.traffic = None,
+        &|f| f.connection.local = Some("192.0.2.9:40000".parse().unwrap()),
+        &|f| f.connection.local = Some(any),
+        &|f| f.connection.remote = Some("192.0.2.5:53".parse().unwrap()),
+        &|f| f.at = MonoTime::from_nanos(at.as_nanos() + 1),
+        &|f| f.socket.as_mut().unwrap().netns = 6,
+    ];
+    for change in changes {
+        assert_eq!(ask(change, true), None);
+    }
+}
+
+#[test]
+fn an_uncertain_send_rules_out_only_its_own_port_and_namespace() {
+    let mut p = proven();
+    let mut other = fact(NetPhase::UdpSend);
+    other.at = MonoTime::from_nanos(10 * SECOND);
+    other.connection.remote = Some("192.0.2.4:443".parse().unwrap());
+    other.peer_source = Some(PeerSource::ConnectedSocket);
+    assert!(matches!(send(&other), Send::Unknown));
+    p.uncertain(&other, 10 * SECOND);
+    assert!(p.watermark(10 * SECOND).is_some());
+    let question = |netns, port, query_at| dns::DnsEvidence {
+        at: MonoTime::from_nanos(query_at),
+        query_at: MonoTime::from_nanos(query_at),
+        netns,
+        local: SocketAddr::from(([192, 0, 2, 1], port)),
+        remote: "192.0.2.4:53".parse().unwrap(),
+        question: NameText::from("example.com"),
+        txid: 1,
+        qtype: 1,
+        answer: None,
+        ttl_s: None,
+        expires: MonoTime::from_nanos(query_at + SECOND),
+        ambiguous: false,
+        requester: Some(me()),
+        lifetime: Some(6),
+    };
+    assert!(p.contested(&question(5, 40000, 10 * SECOND + 1)));
+    assert!(p.contested(&question(5, 40000, 10 * SECOND + dns::SEND_SKEW)));
+    assert!(!p.contested(&question(5, 40000, 10 * SECOND + dns::SEND_SKEW + 1)));
+    assert!(!p.contested(&question(5, 40001, 10 * SECOND)));
+    assert!(!p.contested(&question(6, 40000, 10 * SECOND)));
+    // Without its own address it could have been anything.
+    other.connection.local = None;
+    p.uncertain(&other, 10 * SECOND);
+    assert!(p.watermark(10 * SECOND).is_none());
 }
 
 #[test]
@@ -617,7 +715,7 @@ fn shutdown_forwards_the_backlog_and_never_waits_for_a_stuck_sensor() {
     wait_for(&network, |p| p.records.items().len() == 8);
     // The sender is still there, as with a sensor that did not stop.
     let begun = Instant::now();
-    assert!(feed.shutdown(begun + WAIT));
+    assert!(stop(feed));
     assert!(begun.elapsed() < WAIT);
     assert!(network.page(Default::default()).is_none());
     assert!(facts.send(fact(NetPhase::Attempt)).is_err());
@@ -639,5 +737,5 @@ fn a_pause_drops_waiting_facts_and_udp_is_verified_again_afterwards() {
     assert!(resumed.records.items().is_empty());
     facts.send(fact(NetPhase::UdpSend)).unwrap();
     wait_for(&network, |p| p.records.items().len() == 1);
-    assert!(feed.shutdown(Instant::now() + WAIT));
+    assert!(stop(feed));
 }

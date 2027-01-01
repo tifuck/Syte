@@ -247,7 +247,7 @@ fn learning_goes_on_after_a_restart_and_ignores_clock_steps() {
     unset.ts_wall = WallTime::from_unix_nanos(CLOCK_MIN_NS - 1);
     live.consume(unset);
     live.settle();
-    assert_eq!((live.count("clock"), live.count("paths")), (1, 0));
+    assert_eq!((live.count("unverified"), live.count("paths")), (1, 0));
     live.run("/opt/a", 0);
     // The wall clock steps a year ahead: the event clock decides.
     let step = |path: &str, at| SensorEvent {
