@@ -95,7 +95,11 @@ Programs and record layouts:
   Half-close permits further reads. Connection direction does not change
   for a read or write. Only these FEXIT hooks count, not also their
   IPv4/IPv6 wrappers or locked callees.
-  They require function argument helpers. No peeks, error queue, truncated
+  They require function argument helpers. `tcp_recvmsg` flags are argument
+  4 (zero-based) on the [six-argument prototype](https://raw.githubusercontent.com/torvalds/linux/v5.14/include/net/tcp.h),
+  and argument 3 on the [five-argument](https://raw.githubusercontent.com/torvalds/linux/v6.12/include/net/tcp.h)
+  and [four-argument](https://raw.githubusercontent.com/torvalds/linux/v7.2/include/net/tcp.h) prototypes.
+  Unknown arities count as read errors. No peeks, error queue, truncated
   reads, workers, pre-attachment sockets, EOF or guessed requested sizes.
   Paths bypassing these hooks (e.g. splice reads) are not measured.
   `TCP_BUDGET` limits deltas to a 256-operation burst then 4,000/s per CPU;
@@ -150,12 +154,14 @@ Programs and record layouts:
   `task->group_leader->start_boottime` and `task->real_parent->tgid`
   with `BPF_CORE_READ_INTO`.
 
-The production hooks use atomic BPF adds for counters, reserving the high
-half for exhaustion. Serial allocation and sample limits use compare-exchange
-on aligned per-CPU slots: a nested call cannot duplicate a serial, and the
-sequence stops before the reserved high bit. The pinned nightly supplies
-inline BPF assembly. The 5.14 support floor does not guarantee all tracing
-helpers on every distribution; the loader checks actual hook availability.
+The production hooks use plain atomic BPF adds for counters, reserving the
+high half for exhaustion. `TCP_BUSY` uses odd keys for exclusive access to
+per-CPU serial and sample slots, separate from aligned socket keys. A nested
+allocation is refused rather than reusing a serial, and the sequence stops
+before the reserved high bit. The [arm64 JIT at the 5.14 support floor](https://raw.githubusercontent.com/torvalds/linux/v5.14/arch/arm64/net/bpf_jit_comp.c)
+accepts only non-fetching adds for atomic operations. Even disabled branches
+are compiled, so the object check rejects newer atomics in all executable
+sections. The loader checks actual hook availability on each distribution.
 
 Host builds (`cargo build --workspace`) compile only the library and the
 stub; `aya-ebpf` is a dependency for `target_arch = "bpf"` only.

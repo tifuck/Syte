@@ -303,12 +303,21 @@ pub mod tracking {
         matches!((phase, arity), (LISTEN, 2) | (super::ACCEPT, 3 | 4))
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum TransferArgs {
+        Send,
+        Receive { flags: u32 },
+    }
+
+    /// tcp_recvmsg lost nonblock before flags, then addr_len after flags.
+    /// The flags index is not a fixed distance from the return slot.
     #[inline(always)]
-    pub fn valid_arity(operation: u16, arity: i64) -> bool {
-        match operation {
-            super::SENT => arity == 3,
-            super::RECEIVED => matches!(arity, 5 | 6),
-            _ => false,
+    pub fn transfer_args(operation: u16, arity: i64) -> Option<TransferArgs> {
+        match (operation, arity) {
+            (super::SENT, 3) => Some(TransferArgs::Send),
+            (super::RECEIVED, 4 | 5) => Some(TransferArgs::Receive { flags: 3 }),
+            (super::RECEIVED, 6) => Some(TransferArgs::Receive { flags: 4 }),
+            _ => None,
         }
     }
 
@@ -548,12 +557,24 @@ mod tests {
 
     #[test]
     fn transfers_require_a_known_arity_and_live_read_side() {
-        use tracking::{data_state, start_arity, valid_arity};
+        use tracking::{TransferArgs, data_state, start_arity, transfer_args};
         for arity in -1..=7 {
             assert_eq!(start_arity(LISTEN, arity), arity == 2);
             assert_eq!(start_arity(ACCEPT, arity), matches!(arity, 3 | 4));
-            assert_eq!(valid_arity(SENT, arity), arity == 3);
-            assert_eq!(valid_arity(RECEIVED, arity), matches!(arity, 5 | 6));
+            assert_eq!(
+                transfer_args(SENT, arity),
+                (arity == 3).then_some(TransferArgs::Send)
+            );
+            assert_eq!(
+                transfer_args(RECEIVED, arity).is_some(),
+                matches!(arity, 4..=6)
+            );
+        }
+        for (arity, flags) in [(6, 4), (5, 3), (4, 3)] {
+            assert_eq!(
+                transfer_args(RECEIVED, arity),
+                Some(TransferArgs::Receive { flags })
+            );
         }
         let mut r = attempt();
         r.endpoints.local_port = 30000;
