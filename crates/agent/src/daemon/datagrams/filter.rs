@@ -11,6 +11,25 @@ use super::dns::{QUERY_FORBIDDEN, QUERY_MAX, REPLY_MASK, REPLY_MAX, RR_MAX, Scop
 use super::host::Local;
 use super::packet::{IPV4, IPV6};
 
+/// Only the transaction matcher needs an independent completeness check.
+/// Its two filters partition the original stream, including header-only
+/// unsupported candidates, so a datagram is never counted twice.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Queue {
+    Headers,
+    Questions,
+    Ordinary,
+    Dns,
+}
+
+pub(super) fn queues(scope: Scope) -> (Queue, Option<Queue>) {
+    match scope {
+        Scope::Off => (Queue::Headers, None),
+        Scope::Questions => (Queue::Questions, None),
+        Scope::Answers => (Queue::Ordinary, Some(Queue::Dns)),
+    }
+}
+
 const LD_W: u16 = 0x20;
 const LD_H: u16 = 0x28;
 const LD_B: u16 = 0x30;
@@ -109,10 +128,18 @@ fn locality(
     Ok(())
 }
 
-fn candidate(code: &mut Vec<sock_filter>, ip: u32, reply: bool) -> io::Result<()> {
+fn candidate(code: &mut Vec<sock_filter>, ip: u32, reply: bool, queue: Queue) -> io::Result<()> {
     let header = ip + 8;
     code.push(op(LD_H, if reply { ip } else { ip + 2 }));
-    code.extend(require(JEQ, 53, header));
+    code.extend(require(
+        JEQ,
+        53,
+        if queue == Queue::Dns { 0 } else { header },
+    ));
+    if queue == Queue::Ordinary {
+        code.push(op(RET, 0));
+        return Ok(());
+    }
     code.push(op(LD_H, ip + 4));
     code.extend(require(JGE, 8 + if reply { 35 } else { 19 }, header));
     let max = if reply { REPLY_MAX } else { QUERY_MAX };
@@ -152,7 +179,7 @@ fn candidate(code: &mut Vec<sock_filter>, ip: u32, reply: bool) -> io::Result<()
     Ok(())
 }
 
-fn family(code: &mut Vec<sock_filter>, locals: &[Local], v4: bool, scope: Scope) -> io::Result<()> {
+fn family(code: &mut Vec<sock_filter>, locals: &[Local], v4: bool, queue: Queue) -> io::Result<()> {
     let ip = if v4 { 20 } else { 40 };
     let header = ip + 8;
     code.push(op(LD_B, 0));
@@ -200,19 +227,20 @@ fn family(code: &mut Vec<sock_filter>, locals: &[Local], v4: bool, scope: Scope)
     let outgoing = code.len();
     code.push(op(JA, 0));
     locality(code, locals, v4, false)?;
-    if scope == Scope::Answers {
-        candidate(code, ip, true)?;
+    let split = matches!(queue, Queue::Ordinary | Queue::Dns);
+    if split {
+        candidate(code, ip, true, queue)?;
     } else {
         code.push(op(RET, header));
     }
     skip_to_end(code, outgoing)?;
     code.extend(require(JEQ, 4, 0)); // PACKET_OUTGOING
     locality(code, locals, v4, true)?;
-    if scope == Scope::Off {
+    if queue == Queue::Headers {
         code.push(op(RET, header));
         return Ok(());
     }
-    if scope == Scope::Answers {
+    if split {
         // The only local response copy we use is PACKET_OUTGOING on lo.
         // Never copy responses sent to an external client by a host server.
         code.push(op(LD_H, ip + 2));
@@ -222,14 +250,18 @@ fn family(code: &mut Vec<sock_filter>, locals: &[Local], v4: bool, scope: Scope)
         });
         let query = code.len();
         code.extend([op(JA, 0), op(LD_W, HATYPE)]);
-        code.extend(require(JEQ, 772, header));
-        candidate(code, ip, true)?;
+        code.extend(require(
+            JEQ,
+            772,
+            if queue == Queue::Dns { 0 } else { header },
+        ));
+        candidate(code, ip, true, queue)?;
         skip_to_end(code, query)?;
     }
-    candidate(code, ip, false)
+    candidate(code, ip, false, queue)
 }
 
-pub(super) fn program(locals: &[Local], scope: Scope) -> io::Result<Vec<sock_filter>> {
+pub(super) fn program(locals: &[Local], queue: Queue) -> io::Result<Vec<sock_filter>> {
     let mut code = vec![
         op(LD_W, PROTOCOL),
         sock_filter {
@@ -238,9 +270,9 @@ pub(super) fn program(locals: &[Local], scope: Scope) -> io::Result<Vec<sock_fil
         },
         op(JA, 0),
     ];
-    family(&mut code, locals, true, scope)?;
+    family(&mut code, locals, true, queue)?;
     skip_to_end(&mut code, 2)?;
     code.extend(require(JEQ, IPV6.into(), 0));
-    family(&mut code, locals, false, scope)?;
+    family(&mut code, locals, false, queue)?;
     Ok(code)
 }

@@ -183,6 +183,17 @@ pub(crate) struct DnsSend {
     pub requester: Option<ProcessKey>,
 }
 
+impl DnsSend {
+    fn caller(&self) -> Option<(ProcessKey, u64)> {
+        let key = self.requester?;
+        (self.lifetime != 0
+            && key.pid() != 0
+            && key.start_ns() != 0
+            && key.start_ns() <= self.at.as_nanos())
+        .then_some((key, self.lifetime))
+    }
+}
+
 /// Separate IN question and address rows. `expires` caps even long TTLs; no
 /// row may be used after its scope epoch changes. Deliberately no Debug.
 #[cfg_attr(
@@ -202,11 +213,19 @@ pub(crate) struct DnsEvidence {
     pub answer: Option<IpAddr>,
     pub ttl_s: Option<u32>,
     pub expires: MonoTime,
-    /// Conflicting transactions have no answer. Overlapping send candidates
-    /// can leave an exact packet pair but never identify a caller.
+    /// Conflicting transactions have no answer. Unresolved send overlaps can
+    /// leave an exact packet pair but never identify a caller.
     pub ambiguous: bool,
     pub requester: Option<ProcessKey>,
     pub lifetime: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Overlap {
+    Single,
+    Twin(MonoTime),
+    Confirmed(ProcessKey, u64),
+    Conflict,
 }
 
 struct Pending {
@@ -215,8 +234,9 @@ struct Pending {
     remote: SocketAddr,
     bytes: u32,
     question: Question,
-    overlap: bool,
+    overlap: Overlap,
     ambiguous: bool,
+    refused_reply: bool,
     reply: Option<(MonoTime, Vec<Address>)>,
 }
 
@@ -228,28 +248,72 @@ impl Pending {
             && at.as_nanos() - self.at.as_nanos() < WINDOW
     }
 
-    fn caller(&mut self, sends: &[DnsSend]) -> Option<(ProcessKey, u64)> {
-        if self.overlap || self.ambiguous {
+    fn last(&self) -> MonoTime {
+        match self.overlap {
+            Overlap::Twin(at) => self.at.max(at),
+            _ => self.at,
+        }
+    }
+
+    fn caller(
+        &mut self,
+        sends: &[DnsSend],
+        pending: &mut VecDeque<Self>,
+        complete: bool,
+    ) -> Option<(ProcessKey, u64)> {
+        if self.ambiguous || self.overlap == Overlap::Conflict {
             return None;
         }
+        if let Overlap::Confirmed(key, lifetime) = self.overlap {
+            return complete.then_some((key, lifetime));
+        }
+        // A send stamped on return can race the packet read. A later stamp
+        // can contest an earlier candidate, never prove the earlier packet.
+        let end = self.last().as_nanos().saturating_add(SEND_SKEW);
         let mut candidates = sends.iter().filter(|s| {
             self.local == s.local
                 && self.remote == s.remote
                 && u64::from(self.bytes) == s.bytes
-                && s.at <= self.at
-                && self.at.as_nanos() - s.at.as_nanos() <= SEND_SKEW
+                && s.at.as_nanos().saturating_add(SEND_SKEW) >= self.at.as_nanos()
+                && s.at.as_nanos() <= end
         });
-        let send = candidates.next()?;
-        if candidates.next().is_some() {
-            self.overlap = true;
+        let first = candidates.next()?;
+        let Some(second) = candidates.next() else {
+            return first
+                .caller()
+                .filter(|_| complete && self.overlap == Overlap::Single && first.at <= self.at);
+        };
+        let Overlap::Twin(at) = self.overlap else {
+            self.overlap = Overlap::Conflict;
+            return None;
+        };
+        // Only an isolated A/AAAA pair can share proof. Either assignment
+        // must name the same caller and socket, with two distinct sends and
+        // a feasible one-to-one timing. Never split one send across packets.
+        let caller = first.caller()?;
+        let early = first.at.min(second.at);
+        let late = first.at.max(second.at);
+        if !complete
+            || candidates.next().is_some()
+            || second.caller()? != caller
+            || early == late
+            || early > self.at
+            || late > at
+            || late.as_nanos().saturating_add(SEND_SKEW) < at.as_nanos()
+        {
             return None;
         }
-        let key = send.requester?;
-        (send.lifetime != 0
-            && key.pid() != 0
-            && key.start_ns() != 0
-            && key.start_ns() <= send.at.as_nanos())
-        .then_some((key, send.lifetime))
+        let twin = pending.iter_mut().find(|q| {
+            q.at == at
+                && q.overlap == Overlap::Twin(self.at)
+                && !q.ambiguous
+                && q.local == self.local
+                && q.remote == self.remote
+                && q.bytes == self.bytes
+        })?;
+        self.overlap = Overlap::Confirmed(caller.0, caller.1);
+        twin.overlap = self.overlap;
+        Some(caller)
     }
 }
 
@@ -302,9 +366,14 @@ impl Tracker {
     // A loss might hide a conflicting sender, retry or second response. Do
     // not match across it, nor let a late response seed the next window.
     pub(super) fn gap(&mut self, now: u64) {
+        self.lost(now, 1);
+    }
+
+    // Count measured packet losses individually, other discontinuities once.
+    pub(super) fn lost(&mut self, now: u64, count: u64) {
         if self.netns.is_some() {
-            self.counts.gaps = self.counts.gaps.saturating_add(1);
-            self.reset(self.netns, now.saturating_add(RETRY_GUARD));
+            self.counts.gaps = self.counts.gaps.saturating_add(count);
+            self.reset(self.netns, self.since.max(now.saturating_add(RETRY_GUARD)));
         }
     }
 
@@ -348,11 +417,16 @@ impl Tracker {
         }
         let Some(message) = message else {
             self.counts.unsupported = self.counts.unsupported.saturating_add(1);
-            // Header-only and malformed candidates may hide a retry or
-            // conflict. The transaction id need not even have been copied.
+            // Header-only candidates may lack even an ID. A refused reply
+            // rules out address links on this tuple, not the outbound send.
+            // A malformed outbound question may instead hide a retry.
             for q in &mut self.pending {
                 if q.matches(local, remote, at) {
-                    q.ambiguous = true;
+                    if !packet.outbound || reply {
+                        q.refused_reply = true;
+                    } else {
+                        q.ambiguous = true;
+                    }
                     q.reply = None;
                 }
             }
@@ -367,7 +441,9 @@ impl Tracker {
                 self.counts.unmatched = self.counts.unmatched.saturating_add(1);
                 return;
             };
-            if q.ambiguous || q.question != message.question || q.reply.is_some() {
+            if q.refused_reply {
+                self.counts.unmatched = self.counts.unmatched.saturating_add(1);
+            } else if q.ambiguous || q.question != message.question || q.reply.is_some() {
                 q.ambiguous = true;
                 q.reply = None;
             } else {
@@ -396,8 +472,9 @@ impl Tracker {
             remote,
             bytes: packet.bytes,
             question: message.question,
-            overlap: false,
+            overlap: Overlap::Single,
             ambiguous: retry,
+            refused_reply: false,
             reply: None,
         };
         for q in &mut self.pending {
@@ -412,8 +489,17 @@ impl Tracker {
             // Socket metadata has no transaction id. One send must never
             // support two packet questions, even with distinct DNS ids.
             if q.bytes == next.bytes && at.as_nanos() - q.at.as_nanos() <= SEND_SKEW {
-                q.overlap = true;
-                next.overlap = true;
+                if q.overlap == Overlap::Single
+                    && next.overlap == Overlap::Single
+                    && q.question.name == next.question.name
+                    && matches!((q.question.qtype, next.question.qtype), (1, 28) | (28, 1))
+                {
+                    q.overlap = Overlap::Twin(at);
+                    next.overlap = Overlap::Twin(q.at);
+                } else {
+                    q.overlap = Overlap::Conflict;
+                    next.overlap = Overlap::Conflict;
+                }
             }
         }
         self.pending.push_back(next);
@@ -459,8 +545,9 @@ impl Tracker {
         let mut rows = Vec::new();
         let Some(netns) = self.netns else { return rows };
         while let Some(q) = self.pending.front() {
-            if self.checked.min(now).saturating_sub(q.at.as_nanos()) < WINDOW
-                || sends_through.is_some_and(|watermark| watermark < q.at)
+            let last = q.last().as_nanos();
+            if self.checked.min(now).saturating_sub(last) < WINDOW
+                || sends_through.is_some_and(|w| w.as_nanos() < last.saturating_add(SEND_SKEW))
                 || rows.len() + 1 + q.reply.as_ref().map_or(0, |(_, addrs)| addrs.len()) > PAGE
             {
                 break;
@@ -473,7 +560,11 @@ impl Tracker {
                 self.counts.expired = self.counts.expired.saturating_add(1);
                 continue;
             }
-            let caller = q.caller(&self.sends).filter(|_| sends_through.is_some());
+            // The send watermark cannot restore candidates excluded at the
+            // start of this epoch. Still report any observed conflicts.
+            let complete =
+                sends_through.is_some() && q.at.as_nanos().saturating_sub(self.since) >= SEND_SKEW;
+            let caller = q.caller(&self.sends, &mut self.pending, complete);
             if caller.is_none() {
                 self.counts.unattributed = self.counts.unattributed.saturating_add(1);
             }
@@ -489,7 +580,7 @@ impl Tracker {
                 answer: None,
                 ttl_s: None,
                 expires: MonoTime::from_nanos(until),
-                ambiguous: q.ambiguous || q.overlap,
+                ambiguous: q.ambiguous || matches!(q.overlap, Overlap::Conflict | Overlap::Twin(_)),
                 requester: caller.map(|c| c.0),
                 lifetime: caller.map(|c| c.1),
             };
