@@ -2,14 +2,15 @@
 
 **Linux preview, not the MVP.** The `v0.1.5` tag contains pack v10 (10
 experimental behavior rules, including two sequences). This page describes
-the **0.1.6 source** with pack v12 (13 experimental behavior rules,
-including three sequences). The TCP flow history, extra system watches
-and four optional monitors below are not in `v0.1.5`. Check
-`syte-ctl rules list` for the active pack and modes.
+the **source tree** with pack v12 (13 experimental behavior rules,
+including three sequences), not a release. The [socket monitor](#inspect-network-activity)
+is unreleased and guest acceptance is open. Check `syte-ctl rules list`
+for the active pack and modes.
 
 By default the packaged agent attempts to observe **process exec, fork and
 exit**, **outbound TCP attempts**, selected TCP transitions and **changes at
-specific persistence paths**. UDP packets and home watches are opt-in.
+specific persistence paths**. Additional socket monitoring, UDP, DNS,
+traffic accounting, network audit, disk history and home watches are opt-in.
 Audit is the default. Even in `protect`, behavior rules never act automatically.
 
 See [remaining work](REMAINING.md) for gaps and release criteria. Task IDs
@@ -20,9 +21,9 @@ is partly implemented, only the working part is described here.
 
 - The systemd agent runs independently of clients. A missing default
   configuration file selects defaults; an invalid file stops startup.
-  SIGHUP reloads policy and other live settings. A refused reload keeps
-  the previous configuration. Restart-only settings keep their running
-  values. Readiness and watchdog messages do not guarantee a working
+  SIGHUP reloads policy and other live settings. A refused rule replacement
+  keeps the previous configuration but does not undo [network opt-outs](#inspect-network-activity).
+  Readiness and watchdog messages do not guarantee a working
   store, control socket or sensors. Queues have count and byte limits.
   Slow readers can lose events without stopping detection.
   (P0.1.13, P1.4.1, P1.4.2, P1.4.6, P1.4.7, P1.4.8, P1.4.9, P5.3.1)
@@ -57,13 +58,13 @@ is partly implemented, only the working part is described here.
   pinned regular child, and are absent on deletes.
   `sensor.file.ld_so_preload.watched` reports coverage of that exact name,
   not whether the file exists. (P2.1.1)
-- Four [agent settings](../../crates/agent/README.md#optional-monitors)
-  default off and require a restart and root in host namespaces.
-  `udp_monitor` reports local unicast endpoints and payload lengths.
-  `dns_queries` requires it and adds selected outgoing UDP/53 question names,
-  not answers. Neither attributes packets to processes nor proves delivery.
-  Forwarding, ambiguous addresses, bridges or an unsupported link such as
-  TUN or WireGuard can suspend UDP capture for the whole host.
+- [Packet and home monitors](../../crates/agent/README.md#optional-monitors)
+  require root in host namespaces and a restart to enable.
+  `udp_monitor` reports local unicast endpoints and lengths in `observations`.
+  `dns_queries` requires it and adds selected outbound UDP/53 questions.
+  This packet view shows no caller, answer or delivery. Forwarding, ambiguous
+  addresses, bridges or an unsupported link such as TUN or WireGuard can
+  suspend host-wide packet monitoring without stopping socket operations.
 - The two home options use inotify on at most 32 eligible local accounts
   (`/home/<user>`, UIDs 1000–59999). They report writable closes and moves
   into watched directories, not existing contents, nested trees or writers.
@@ -73,7 +74,7 @@ is partly implemented, only the working part is described here.
   SSH authorization, desktop autostart and user systemd paths.
 - **Health is a snapshot.** A successful `syte-ctl status` can report
   degraded health. It shows the running generation, observation time in
-  agent uptime and a state and reason per check. For the four optional
+  agent uptime and a state and reason per check. For the packet and home
   monitors it separates requested settings, running settings and observed
   coverage. A pending restart or paused capture can leave optional gaps
   even with `health ok`.
@@ -107,18 +108,19 @@ is partly implemented, only the working part is described here.
   Compare [loss counters](../../crates/agent/README.md#check-audit-coverage)
   across reads in the same run. Missing counts are unknown; zero does not
   prove complete capture. `events tail` streams live events without replay.
-  Authentication, kernel module, TCP accept and listen events have schema
-  types but no live producers in stock builds. (P1.4.4, P5.1.3)
+  Authentication and kernel module events have schema types but no live
+  producers here. (P1.4.4, P5.1.3)
 - **Access and mode.** Read access to the control socket exposes host-wide
   data, including command arguments, paths and network activity. Mode `off`
   sets the default for behavior rules; explicit rule modes can override it.
   It does not pause collection, content checks, health alerts or access to
   cached and stored data. Check `syte-ctl rules list` for effective modes;
   a loaded override or `protect` setting does not establish pre-exec arming.
-- `syte-ctl observations` samples only the published live list, at most 512
-  processes, not the full internal tree. Repeated samples do not page beyond
-  that list. All clients share a cached sample refreshed on demand at most
-  once every five seconds. It covers resource use, executable metadata and
+- `syte-ctl observations` rotates windows of up to 512 live process keys
+  beyond the fixed `processes` page. Compare `offered`, `eligible` and gaps:
+  a key offered is not necessarily readable. All clients share a cached
+  sample refreshed on demand at most once every five seconds. Only a fresh
+  sample advances. It covers resource use, executable metadata and
   TCP/UDP holders across readable network namespaces. Desktop Network
   filters TCP holders by **Established** or **Pending (SYN)**. UDP has no
   TCP state. Holders show neither direction, byte counts nor history.
@@ -160,6 +162,67 @@ across reloads and a cited file digest change. Loopback checks covered TCP
 and compared UDP off, UDP alone and UDP with DNS. The home watch fixture
 used both opt-ins and local hashes, not defaults.
 
+## Inspect network activity
+
+**Unreleased, audit only.** The [guest checks](../../tests/integration/README.md#network-acceptance)
+on an earlier build do not establish acceptance of this source. See
+[open gates](REMAINING.md#wave-11a-inbound-tcp-and-connection-history).
+Use matching agent and clients. Root or the control socket's admin group
+can read **host-wide** data. Neither client enables monitoring.
+
+- **What's open?** Use **Network → Socket holders** or `syte-ctl observations`
+  for sampled listeners and TCP states. A holder is not necessarily the
+  connector, message sender or current owner. **Recent activity** is the
+  separate packet and outbound flow view above.
+- **What happened?** `agent.network_monitor = true` adds **Traffic & history**
+  and [syte-ctl network](../../crates/ctl/README.md#network-evidence) evidence.
+  Check **Settings → Check network scope**, source checks and gaps before
+  interpreting an empty page. A disabled monitor returns an explicit
+  disabled page. An older agent can lack `network.list`. `health ok`
+  alone does not establish coverage of optional hooks.
+- **TCP and UDP.** The [socket hooks](../architecture/LINUX-SENSORS.md#socket-monitor)
+  can report IPv4/IPv6 listens, inbound accepts, attempts, establishment,
+  explicit failure, close, endpoints, elapsed time and sampled socket errors
+  when known. With `udp_monitor`, see UDP creation, bind, send, receive and
+  release. A connected peer is weaker than a message address. Missing
+  transitions stay unknown. The actor field distinguishes the operation's
+  caller from an earlier originator. Image and cgroup IDs can be absent.
+  Socket namespace IDs do not identify a container, interface or tunnel.
+- **Traffic.** Add `agent.network_accounting` for measured upload/download
+  intervals and rates. Application bars and text subtotals use displayed
+  buckets, not the whole history. `syte-ctl network --json` also reports
+  current-scope `totals` across peers, including unfinished seconds. Keep
+  caller operations separate from unattributed socket counter differences.
+  Both can miss bytes. Neither reports packet totals or wire traffic.
+- **DNS.** With both `udp_monitor` and `dns_queries`, the socket page can
+  show [questions and matched answers](../architecture/LINUX-SENSORS.md#dns-evidence)
+  with TTL. Only a unique, verified send can add a requester, which may be
+  a resolver. No proof of a visit, encrypted DNS visibility or payload storage.
+- **Investigation.** Filter the displayed page by protocol, direction or
+  process, for example `syte-ctl network --protocol tcp --direction inbound`.
+  Desktop adds peer and image search, interval bars and foreground refresh.
+  An exact current-boot process key can open Processes. An event key can
+  open a loaded alert citing it; it is not an alert ID. Inspect committed
+  alerts and incident membership separately. Only [approved local data](../../crates/agent/NETWORK-SOURCES.md)
+  can label a record peer with a current country, ASN and organization
+  estimate, prefix, source and dates. No provider, download, location-based
+  risk or claim to identify the operator of a service.
+- **Retention.** Memory holds up to 1,024 records for at most five minutes.
+  `store.network_history_ms` defaults to 0. A positive value requests
+  [persistent records](../../crates/store/README.md#network-history) instead,
+  up to seven days, 1,024 rows and 512 KiB of JSON. Pressure can shorten
+  this. Socket history excludes TCP call samples, DNS names, context and
+  aggregate totals. Only records page; never sum windows across `--before`
+  requests. Restart at newest on a lost cursor, boot or generation change.
+- **Privacy.** [Enable or expand](../architecture/OVERVIEW.md#configuration)
+  by restart. With the monitor running, reload a valid file to narrow scope
+  or retention even if the rules are refused. Disable dependent keys too.
+  Accounting can be disabled alone. DNS can still measure send lengths
+  for attribution. Packet settings can outlive socket monitoring.
+  Revocation invalidates affected queues and cached results, not bytes
+  already sent or stored alerts. Refresh to check access. Desktop clears
+  the network page on failed reads, reported scope loss, hiding or expiry.
+
 ## Detect and investigate
 
 - Default pack v12 has 19 members. Its `#min_agent: 0.1.6` is a manifest
@@ -181,7 +244,7 @@ used both opt-ins and local hashes, not defaults.
   observation under the same process key within 60 seconds. The timestamps
   do not establish when a file changed or who wrote it.
   `LNX-C2-0002` pairs `/dev/shm` execution
-  with an outbound TCP attempt outside excluded CIDRs and IP lists.
+  with an outbound TCP attempt subject to CIDR and indicator exclusions.
   `LNX-C2-0003` pairs a memfd or deleted executable with the same kind of
   attempt, excluding complete `/dev/shm` paths covered by `LNX-C2-0002`.
   The executable must have zero links at exec and before and after
@@ -238,15 +301,22 @@ used both opt-ins and local hashes, not defaults.
   notice. File exchanges or missed events can leave gaps. The sensor does
   not read the packaged watchlists.
   (P3.3.1, P3.3.2, P3.3.3, P3.3.7, P3.3.9, P3.3.10, P3.5.9, P2.1.3)
-- A connection attempt to an address in an IP IOC list can match a rule.
-  The pack ships no IP list: supply one in the local rules directory
-  ([format](../architecture/IOC-LISTS.md)). Desktop Network shows TCP hook
-  attachment separately from the loaded IP count. Check Rules for the
-  effective modes of `LNX-C2-0001` (listed IP), `LNX-C2-0002` and
-  `LNX-C2-0003`. Both sequences exclude listed IPs even when the first
-  rule is off. Rules and `syte-ctl status` flag loaded local IP lists
-  with missing or unusable dates, future dates or dates over 30 UTC days old.
-  These counts neither verify sources nor expire lists. (P3.3.1, P3.3.7, P3.5.5)
+- `LNX-C2-0001` matches a listed TCP attempt or opt-in `net.accept`, not a
+  listener or handshake alone. Check hooks, lists and rule modes separately.
+  The pack has no IP list. For [ordinary lists](../architecture/IOC-LISTS.md),
+  Rules and `syte-ctl status` flag missing, unusable, future and over-30-day
+  dates; these warnings do not verify or expire a list. `LNX-C2-0002` and
+  `LNX-C2-0003` exclude ordinary listed IPs unless `LNX-C2-0001` is off.
+  Approved-only hits never exclude them. (P3.3.1, P3.3.7, P3.5.5)
+- `agent.network_detection` adds [live audit checks](../architecture/DETECTION.md#network-audit)
+  with the socket monitor and store. Independently approved IP and domain
+  indicators can add matches. Other alerts cover learned service changes,
+  repeated explicit failures, measured volume spikes and bursts of unusual
+  DNS labels with the relevant inputs enabled. Earlier exec and identified
+  write-close events can be cited for the same caller. No inferred login,
+  file read, causation or automatic action. **Network → Activity** shows
+  first peers in detector memory and similar intervals for up to 30 minutes,
+  not alerts, notifications or a persistent baseline.
 - **First seen** means the store first recorded a verified executable
   path after its 24-hour learning period. Learning starts with the first
   stored executable path. Recorded paths stay known across restarts.

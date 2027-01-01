@@ -80,8 +80,20 @@ Read access is host-wide, not limited to the requester's account. Event and
 alert evidence can contain command-line secrets, paths and network peers.
 [Optional monitors](../../crates/agent/README.md#optional-monitors) can expose
 DNS questions in `observations` and other users' download and persistence
-paths in events or alerts. Samples can be stale or incomplete. UDP activity
-has no process attribution. Grant read access accordingly.
+paths in events or alerts. A UDP packet identifies no process. The separate
+[socket monitor](LINUX-SENSORS.md#socket-monitor) can expose caller, image,
+namespace, peers, timing, usage and transient DNS questions and answers to
+any control-socket reader. Treat all as private and untrusted. Shared sockets,
+resolver services, clock changes, overload and incomplete hooks can mislead.
+Never infer a visit, container identity, login or current owner from them.
+
+No raw payload storage, decryption, remote lookups or geography-based risk.
+[Local inputs](../../crates/agent/NETWORK-SOURCES.md) need independent pins;
+file checks cannot validate authorship, accuracy or the host clock. Replace
+or remove approvals and reload. Monitor opt-out revokes queued network pages,
+not delivered data or alerts. Optional SQLite history can outlive a restart;
+pruning does not guarantee physical erasure. Existing connections retain
+their role. Grant host-wide read access accordingly.
 
 `off` and the tray's **Paused** label describe global rule mode, not a
 privacy switch. Collection, content checks and explicit rule overrides can
