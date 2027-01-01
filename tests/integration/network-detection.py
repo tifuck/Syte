@@ -279,7 +279,7 @@ class Session:
 
     def page(self):
         before = base.now()
-        data = net.net_reply(self.agent, CONTROL, {}, False)
+        data = net.net_reply(self.agent, CONTROL, {}, False, disabled=not self.scope['enabled'])
         generation = base.number(data['generation'])
         require(before <= base.number(data['at']) <= base.now(), 'stale network page')
         if self.generation is None:
@@ -404,13 +404,11 @@ def outbound(state, scope, approval_case):
                 settle([])
         direct(session, approved=approval_case == 'valid')
         if not scope['enabled']:
-            # The daemon without a network worker returns unavailable, not an empty live stream.
             row, values = status()
             require(not any(k.startswith(('network.socket.', 'alerts.network_')) for k in values)
                     and not row['coverage']['running']['udp_monitor'], 'default monitoring active')
-            code = sp.run([CTL, 'network', '--json'], capture_output=True, timeout=5)
-            require(code.returncode != 0 and not code.stdout and b'unavailable' in code.stderr,
-                    'default network.list did not report unavailable')
+            raw = session.page()
+            compare_cli(raw, ctl('network'), command('network'))
     inspect_store(state, empty=True)
 
 
@@ -754,7 +752,6 @@ def compare_cli(raw, parsed, text):
         require(raw['coverage'][key] == parsed['coverage'][key], 'CLI policy mismatch')
     expected = ' '.join(f'{k}={str(raw["coverage"][k]).lower()}' for k in policy)
     require('Policy (not coverage): ' + expected + '\n' in text, 'CLI text policy mismatch')
-    compare_activity(raw, parsed, text)
     names = (*net.GAPS, 'activity', 'cursor_lost')
     gaps = ' '.join(f'{k}={str(raw["gaps"].get(k, "unknown")).lower()}' for k in names)
     require('Gaps: ' + gaps + '\n' in text, 'CLI text gap mismatch')
@@ -763,7 +760,16 @@ def compare_cli(raw, parsed, text):
         return [(c['name'], c['state'], c['reason'], str(c['required']).lower()) for c in page['coverage']['checks']]
 
     shown = re.findall(r'^Coverage: (\S+) state=(\S+) reason=(\S+) required=(\S+) ', text, re.M)
-    require(shown == sources(raw) == sources(parsed) and shown, 'CLI source coverage mismatch')
+    disabled = not raw['coverage']['enabled']
+    require(shown == sources(raw) == sources(parsed) and (shown or (disabled and 'Coverage: unknown\n' in text)),
+            'CLI source coverage mismatch')
+    if disabled:
+        net.check_page(parsed, net.OFF, raw['boot_id'], base.number(raw['generation']), {})
+        require('No evidence accessible; discard previous pages\n' in text
+                and not any(section in text for section in ('Records:', 'Traffic:', 'DNS:', 'Activity:', ' peer=')),
+                'CLI text exposed evidence or omitted disabled state')
+        return
+    compare_activity(raw, parsed, text)
     records = re.findall(r'^  \S+ (\w+) boot=(\S+) seq=(\d+) at_ns=(\d+) (\w+) direction=(\S+) local=(\S+) peer=(\S+)',
                          text, re.M)
     expected, actors = [], []
