@@ -21,8 +21,8 @@ use aya_ebpf::{
 use syte_sensor_linux_ebpf::{
     connect::{AF_INET, AF_INET6},
     udp::{
-        ACCOUNTING, ACTIVE, BIND, OPEN, PEER_CONNECTED, PEER_MESSAGE, RECEIVE, RELEASE, SEND,
-        UDP_ABI, UdpRecord, counts, peer_header, transfer_bytes,
+        ACTIVE, BIND, OPEN, PEER_CONNECTED, PEER_MESSAGE, RECEIVE, RELEASE, SEND, UDP_ABI,
+        UdpRecord, counts, measure, message_peer, transfer_bytes,
     },
 };
 
@@ -89,11 +89,23 @@ fn peer(msg: &Message, r: &mut UdpRecord) -> Result<(), u32> {
     // check the address, and each fixed-size field fits in msg_namelen.
     unsafe {
         let head = bpf_probe_read_kernel(addr.cast::<[u8; 4]>()).map_err(|_| counts::UNREADABLE)?;
-        (r.remote_family, r.remote_port) = peer_header(head, msg.len).ok_or(counts::UNREADABLE)?;
+        let (family, port) =
+            message_peer(head, msg.len, r.family, r.operation).ok_or(counts::UNREADABLE)?;
+        if port == 0 {
+            // A UDP sender need not supply a reply port. No usable peer.
+            return Ok(());
+        }
+        r.remote_family = family;
+        r.remote_port = port;
         match r.remote_family {
             AF_INET => {
                 let ip = bpf_probe_read_kernel(addr.wrapping_add(4).cast::<[u8; 4]>())
                     .map_err(|_| counts::UNREADABLE)?;
+                if ip == [0; 4] {
+                    r.remote_family = 0;
+                    r.remote_port = 0;
+                    return Ok(());
+                }
                 r.remote[..4].copy_from_slice(&ip);
             }
             AF_INET6 => {
@@ -146,8 +158,6 @@ fn connected(sk: *const c_void, r: &mut UdpRecord) -> Result<(), u32> {
 
 #[inline(always)]
 fn caller(r: &mut UdpRecord) -> Result<(), u32> {
-    const PF_KTHREAD: u32 = 0x0020_0000;
-    const PF_IO_WORKER: u32 = 0x10;
     let mut flags = 0;
     // SAFETY: the helper supplies the current task. Both shims probe-read
     // it into writable scalar storage and their errors discard the record.
@@ -156,7 +166,7 @@ fn caller(r: &mut UdpRecord) -> Result<(), u32> {
         if am_task_flags(task, &mut flags) != 0 {
             return Err(counts::UNREADABLE);
         }
-        if flags & (PF_KTHREAD | PF_IO_WORKER) != 0 {
+        if syte_sensor_linux_ebpf::network_worker(flags) {
             return Err(counts::WORKER);
         }
         if am_exec_start(task, &mut r.start_boottime_ns) != 0 {
@@ -233,10 +243,6 @@ fn observe(
         // SAFETY: the wrapper's kernel msghdr is live until it returns.
         unsafe { am_udp_message(t.msg, &mut msg) };
         let n = transfer_bytes(t.result, t.size, t.flags | msg.flags).ok_or(counts::EXCLUDED)?;
-        if policy & ACCOUNTING != 0 {
-            r.measured = 1;
-            r.bytes = n;
-        }
         if msg.name == 0 {
             connected(sk, &mut r)?;
         } else if family == AF_INET6 && operation == SEND && msg.len == SOCKADDR_IN {
@@ -245,6 +251,10 @@ fn observe(
             // It looks like a caller's sockaddr_in, so the peer is unknown.
         } else {
             peer(&msg, &mut r)?;
+        }
+        if measure(policy, operation, r.remote_port) {
+            r.measured = 1;
+            r.bytes = n;
         }
     }
     if operation != RELEASE {
@@ -259,7 +269,7 @@ fn report(result: Result<(), u32>) -> i32 {
         && let Some(counter) = UDP_COUNTS.get_ptr_mut(index)
     {
         // SAFETY: one initialized slot on the current CPU.
-        unsafe { *counter += 1 };
+        unsafe { crate::atomic::count(counter) };
     }
     0
 }

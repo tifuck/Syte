@@ -10,6 +10,8 @@ pub const UDP_ABI: u32 = (5 << 16) | 2;
 /// UDP_POLICY bits, set only on explicit opt-in.
 pub const ACTIVE: u32 = 1;
 pub const ACCOUNTING: u32 = 2;
+/// Length of a successful send to UDP/53 only, not permission for totals.
+pub const DNS_LENGTHS: u32 = 4;
 pub const UDP_RECORD_SIZE: usize = 96;
 pub const OPEN: u16 = 1;
 pub const BIND: u16 = 2;
@@ -74,6 +76,25 @@ pub fn transfer_bytes(result: i32, size: u64, flags: u32) -> Option<u32> {
     const OMIT: u32 = 0x01 | 0x02 | 0x10 | 0x20 | 0x2000;
     let bytes = u32::try_from(result).ok()?;
     (flags & OMIT == 0 && u64::from(bytes) <= size).then_some(bytes)
+}
+
+#[inline(always)]
+pub fn measure(policy: u32, operation: u16, port: u16) -> bool {
+    policy & ACTIVE != 0
+        && matches!(operation, SEND | RECEIVE)
+        && (policy & ACCOUNTING != 0
+            || (policy & DNS_LENGTHS != 0 && operation == SEND && port == 53))
+}
+
+/// A successful IPv4 udp_sendmsg also accepts a zero sin_family in a
+/// sockaddr_in. Never apply this interpretation to receive or IPv6.
+#[inline(always)]
+pub fn message_peer(head: [u8; 4], len: i32, family: u16, operation: u16) -> Option<(u16, u16)> {
+    if family == AF_INET && operation == SEND && head[..2] == [0, 0] && (16..=128).contains(&len) {
+        let port = u16::from_be_bytes([head[2], head[3]]);
+        return (port != 0).then_some((AF_INET, port));
+    }
+    peer_header(head, len)
 }
 
 /// Validate the common sockaddr prefix before reading an address. IPv6
@@ -245,6 +266,39 @@ mod tests {
             }
         }
         assert!(peer_header([0; 4], 16).is_none());
+    }
+
+    #[test]
+    fn zero_family_only_for_a_named_ipv4_send() {
+        let head = [0, 0, 0, 53];
+        assert_eq!(message_peer(head, 16, AF_INET, SEND), Some((AF_INET, 53)));
+        for (len, family, op) in [
+            (15, AF_INET, SEND),
+            (129, AF_INET, SEND),
+            (16, AF_INET6, SEND),
+            (16, AF_INET, RECEIVE),
+        ] {
+            assert_eq!(message_peer(head, len, family, op), None);
+        }
+        assert_eq!(message_peer([0; 4], 16, AF_INET, SEND), None);
+    }
+
+    #[test]
+    fn dns_length_is_not_permission_for_other_operations() {
+        for op in [OPEN, BIND, SEND, RECEIVE, RELEASE] {
+            for port in [0, 53, 5353] {
+                assert!(!measure(ACTIVE, op, port));
+                assert!(!measure(DNS_LENGTHS | ACCOUNTING, op, port));
+                assert_eq!(
+                    measure(ACTIVE | DNS_LENGTHS, op, port),
+                    op == SEND && port == 53
+                );
+                assert_eq!(
+                    measure(ACTIVE | ACCOUNTING, op, port),
+                    matches!(op, SEND | RECEIVE)
+                );
+            }
+        }
     }
 
     #[test]

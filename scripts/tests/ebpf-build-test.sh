@@ -39,6 +39,7 @@ fields() {
 	type=signal_struct fields live.counter group_exit_code flags
 	printf '%s\n' 'Disassembly of section raw_tp/inet_sock_set_state:' '0000000000000000 <inet_sock_set_state>:'
 	type=sock fields __sk_common.skc_family __sk_common.skc_v6_daddr sk_protocol sk_socket __sk_common.skc_net.net
+	type=sock fields __sk_common.skc_num __sk_common.skc_rcv_saddr __sk_common.skc_v6_rcv_saddr
 	type=net fields ns.inum
 	type=tcp_sock fields bytes_sent bytes_received
 	type=task_struct fields flags group_leader start_boottime
@@ -116,7 +117,7 @@ for scope in sensor fork exit connect tcp_state tcp_listen_ok tcp_accept_ok tcp_
 	fi
 	grep -Fxq "ebpf-build: no CO-RE record for task_struct::start_boottime ($scope)" "$tmp/error"
 done
-for field in sock::sk_socket tcp_sock::bytes_sent tcp_sock::bytes_received; do
+for field in sock::sk_socket tcp_sock::bytes_sent tcp_sock::bytes_received sock::__sk_common.skc_num sock::__sk_common.skc_rcv_saddr sock::__sk_common.skc_v6_rcv_saddr; do
 	grep -Fv "struct $field " "$tmp/full" >"$tmp/missing"
 	if sh scripts/ebpf-build.sh --check-sensor-listing "$tmp/missing" >/dev/null 2>"$tmp/error"; then
 		echo "FAIL: missing $field went unnoticed" >&2

@@ -176,24 +176,30 @@ Interfaces and limits:
   Keep one sensor load per agent run. `ExecCounters::disable_network()`
   permanently revokes both optional streams, `disable_udp()` just UDP and
   `disable_accounting()` just byte counters, also in the programs at the
-  next pass. `set_dns_lengths(true)` measures UDP without accounting but
-  passes on only the length of sends to port 53. `udp().complete_through()`
-  is the boot time through which every operation was delivered or counted.
+  next pass. Without accounting, `set_dns_lengths(true)` requests only
+  UDP/53 send lengths in the programs. A failed scope update drops UDP links.
+  `udp().complete_through()` is a provisional boot-time watermark after an
+  empty drain and successful count sample, allowing 500 ms for hooks in
+  flight. `udp().late` counts records discovered at or before an earlier
+  watermark. These are still offered to the sink and also increment
+  `backlog_unknown`: invalidate prior DNS caller proof on every increase.
   Invalidate queued facts, events and downstream state separately on scope
   changes; an in-flight send can race revocation. Restart to expand scope.
 - `exec/sensor/tcp.rs`: `ExecSensor::with_tcp(options, tx, Some)` opts into
   `TcpFact` delivery on a bounded `SyncSender`. Instead of `Some`, a bounded
   conversion can return `Option<T>` for a shared sink. `TcpOptions` permits
-  `accounting` (cumulative socket bytes) and `events` (ordered `net.listen`,
-  `net.accept`, `net.close`) separately, both false by default. No additional
+  `accounting` (caller deltas and cumulative socket bytes) and `events`
+  (ordered `net.listen`, `net.accept`, `net.close`) separately, both false
+  by default. No additional
   `net.connect` is emitted. Up to 32 records per pass, including rejects;
   the separate evidence ring has no ordering guarantee relative to events.
   Never interpret absence of a close as proof that a socket is still open.
   `TcpFact::caller()` distinguishes the verified caller from an originator
-  on a later observation. Neither proves who sent or received bytes on a
-  shared or transferred socket. `net.close` carries no process. Namespace
-  is the socket's; cgroup is the caller's at the start. No payload or
-  inferred container, interface, syscall result or delivery.
+  on a later observation. `TcpFact::delta` is a successful operation by
+  the observed caller, even on a shared socket. `bytes` instead measures
+  cumulative socket counters and cannot name a sender. `net.close` carries
+  no process. Namespace is the socket's; cgroup is the caller's at the
+  operation. No payload or inferred container, interface or delivery.
   `ExecCounters::tcp_status()` reports individual hooks, known losses,
   sink refusals and unresolved associations after verified detach. Missing
   hooks (including older objects) do not disable the legacy sensor.

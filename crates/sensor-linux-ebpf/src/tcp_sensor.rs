@@ -1,7 +1,6 @@
 // Optional, with independent admission from net.connect and FLOW_EVENTS.
 use super::*;
 use aya_ebpf::{
-    bindings::BPF_F_NO_PREALLOC,
     helpers::generated::{
         bpf_get_func_arg, bpf_get_func_arg_cnt, bpf_get_func_ret, bpf_get_smp_processor_id,
     },
@@ -12,7 +11,9 @@ use aya_ebpf::{
 use syte_sensor_linux_ebpf::tcp::{
     ACCEPT, ACCOUNTING, ACTIVE, ATTEMPT, BYTES, CLOSED, DELTAS, ESTABLISHED, EVENTS, Endpoints,
     FAILED, LISTEN, RECEIVED, SENT, TCP_ABI, TRANSFER, TcpRecord, WITH_CONNECT, counts,
-    tracking::{LISTEN_STATE, Tracked, admit_delta, operation_bytes},
+    tracking::{
+        LISTEN_STATE, Tracked, admit_delta, data_state, next_serial, operation_bytes, valid_arity,
+    },
 };
 
 unsafe extern "C" {
@@ -32,11 +33,12 @@ static TCP_EVENTS: RingBuf = RingBuf::with_byte_size(1 << 20, 0);
 static TCP_COUNTS: PerCpuArray<u64> = PerCpuArray::with_max_entries(counts::LEN, 0);
 #[map]
 static TCP_SERIAL: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
-// Never evict a live association. NO_PREALLOC gives replaced values an
-// RCU grace period for readers racing a state change on another CPU.
+// Preallocated, non-evicting. The value can be recycled immediately after
+// a delete. Serialize access by key, including reads, not by value pointer.
 #[map]
-static TCP_STATE: HashMap<u64, Tracked> =
-    HashMap::with_max_entries(16_384, BPF_F_WRONLY | BPF_F_NO_PREALLOC);
+static TCP_STATE: HashMap<u64, Tracked> = HashMap::with_max_entries(16_384, BPF_F_WRONLY);
+#[map]
+static TCP_BUSY: HashMap<u64, u64> = HashMap::with_max_entries(4096, BPF_F_WRONLY);
 // One live counter sample per second per CPU and serial bucket at most.
 // Collisions defer samples, never associate two different sockets.
 #[map]
@@ -48,22 +50,51 @@ static TCP_BUDGET: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
 fn count(index: u32) {
     if let Some(n) = TCP_COUNTS.get_ptr_mut(index) {
         // SAFETY: the program owns this CPU's initialized counter slot.
-        unsafe { *n += 1 };
+        unsafe { crate::atomic::count(n) };
     }
 }
 
 #[inline(always)]
 fn serial() -> Option<u64> {
     let slot = TCP_SERIAL.get_ptr_mut(0)?;
-    // SAFETY: only process-context starts advance this CPU's serial. The
-    // program cannot migrate. Never wrap; leave the top bit for other sources.
+    // SAFETY: stable aligned per-CPU array slot. A nested allocation can
+    // win the compare-exchange, in which case this admission is refused.
     unsafe {
-        let cpu = bpf_get_smp_processor_id();
-        if cpu > 0xffff || *slot >= (1 << 47) - 1 {
+        let previous = crate::atomic::load(slot);
+        let serial = next_serial(bpf_get_smp_processor_id(), previous)?;
+        crate::atomic::replace(slot, previous, serial >> 16).then_some(serial)
+    }
+}
+
+struct Claim(u64);
+
+impl Claim {
+    #[inline(always)]
+    fn acquire(key: u64) -> Option<Self> {
+        // BPF_NOEXIST is a nonblocking claim. Neither map evicts, and no
+        // userspace code mutates them. Never wait on an interrupted hook.
+        if TCP_BUSY.insert(&key, &key, 1).is_err() {
+            count(counts::MISSED);
             return None;
         }
-        *slot += 1;
-        Some((*slot << 16) | u64::from(cpu))
+        Some(Self(key))
+    }
+
+    #[inline(always)]
+    fn snapshot(&self) -> Option<Tracked> {
+        let ptr = TCP_STATE.get_ptr(&self.0)?;
+        // SAFETY: the claim excludes replacement/removal during the copy.
+        // This non-LRU hash cannot recycle a live slot for another key.
+        Some(unsafe { ptr.read() })
+    }
+}
+
+impl Drop for Claim {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if TCP_BUSY.remove(&self.0).is_err() {
+            count(counts::INVALID);
+        }
     }
 }
 
@@ -117,8 +148,6 @@ fn forget(key: u64) {
     }
 }
 
-const PF_IO_WORKER: u32 = 0x10;
-
 // The raw tracepoint callbacks have no ordering contract. When both are
 // attached, only the legacy callback owns SYN_SENT, including invalidation.
 #[inline(always)]
@@ -127,62 +156,79 @@ pub(super) fn attempt(key: u64, old: i32, observed: Result<Option<(ConnectRecord
     if policy & (ACTIVE | WITH_CONNECT) != ACTIVE | WITH_CONNECT {
         return;
     }
+    let Some(_claim) = Claim::acquire(key) else {
+        return;
+    };
     forget(key);
     if old != CLOSE {
         return;
     }
     let connect = match observed {
-        Ok(Some((r, flags))) if flags & PF_IO_WORKER == 0 => r,
+        Ok(Some((r, flags))) if !syte_sensor_linux_ebpf::network_worker(flags) => r,
         Err(connect::counts::UNREADABLE) => return count(counts::INVALID),
         _ => return count(counts::FILTERED),
     };
-    let sk = key as *const c_void;
-    let mut ep = Endpoints::default();
-    let mut socket = 0;
-    // SAFETY: both shims probe-read this transition's socket into writable
-    // storage. Nothing from an unsuccessful read is published.
-    unsafe {
-        if am_tcp_endpoints(sk, &mut ep) != 0
-            || ep.netns == 0
-            || am_flow_socket(sk, &mut socket) != 0
-            || socket == 0
-        {
-            return count(counts::INVALID);
-        }
+    if connect.remote_port == 0 {
+        return count(counts::FILTERED);
+    }
+    let Ok((ep, socket)) = endpoints(key as *const c_void) else {
+        return count(counts::INVALID);
+    };
+    if socket == 0
+        || ep.family != connect.family
+        || ep.remote_port != connect.remote_port
+        || ep.remote != connect.remote_addr
+    {
+        return count(counts::INVALID);
     }
     let Some(lifetime) = serial() else {
         return count(counts::REFUSED);
     };
     // SAFETY: no-argument helper in the original caller's context.
     let cgroup = unsafe { bpf_get_current_cgroup_id() };
-    admit(
-        key,
-        socket,
-        TcpRecord::attempt(&connect, ep.netns, lifetime, cgroup),
-        policy,
-    );
+    let mut record = TcpRecord::attempt(&connect, ep.netns, lifetime, cgroup);
+    if ep.local_port != 0 {
+        record.endpoints.local = ep.local;
+        record.endpoints.local_port = ep.local_port;
+    }
+    admit(key, socket, record, policy);
 }
 
 #[inline(always)]
-fn begin(key: u64, expected: u64, phase: u8, policy: u32) -> Result<(), u32> {
+fn begin(claim: &Claim, expected: u64, phase: u8, policy: u32) -> Result<(), u32> {
+    let key = claim.0;
     let (mut ep, socket) = endpoints(key as *const c_void)?;
     if socket == 0 || (expected != 0 && socket != expected) {
         return Err(counts::INVALID);
     }
+    if phase == ACCEPT {
+        forget(key);
+    }
+    if (phase != LISTEN && ep.remote_port == 0) || (phase != ATTEMPT && ep.local_port == 0) {
+        return Err(counts::FILTERED);
+    }
     match phase {
         ATTEMPT => {
             // Source port selection can follow SYN_SENT.
-            ep.local = [0; 16];
-            ep.local_port = 0;
+            if ep.local_port == 0 {
+                ep.local = [0; 16];
+            }
             ep.state = SYN_SENT as u8;
         }
-        LISTEN if i32::from(ep.state) == LISTEN_STATE && ep.local_port != 0 => {
-            // A second successful listen can just change the backlog.
-            if TCP_STATE.get_ptr(&key).is_some() {
-                return Ok(());
+        LISTEN if i32::from(ep.state) == LISTEN_STATE => {
+            // A backlog change is not a new listener. An unrelated stale
+            // entry at the same address must not hide a new association.
+            if let Some(prior) = claim.snapshot() {
+                if prior.record.origin == LISTEN
+                    && prior.socket == socket
+                    && prior.record.endpoints == ep
+                {
+                    return Ok(());
+                }
+                forget(key);
             }
         }
-        ACCEPT if matches!(ep.state, 1 | 3 | 8) && ep.local_port != 0 => forget(key),
+        ACCEPT if matches!(ep.state, 1 | 3 | 7 | 8) => {}
         _ => return Err(counts::INVALID),
     }
     let mut record = TcpRecord {
@@ -195,6 +241,12 @@ fn begin(key: u64, expected: u64, phase: u8, policy: u32) -> Result<(), u32> {
     caller(&mut record)?;
     record.started_ns = record.at_ns;
     record.lifetime = serial().ok_or(counts::REFUSED)?;
+    if phase == ACCEPT && i32::from(ep.state) == CLOSE {
+        // Successful accept of a socket already reset. Its terminal
+        // transition predates the observation; never track or invent it.
+        publish(&record, policy);
+        return Ok(());
+    }
     admit(key, socket, record, policy);
     Ok(())
 }
@@ -212,7 +264,7 @@ fn caller(record: &mut TcpRecord) -> Result<(), u32> {
         }
         (bpf_ktime_get_boot_ns(), bpf_get_current_cgroup_id())
     };
-    if flags & (PF_KTHREAD | PF_IO_WORKER) != 0 {
+    if syte_sensor_linux_ebpf::network_worker(flags) {
         return Err(counts::FILTERED);
     }
     record.at_ns = now;
@@ -223,7 +275,7 @@ fn caller(record: &mut TcpRecord) -> Result<(), u32> {
 }
 
 #[inline(always)]
-fn admit(key: u64, socket: u64, record: TcpRecord, policy: u32) {
+fn admit(key: u64, socket: u64, mut record: TcpRecord, policy: u32) {
     // BPF_NOEXIST. A full map costs follow-ups, never the observed start.
     if TCP_STATE
         .insert(&key, &Tracked { record, socket }, 1)
@@ -232,6 +284,12 @@ fn admit(key: u64, socket: u64, record: TcpRecord, policy: u32) {
         count(counts::REFUSED);
     } else {
         count(counts::ADMITTED);
+    }
+    // The legacy attempt has no local endpoint. Preserve its exact event
+    // key, but retain the pre-bound endpoint for later transitions.
+    if record.phase == ATTEMPT {
+        record.endpoints.local = [0; 16];
+        record.endpoints.local_port = 0;
     }
     publish(&record, policy);
 }
@@ -254,6 +312,12 @@ fn operation(ctx: &FExitContext, phase: u8) {
     if policy & ACTIVE == 0 || returned(ctx) != Some(0) {
         return;
     }
+    // SAFETY: the helper takes the current FEXIT frame. inet_accept took
+    // flags and kern separately before proto_accept_arg.
+    let arity = unsafe { bpf_get_func_arg_cnt(ctx.as_ptr()) };
+    if !syte_sensor_linux_ebpf::tcp::tracking::start_arity(phase, arity) {
+        return count(counts::READ_ERROR);
+    }
     let mut sk = 0;
     // SAFETY: inet_listen's first argument is the listener, inet_accept's
     // second the new socket. Only read a socket after a successful return.
@@ -261,8 +325,10 @@ fn operation(ctx: &FExitContext, phase: u8) {
     // SAFETY: the socket is only probe-read by the shim into `sk`.
     if socket == 0 || unsafe { am_tcp_sock(socket as *const c_void, &mut sk) } != 0 || sk == 0 {
         count(counts::INVALID);
-    } else if let Err(index) = begin(sk, socket, phase, policy) {
-        count(index);
+    } else if let Some(claim) = Claim::acquire(sk) {
+        if let Err(index) = begin(&claim, socket, phase, policy) {
+            count(index);
+        }
     }
 }
 
@@ -293,24 +359,14 @@ fn bytes(sk: *const c_void, record: &mut TcpRecord) -> bool {
 }
 
 #[inline(always)]
-fn transition(key: u64, old: i32, new: i32, policy: u32) {
+fn transition(claim: &Claim, old: i32, new: i32, policy: u32) {
+    let key = claim.0;
     let sk = key as *const c_void;
-    let Some(ptr) = TCP_STATE.get_ptr(&key) else {
-        // A passive handshake is NOT evidence of an accept.
-        if old == SYN_SENT {
-            let mut peer = Peer::default();
-            // SAFETY: read the protocol only via the CO-RE socket shim.
-            if unsafe { am_sock_peer(sk, &mut peer) } != 0 {
-                count(counts::INVALID);
-            } else if peer.protocol == IPPROTO_TCP {
-                count(counts::MISSED);
-            }
-        }
+    let Some(mut tracked) = claim.snapshot() else {
+        // A missing start can be deliberate (kernel/IO worker, port zero)
+        // or pre-attachment. Admission failures were counted at the start.
         return;
     };
-    // SAFETY: copy under RCU before any mutation. This program only updates
-    // the map by replacement, never by writing through the pointer.
-    let mut tracked = unsafe { ptr.read() };
     // SAFETY: helper without arguments.
     let now = unsafe { bpf_ktime_get_boot_ns() };
     let next = match endpoints(sk) {
@@ -372,16 +428,19 @@ pub fn tcp_state(ctx: RawTracePointContext) -> u32 {
     if new == SYN_SENT && policy & WITH_CONNECT != 0 {
         return 0;
     }
+    let Some(claim) = Claim::acquire(key) else {
+        return 0;
+    };
     if new == SYN_SENT || new == LISTEN_STATE {
         forget(key);
         if new == SYN_SENT
             && old == CLOSE
-            && let Err(index) = begin(key, 0, ATTEMPT, policy)
+            && let Err(index) = begin(&claim, 0, ATTEMPT, policy)
         {
             count(index);
         }
     } else {
-        transition(key, old, new, policy);
+        transition(&claim, old, new, policy);
     }
     0
 }
@@ -398,30 +457,31 @@ fn transfer(ctx: &FExitContext, kind: u16) {
     // Both functions take (sock, msg, size, ...). Observe only this layer,
     // never also inet{,6}_* or the inner *_locked call.
     let key = ctx.arg::<u64>(0);
-    let Some(ptr) = TCP_STATE.get_ptr(&key) else {
+    let Some(claim) = Claim::acquire(key) else {
+        return;
+    };
+    let Some(mut t) = claim.snapshot() else {
         // Pre-attachment and otherwise untracked sockets have no lifetime.
         return count(counts::FILTERED);
     };
-    // SAFETY: RCU-protected copy. Never replace the originator in the map.
-    let mut t = unsafe { ptr.read() };
+    drop(claim);
     // SAFETY: no-argument helper.
     let now = unsafe { bpf_ktime_get_boot_ns() };
     let delta = policy & DELTAS != 0;
     if delta {
-        // Older tcp_recvmsg has a separate nonblock before flags.
         // SAFETY: the helper takes the current FEXIT frame.
+        let arity = unsafe { bpf_get_func_arg_cnt(ctx.as_ptr()) };
+        if !valid_arity(kind, arity) {
+            return count(counts::READ_ERROR);
+        }
         let mut flags = 0;
-        match (kind, unsafe { bpf_get_func_arg_cnt(ctx.as_ptr()) }) {
-            (SENT, 3) => {}
-            (RECEIVED, arity @ (5 | 6)) => {
-                // The fifth argument is a pointer on five-argument kernels.
-                // Avoid a direct integer load from a possible pointer slot.
-                // SAFETY: flags precede addr_len in both known prototypes.
-                if unsafe { bpf_get_func_arg(ctx.as_ptr(), arity as u32 - 2, &mut flags) } != 0 {
-                    return count(counts::READ_ERROR);
-                }
-            }
-            _ => return count(counts::READ_ERROR),
+        // The fifth argument is a pointer on five-argument kernels. Never
+        // load a possible pointer slot as an integer via a fixed offset.
+        // SAFETY: flags precede addr_len in both known recv prototypes.
+        if kind == RECEIVED
+            && unsafe { bpf_get_func_arg(ctx.as_ptr(), arity as u32 - 2, &mut flags) } != 0
+        {
+            return count(counts::READ_ERROR);
         }
         let Some(n) = operation_bytes(result, ctx.arg(2), flags as u32) else {
             return count(counts::FILTERED);
@@ -429,8 +489,13 @@ fn transfer(ctx: &FExitContext, kind: u16) {
         let Some(slot) = TCP_BUDGET.get_ptr_mut(0) else {
             return count(counts::READ_ERROR);
         };
-        // SAFETY: the current CPU's initialized slot, process context only.
-        if !unsafe { admit_delta(&mut *slot, now) } || TCP_EVENTS.query(BPF_RB_AVAIL_DATA) > 1 << 19
+        // SAFETY: this CPU's aligned slot. Lose a race, not an increment.
+        let old = unsafe { crate::atomic::load(slot) };
+        let mut next = old;
+        if !admit_delta(&mut next, now)
+            // SAFETY: same stable slot, reject if a nested call advanced it.
+            || !unsafe { crate::atomic::replace(slot, old, next) }
+            || TCP_EVENTS.query(BPF_RB_AVAIL_DATA) > 1 << 19
         {
             return count(counts::LOST);
         }
@@ -444,10 +509,10 @@ fn transfer(ctx: &FExitContext, kind: u16) {
         };
         // SAFETY: the current CPU's initialized slot.
         unsafe {
-            if now < *slot {
+            let old = crate::atomic::load(slot);
+            if now < old || !crate::atomic::replace(slot, old, now.saturating_add(1_000_000_000)) {
                 return;
             }
-            *slot = now.saturating_add(1_000_000_000);
         }
     }
     let sk = key as *const c_void;
@@ -457,8 +522,8 @@ fn transfer(ctx: &FExitContext, kind: u16) {
     };
     if socket == 0
         || ep.local_port == 0
-        || !matches!(ep.state, 1 | 8)
-        || ep.state != t.record.endpoints.state
+        || !data_state(ep.state)
+        || !data_state(t.record.endpoints.state)
         || !t.matches(&ep, socket, now)
     {
         count(counts::MISSED);
@@ -481,6 +546,17 @@ fn transfer(ctx: &FExitContext, kind: u16) {
             return;
         }
         t.record.at_ns = now;
+    }
+    // A disconnect or reassociation during the reads invalidates the
+    // observation, even if the socket address and endpoints match again.
+    let Some(claim) = Claim::acquire(key) else {
+        return;
+    };
+    if !claim
+        .snapshot()
+        .is_some_and(|current| current.same_lifetime(&t))
+    {
+        return count(counts::MISSED);
     }
     t.record.phase = TRANSFER;
     publish(&t.record, policy);

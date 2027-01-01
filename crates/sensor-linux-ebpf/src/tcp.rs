@@ -179,12 +179,12 @@ impl TcpRecord {
         };
         let valid_state = match self.phase {
             LISTEN => e.state == 10,
-            ACCEPT => matches!(e.state, 1 | 3 | 8),
+            ACCEPT => matches!(e.state, 1 | 3 | 7 | 8),
             ATTEMPT => e.state == 2,
             ESTABLISHED => e.state == 1,
             FAILED => e.state == 7,
             CLOSED => e.state == 7 || (e.state == 6 && self.origin != LISTEN),
-            TRANSFER => matches!(e.state, 1 | 8) && self.flags != 0,
+            TRANSFER => matches!(e.state, 1 | 4 | 5 | 8) && self.flags != 0,
             _ => false,
         };
         let delta = matches!(self.flags, SENT | RECEIVED);
@@ -290,6 +290,35 @@ pub mod tracking {
 
     pub const LISTEN_STATE: i32 = 10;
 
+    #[inline(always)]
+    pub fn next_serial(cpu: u32, last: u64) -> Option<u64> {
+        if cpu > 0xffff || last >= (1 << 47) - 1 {
+            return None;
+        }
+        Some(((last + 1) << 16) | u64::from(cpu))
+    }
+
+    #[inline(always)]
+    pub fn start_arity(phase: u8, arity: i64) -> bool {
+        matches!((phase, arity), (LISTEN, 2) | (super::ACCEPT, 3 | 4))
+    }
+
+    #[inline(always)]
+    pub fn valid_arity(operation: u16, arity: i64) -> bool {
+        match operation {
+            super::SENT => arity == 3,
+            super::RECEIVED => matches!(arity, 5 | 6),
+            _ => false,
+        }
+    }
+
+    /// After a half-close either side can still read buffered data. A
+    /// send can also have completed just before shutdown on another CPU.
+    #[inline(always)]
+    pub fn data_state(state: u8) -> bool {
+        matches!(state, 1 | 4 | 5 | 8)
+    }
+
     /// A read of error metadata, a peek or a discarded/truncated read
     /// does not establish bytes copied to the application.
     #[inline(always)]
@@ -324,6 +353,14 @@ pub mod tracking {
     }
 
     impl Tracked {
+        #[inline(always)]
+        pub fn same_lifetime(&self, other: &Self) -> bool {
+            self.socket != 0
+                && self.socket == other.socket
+                && self.record.lifetime == other.record.lifetime
+                && self.record.started_ns == other.record.started_ns
+        }
+
         #[inline(always)]
         pub fn matches(&self, ep: &Endpoints, socket: u64, now: u64) -> bool {
             let last = &self.record.endpoints;
@@ -495,6 +532,67 @@ mod tests {
                     Err(DecodeError::Inconsistent)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn serial_reserves_the_high_bit_and_never_recycles() {
+        use tracking::next_serial;
+        assert_eq!(next_serial(0, 0), Some(1 << 16));
+        assert_eq!(next_serial(1, 0), Some((1 << 16) | 1));
+        assert_eq!(next_serial(0xffff, (1 << 47) - 2), Some(i64::MAX as u64));
+        for (cpu, last) in [(0x10000, 0), (0, (1 << 47) - 1), (0, u64::MAX)] {
+            assert_eq!(next_serial(cpu, last), None);
+        }
+    }
+
+    #[test]
+    fn transfers_require_a_known_arity_and_live_read_side() {
+        use tracking::{data_state, start_arity, valid_arity};
+        for arity in -1..=7 {
+            assert_eq!(start_arity(LISTEN, arity), arity == 2);
+            assert_eq!(start_arity(ACCEPT, arity), matches!(arity, 3 | 4));
+            assert_eq!(valid_arity(SENT, arity), arity == 3);
+            assert_eq!(valid_arity(RECEIVED, arity), matches!(arity, 5 | 6));
+        }
+        let mut r = attempt();
+        r.endpoints.local_port = 30000;
+        r.phase = TRANSFER;
+        r.flags = RECEIVED;
+        r.received = 5;
+        for state in 1..=12 {
+            r.endpoints.state = state;
+            assert_eq!(TcpRecord::decode(&r.to_bytes()).is_ok(), data_state(state));
+        }
+        r.phase = ACCEPT;
+        r.origin = ACCEPT;
+        r.endpoints.state = 7;
+        r.flags = 0;
+        r.received = 0;
+        assert_eq!(TcpRecord::decode(&r.to_bytes()), Ok(r));
+        r.endpoints.remote_port = 0;
+        assert!(TcpRecord::decode(&r.to_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_reused_address_or_changed_socket_is_not_the_same_lifetime() {
+        let first = Tracked {
+            record: attempt(),
+            socket: 42,
+        };
+        let mut next = first;
+        next.record.at_ns += 3;
+        next.record.endpoints.state = 4;
+        assert!(first.same_lifetime(&next));
+        next.record.lifetime += 1;
+        assert!(!first.same_lifetime(&next));
+        next = first;
+        next.record.started_ns += 1;
+        assert!(!first.same_lifetime(&next));
+        next = first;
+        for socket in [0, 41] {
+            next.socket = socket;
+            assert!(!first.same_lifetime(&next));
         }
     }
 

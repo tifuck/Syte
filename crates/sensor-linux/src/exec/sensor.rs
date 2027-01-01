@@ -213,7 +213,9 @@ impl ExecCounters {
     }
 
     fn add(counter: &AtomicU64, n: u64) {
-        counter.fetch_add(n, Ordering::Relaxed);
+        let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+            Some(old.saturating_add(n))
+        });
     }
 
     fn not_enriched(&self, why: Skipped) {
@@ -368,7 +370,14 @@ fn raw_tracepoint<'a>(
 
 fn sum(map: &PerCpuArray<MapData, u64>, index: u32) -> Option<u64> {
     let values = map.get(&index, 0).ok()?;
-    Some(values.iter().fold(0u64, |a, &b| a.saturating_add(b)))
+    sum_counts(values.iter().copied())
+}
+
+fn sum_counts(mut values: impl Iterator<Item = u64>) -> Option<u64> {
+    // Kernel counters reserve the high bit for an exhausted slot.
+    values.try_fold(0u64, |a, b| {
+        (b >> 63 == 0).then_some(b).and_then(|b| a.checked_add(b))
+    })
 }
 
 impl Source for Kernel {
@@ -548,7 +557,7 @@ pub struct ExecSensor {
 pub struct NetworkOptions {
     /// UDP socket metadata, independent of the legacy packet sampler.
     pub udp: bool,
-    /// Successful UDP operation bytes and TCP socket counters, never packets.
+    /// Successful TCP/UDP operation bytes and TCP socket counters, never packets.
     pub accounting: bool,
     /// Also emit ordered listen, accept and close events for the pipeline.
     pub events: bool,
@@ -1436,6 +1445,16 @@ mod tests {
         assert!(open);
         assert!(matches!(scopes, [None, None, None, Some(TcpConnect)]));
         assert_eq!(s.counters.connect().accepted, 2);
+    }
+
+    #[test]
+    fn accounting_overflow_never_becomes_a_small_successful_count() {
+        assert_eq!(sum_counts([1, 2].into_iter()), Some(3));
+        assert_eq!(sum_counts([1 << 63].into_iter()), None);
+        assert_eq!(sum_counts([i64::MAX as u64; 3].into_iter()), None);
+        let counter = AtomicU64::new(u64::MAX - 1);
+        ExecCounters::add(&counter, 2);
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
     }
 
     #[test]
