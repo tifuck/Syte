@@ -72,6 +72,9 @@ window.Desktop = (() => {
   const readRules = viewRead(Agent.rules);
   const observations = viewRead(() => Agent.observations());
   const network = viewRead((args, previous) => Agent.network(args, snapshot?.status, previous), true);
+  const networkImages = viewRead(() => Agent.networkImages(snapshot?.status), true);
+  const citations = viewRead((event, since, active) => Agent.citations(event, since, active, snapshot?.status), true);
+  const incidents = viewRead((alert, since, active) => Agent.incidents(alert, since, active, snapshot?.status), true);
   // Not an agent read: a missing or failed record must not mark the view.
   const updateStatus = () => Agent.updateStatus();
 
@@ -459,13 +462,13 @@ window.Desktop = (() => {
     announce([state, ...notes].join('. '));
   }
 
-  function applyRange(keepScroll = false) {
+  function applyRange(keepScroll = false, keepScreen = false) {
     const hours = Number(range.value);
     const from = hours ? snapshot.now - hours * 3600000 : null;
     const alerts = snapshot.allAlerts.filter(a => from === null || (a.lastSeen >= from && a.lastSeen <= snapshot.now));
     Object.assign(snapshot, { hours, from, alerts, findings: alerts.filter(a => !a.activity) });
     showStatus();
-    renderScreen(keepScroll);
+    if (!keepScreen) renderScreen(keepScroll);
   }
 
   function canUpdate() {
@@ -484,7 +487,19 @@ window.Desktop = (() => {
     return readSnapshot(false);
   }
 
-  async function readSnapshot(background, fromStart = false) {
+  // Explicit Follow renews the shell snapshot before it expires. Keep the live
+  // controls (including keyboard focus) only for the requesting screen.
+  async function renewNetwork(ctx) {
+    if (ctx.signal.aborted || route !== 'network' || selected !== 'evidence') return false;
+    const current = await readSnapshot(false, false, controller);
+    if (!current || ctx.signal.aborted || !Agent.sameRun(ctx.status, current.status)) return false;
+    const error = current.alertError || current.newerError || current.configError;
+    if (error) throw error;
+    Object.assign(ctx, current);
+    return true;
+  }
+
+  async function readSnapshot(background, fromStart = false, renewing = null) {
     if (loading) return;
     if (!background && overlay.open && !byId('commands')) overlay.close();
     clearTimeout(staleTimer);
@@ -534,7 +549,8 @@ window.Desktop = (() => {
       showStatus();
       return;
     }
-    if (document.activeElement.closest('#screen, #screen-tools')) byId('refresh').focus();
+    const keepScreen = Boolean(renewing && renewing === controller && next);
+    if (!keepScreen && document.activeElement.closest('#screen, #screen-tools')) byId('refresh').focus();
     if (!previous) {
       // A disconnected alert lookup can resume only on the same run.
       if (next && route === 'alerts') selected = null;
@@ -550,12 +566,13 @@ window.Desktop = (() => {
     problem = failure;
     viewError = null;
     stale = false;
-    if (snapshot) applyRange(true);
+    if (snapshot) applyRange(true, keepScreen);
     else {
       showStatus();
       renderScreen();
     }
     if (overlay.open && byId('commands')) updateSearch();
+    if (keepScreen) return snapshot;
   }
 
   document.addEventListener('DOMContentLoaded', () => {
@@ -619,5 +636,5 @@ window.Desktop = (() => {
   });
 
   const { ackSupport, acknowledge } = Agent;
-  return Object.freeze({ register, go, refresh, announce, markStale, modal, health, capabilityRows, pager: window.createPager, ...Controls, text, items, show, processes, actions, allowlist, rules, config, observations, network, peerAddress: Agent.peerAddress, updateStatus, ackSupport, acknowledge });
+  return Object.freeze({ register, go, refresh, announce, markStale, modal, health, capabilityRows, pager: window.createPager, ...Controls, text, items, show, processes, actions, allowlist, rules, config, observations, network, renewNetwork, networkImages, cites: Agent.cites, citations, incidents, peerAddress: Agent.peerAddress, updateStatus, ackSupport, acknowledge });
 })();

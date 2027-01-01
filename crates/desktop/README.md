@@ -97,8 +97,10 @@ not counts for the displayed packets. The **UDP** filter in the main list
 selects socket holders instead.
 
 Check Network for TCP gaps and IP list dates. For an
-outbound `LNX-C2-0001` match, check the process, destination, port and
-whether the listing is current. For `LNX-C2-0002` (shared-memory path) and
+outbound `LNX-C2-0001` attempt or a reported inbound TCP accept, check
+the process, peer, port and whether the listing is current. A listener
+alone does not match. The outbound hook does not prove inbound coverage.
+For `LNX-C2-0002` (shared-memory path) and
 `LNX-C2-0003` (memfd or deleted executable), compare parent and destination
 with expected builds or updates. Check each rule's effective mode separately.
 Neither confirms when an executable was unlinked.
@@ -138,16 +140,29 @@ No option changes collection. An administrator controls `agent.network_monitor`,
 `agent.dns_queries` and `store.network_history_ms`. New collection requires
 a restart. Opt-ins do not prove a working sensor.
 
-- **Applications** groups measured deltas by verified caller image ID, or
+- **Applications → Running totals** shows the agent's current accounting
+  scope, up to 64 groups across peers. Each group keeps its namespace,
+  protocol, source, PID@start and verified image ID when available.
+  Missing callers remain unassigned. An absent list means unavailable;
+  an empty list means no byte measurements yet. Incomplete groups may
+  have lost earlier counts to eviction or saturation. Filter by caller
+  or protocol. Direction filters omit running totals, since the groups
+  have no connection or operation direction. The traffic window does
+  not affect them. Never add these numbers across pages, sources or
+  intervals. **History for caller** filters by the exact process lifetime.
+- **Window rates** groups the measured deltas by verified caller image ID, or
   exact PID@start when the image is unknown. Unattributed deltas stay
   separate. Socket counters are never assigned to the original connector.
-  Sent and received are subtotals for whole reported intervals matching
-  the filters. Rates use the actual duration; each group has its own bar
-  scale. No interpolation, wire totals or zero for missing observations.
+  Sent and received here are window subtotals for whole reported intervals
+  matching the filters (up to 64 entries ending in the last 60 seconds).
+  Rates use the actual duration; each group has its own bar scale. No
+  interpolation, wire totals or zero for missing observations. A sampled
+  executable name requires the same run, PID@start and file ID, not just
+  the same PID. It is a path label, not proof of a program's origin.
   Open **Intervals and peers** for exact values. **Follow traffic** requests
-  the newest page every five seconds while in the foreground and stops
-  for inspection, a view change, failed read or snapshot expiry. This
-  does not retain or accumulate pages.
+  the newest page every five seconds while in the foreground, renewing
+  the shell snapshot before expiry. It stops for inspection, a view change,
+  failed read, scope change or expiry. It does not accumulate pages.
 - **Activity** lists informational patterns from the audit detector, which
   needs `agent.network_detection`. Filter by kind, protocol, image ID,
   PID@start or peer. **First seen** means the first outbound contact by this
@@ -165,14 +180,27 @@ a restart. Opt-ins do not prove a working sensor.
   A UDP peer is **named by message** or **from connected socket**. The second
   can be out of date and does not establish who sent a received datagram.
   The two are listed separately in **Intervals and peers**.
-  Filter the displayed page by protocol, direction, image ID, PID@start
-  or endpoint. **Older records** replaces it with the next batch; **Newest**
-  starts over. Memory-only history uses the current agent run. Nonzero
-  persistent retention is an upper bound, not a guarantee. Older runs
-  never link to a current process. An event links to a loaded alert only
-  if that alert cites its exact key. A missing link is not evidence that
-  no alert exists. Address context is display-only, from the current
+  **Filter history** in Applications carries the image ID (or PID@start)
+  to History. Exact identities match this run only. You can also filter
+  by sampled name, protocol, direction or endpoint. The graph counts
+  matching transitions on this page by wall time, not connections or bytes.
+  **Older records** replaces the page; **Find older matches** checks up to
+  four more pages, stopping at the first match. **Newest** starts over.
+  Memory-only history uses this run (up to 1024 records). Persistent
+  retention is an upper bound: the configured age, 1024 records or 512 KiB
+  of record data, whichever comes first. TCP transfer samples are transient;
+  repeated UDP operations may be sampled. This is not a packet ledger.
+  Losses can shorten the window. Expired rows disappear individually.
+  Address context is display-only, from the current
   local snapshot if reported. Without an approved source it stays unknown.
+- Expand a record with a related event for citations in loaded alerts.
+  **Check retained alerts** searches from the first retained change, up to
+  32 at a time. **Check retained incidents** checks four incident details
+  at a time for that alert. Continue with **Check more** (up to 64 batches
+  and 16 citations per event). Only exact event references and retained
+  incident membership count. Open an incident to see its member alert links.
+  The reads are not atomic; gaps, pruning and incomplete searches can hide
+  links. They do not advance the Alerts screen's cursor.
 - **DNS** shows transient questions and matched answers with TTL and
   requester when reported. These are not destination visits. Encrypted
   DNS names are not visible. Names and address context are not stored
@@ -233,6 +261,11 @@ an empty environment and the system default socket:
 - `alerts.list`, `{since?, limit?, unacked?}`: zero or more alert envelopes.
   `since` is an opaque returned cursor (pass it unchanged); `limit` is
   an integer from 1 to 1000; `unacked` is boolean. Omit unused fields.
+- `incidents.list`, `{since?}`: `incidents list --limit 4 [--since <cursor>] --json`.
+  One typed body. Pass its opaque cursor unchanged if `more` is true.
+- `incidents.show`, `{id}`: `incidents show <id> --json`. Use only a list
+  result's ID. The bridge verifies the requested key and complete list of
+  up to 64 distinct alert keys. An opening alert can have been pruned.
 - `actions.list`, `{before?}`: `actions list --json`. One page of up
   to 32 public action records (metadata only; `actor` is a kind, never an
   identity). `before` is a positive signed 64-bit canonical decimal sequence,
@@ -260,6 +293,9 @@ an empty environment and the system default socket:
   agent's `unknown_request` shares CLI exit 1 with other refusals; the
   bridge cannot distinguish them. Exit 2 indicates unsupported CLI usage.
   Both leave the separate `observations` read available.
+- `network.images`, `{}`: `observations --json`, validated as below. Only
+  `boot_id`, `stale` and `images` (process `key`, file `id` and `path`)
+  cross the bridge. Never imports sampled DNS or socket rows into history.
 - `observations`, `{}`: `observations --json`. One sample of at most 512
   processes and 4096 socket holders with both gap groups, `eligible`,
   `offered`, `stale` and `age_ns`. A cut list, a missing counter or more

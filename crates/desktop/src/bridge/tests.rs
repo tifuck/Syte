@@ -745,6 +745,92 @@ fn records_require_one_complete_bounded_descending_page() {
 }
 
 #[test]
+fn network_images_only_pass_key_and_file_from_a_validated_sample() {
+    let op = Operation::Images {};
+    assert_eq!(op.argv().unwrap(), ["observations", "--json"]);
+    let mut doc = observation_sample();
+    let p = &doc["processes"][0];
+    assert_eq!(
+        one(&op, &doc).unwrap(),
+        [json!({
+            "boot_id":BOOT, "stale":false,
+            "images":[{"key":p["key"],"id":p["executable"]["id"],"path":p["executable"]["path"]}]
+        })]
+    );
+    doc["processes"][0]["executable"] = Value::Null;
+    assert_eq!(one(&op, &doc).unwrap()[0]["images"], json!([]));
+    doc["processes"][0]["key"]["start_ns"] = json!(42);
+    assert_eq!(one(&op, &doc), Err(PROTOCOL));
+}
+
+#[test]
+fn network_incidents_check_exact_membership_and_bounded_cursors() {
+    let id = format!("{HOST}/9007199254740993");
+    let list = Operation::Incidents {
+        since: Some(Cursor::new("prev:A").unwrap()),
+    };
+    let show = Operation::Incident { id: id.clone() };
+    assert_eq!(
+        list.argv().unwrap(),
+        [
+            "incidents",
+            "list",
+            "--limit",
+            "4",
+            "--since",
+            "prev:A",
+            "--json"
+        ]
+    );
+    assert_eq!(show.argv().unwrap(), ["incidents", "show", &id, "--json"]);
+    assert_eq!(
+        Operation::Incident {
+            id: format!("{BOOT}/01")
+        }
+        .argv(),
+        Err(INVALID)
+    );
+    for request in [
+        json!({"op":"incidents.list","args":{"limit":5}}),
+        json!({"op":"incidents.list","args":{"since":"a b"}}),
+        json!({"op":"incidents.show","args":{"id":id,"socket":"other"}}),
+        json!({"op":"network.images","args":{"pid":1}}),
+    ] {
+        assert!(serde_json::from_value::<Operation>(request).is_err());
+    }
+    let row = json!({"id":{"boot_id":HOST,"event_id":"9007199254740993"},"cursor":"next:B",
+        "severity":"high","first_seen":"1","last_seen":"9","root":null,"session":null,
+        "closed":null,"alert_count":"1"});
+    let page = json!({"boot_id":BOOT,"cursor":"next:B","more":false,"incidents":[row]});
+    let detail = json!({"boot_id":BOOT,"incident":row,"alerts":[{"boot_id":HOST,"event_id":"9"}]});
+    assert_eq!(one(&list, &page).unwrap(), std::slice::from_ref(&page));
+    assert_eq!(one(&show, &detail).unwrap(), std::slice::from_ref(&detail));
+    let mut invalid = page.clone();
+    invalid["cursor"] = json!("prev:A");
+    assert_eq!(one(&list, &invalid), Err(PROTOCOL));
+    invalid["incidents"][0]["cursor"] = json!("prev:A");
+    assert_eq!(one(&list, &invalid), Err(PROTOCOL));
+    invalid = page.clone();
+    invalid["more"] = json!(true);
+    assert_eq!(one(&list, &invalid), Err(PROTOCOL));
+    invalid["incidents"] = json!(vec![row; 5]);
+    assert_eq!(one(&list, &invalid), Err(PROTOCOL));
+    for (field, bad) in [
+        ("/incident/id/event_id", json!("9007199254740992")),
+        ("/incident/alert_count", json!("2")),
+        ("/alerts/0/event_id", json!(9)),
+        (
+            "/alerts",
+            json!({"items":detail["alerts"],"truncated":true}),
+        ),
+    ] {
+        let mut invalid = detail.clone();
+        *invalid.pointer_mut(field).unwrap() = bad;
+        assert_eq!(one(&show, &invalid), Err(PROTOCOL));
+    }
+}
+
+#[test]
 fn network_list_uses_the_network_cli_argv() {
     let args = |args: Value| {
         serde_json::from_value::<Operation>(json!({"op":"network.list","args":args}))
@@ -833,6 +919,15 @@ fn network_accepts_one_full_terminal_json_body_not_an_envelope() {
     for key in ["traffic", "dns"] {
         page[key] = Value::Array(vec![page[key][0].clone(); 64]);
     }
+    page["totals"] = Value::Array(
+        (1..=64)
+            .map(|pid| {
+                json!({"since":"1","last":"20","netns":"7","protocol":"tcp","source":"syscall",
+                       "process":{"pid":pid,"start_ns":"3"},"executable":"7:9",
+                       "sent":"18446744073709551615","received":"0","incomplete":true})
+            })
+            .collect(),
+    );
     // ctl terminal_json escapes unsafe characters and appends one LF.
     let line = format!("{page}\n").replace('\u{061c}', "\\u061c");
     assert!(line.len() < LINE_MAX_BYTES && line.len() < MAX_OUTPUT);
@@ -932,6 +1027,56 @@ fn network_accepts_binds_and_unknown_udp_peers_but_no_placeholder() {
         }
         assert_eq!(one(&op, &invalid), Err(PROTOCOL), "{path}");
     }
+}
+
+#[test]
+fn network_totals_preserve_distinct_groups_only_with_live_accounting() {
+    let op = Operation::Network(NetworkParams {
+        limit: 1,
+        ..Default::default()
+    });
+    let mut page = network_page();
+    page["records"] = json!([]);
+    page["traffic"] = json!([]);
+    page["dns"] = json!([]);
+    page["coverage"]["dns"] = json!(false);
+    page.as_object_mut().unwrap().remove("next_before");
+    page["totals"] = json!([]);
+    assert_eq!(one(&op, &page).unwrap(), std::slice::from_ref(&page));
+    for field in ["accounting", "paused"] {
+        let mut muted = page.clone();
+        muted["coverage"][field] = json!(field == "paused");
+        assert_eq!(one(&op, &muted), Err(PROTOCOL));
+        muted.as_object_mut().unwrap().remove("totals");
+        assert!(one(&op, &muted).is_ok());
+    }
+    page["totals"] = json!([
+        {"since":"1","last":"20","netns":"7","protocol":"tcp","source":"syscall",
+         "process":{"pid":1,"start_ns":"3"},"executable":"7:9","sent":"0"},
+        {"since":"1","last":"10","netns":"7","protocol":"udp","source":"syscall",
+         "process":{"pid":1,"start_ns":"3"},"executable":"7:9","received":"8"},
+        {"since":"1","last":"5","netns":"7","protocol":"tcp","source":"syscall","sent":"2"},
+        {"since":"1","last":"5","netns":"7","protocol":"tcp","source":"socket_counter","sent":"9"}
+    ]);
+    assert_eq!(one(&op, &page).unwrap(), std::slice::from_ref(&page));
+    for (path, bad) in [
+        ("/coverage/udp", json!(false)),
+        ("/coverage/accounting", json!(false)),
+        ("/coverage/paused", json!(true)),
+        ("/totals/0/sent", json!(0)),
+        ("/totals/0/executable", json!("7:0")),
+        ("/totals/0/process/start_ns", json!("21")),
+        ("/totals/0/source", json!("socket_counter")),
+        ("/totals/1/since", json!("2")),
+        ("/totals/1/protocol", json!("tcp")),
+        ("/totals/3/protocol", json!("udp")),
+    ] {
+        let mut invalid = page.clone();
+        *invalid.pointer_mut(path).unwrap() = bad;
+        assert_eq!(one(&op, &invalid), Err(PROTOCOL), "{path}");
+    }
+    page["totals"][0]["direction"] = json!("outbound");
+    assert_eq!(one(&op, &page), Err(PROTOCOL));
 }
 
 #[test]

@@ -44,22 +44,38 @@ sh tests/desktop-ui/assemble.sh --network > "$out/network.html"
 ```
 
 Use an offline browser with UTC and en-US. Open the file with
-`?case=obs-network`, wait for **Network** to show the sampled holders,
+`?case=obs-network`, choose **Network**, wait for the sampled holders,
 then run `await window.checkNetwork()` on a fresh document at 1280×800,
 900×600 and 450×300. This supplement includes the older observation cases
 above. The new case checks interval rates, missing directions, zero bytes,
 exact large counts, unattributed counters, unknown UDP peers, binds, informational
 activity with its three empty states, filters, earlier runs, opaque pagination, coverage, stale replies, DNS expiry, policy changes, disabled,
-paused, refused and unsupported reads. The local address context is synthetic,
-not a data source. No bridge request contacts a real CLI or agent.
+paused, refused and unsupported reads. It also checks sampled names against
+boot, PID@start and image ID; skips nonmatching history pages; checks the
+graph count; and follows exact references across alert and incident pages.
+The simulated clock advances past a minute during Follow. The test checks
+focus, renewal, individual record and peer expiry, hiding, late responses
+and loss of access. The local address context is synthetic, not a data
+source. No bridge request contacts a real CLI or agent.
+
+The same automated case checks scope totals, absent and empty lists,
+large decimal IDs and counts, unassigned sources, process reuse and
+filtering without combining totals across pages. For manual checks use
+`?case=obs-network-totals`. Expand **Show 3 more groups** with Enter.
+The next **History for caller** must select the earlier process lifetime
+without linking the later one. Changing the traffic window must not
+change the totals; selecting a direction must omit them.
 
 For the separate interaction check, reload and tab to **Traffic & history**.
 Press Enter. Check the paired bars and exact interval counts. Start **Follow
 traffic**, wait for the next five-second foreground read, then stop. Tab from
 Applications to Activity. Use the kind filter and **View process** with the
 keyboard. Tab to History. Press Enter, tab to a record and expand with Enter.
-The failed record must link only to `TEST-5` via its cited event. On Older
-records there must be no current process or alert link. Check focus returns
+The failed record initially links only to `TEST-5` via its cited event.
+Check retained incidents twice: only the second batch confirms membership
+in incident 7. Check retained alerts twice for an additional citation with
+the largest unsigned 64-bit ID. On Older records there must be no current
+process or loaded alert link. Check focus returns
 to History. Open DNS and follow **View requester**. In Settings use **Check
 network scope**. Only policy, gaps, check state, reason and age should appear,
 not the name. Check scroll reach, focus and wrapping, including after a
@@ -183,7 +199,8 @@ truncation warnings.
 - `obs-ip-missing`: no content or hook counter. `obs-ip-incomplete`: other
   content but no IP count. Neither means zero.
 - `obs-ip-loaded`: seven IP indicators with an attached hook. Check that the
-  dialog distinguishes attempts from sampled sockets and directs users to
+  dialog distinguishes outbound attempts and reported inbound accepts
+  from sampled sockets and listeners alone. It directs users to
   check the rule's effective mode. Manually try View rules; the shared
   fixture has no rules, so a loaded IP count alone cannot imply coverage.
   All date and loss counters here explicitly report zero.

@@ -41,7 +41,8 @@ remove timers/listeners on abort. Uncaught render errors become a retry view.
 Handle failures of individual optional reads locally so working regions remain
 usable. No background polling, command execution or mutations in screens.
 Network permits an explicit foreground-only **Follow traffic** read, one
-at a time, while the originating snapshot remains fresh.
+at a time. Before the one-minute limit `Desktop.renewNetwork(ctx)` refreshes
+the shell in place; a failed renewal or changed run stops Follow.
 
 - `ctx.status`: validated status body. `Desktop.health(ctx.status)` shows
   the verdict and reasons from the bridge; absent `health_problems` means
@@ -155,7 +156,23 @@ at a time, while the originating snapshot remains fresh.
   current page, expire names and address context locally and clear on abort,
   hidden document, errors, access loss or snapshot expiry. Empty and absent
   fields differ. Measurements are deltas in the current-run traffic window,
-  not the raw counters in history. See [Traffic & history](../README.md#network--traffic--history).
+  not the raw counters in history. Expire traffic by interval end plus 60 s,
+  records by their own retention and transient fields by their own clocks.
+  Never aggregate history pages into the traffic window. Display optional
+  `totals` as received, independent of `traffic`, the interval selector
+  and history cursors. Keep unknown directions, callers and images distinct;
+  omit totals when filtering on connection or operation direction.
+- `await Desktop.networkImages()` returns sampled executable labels, keyed
+  by PID@start and file ID within the verified boot. The native bridge
+  projects `network.images` from observations without legacy traffic. Do
+  not use a PID, image path or file ID alone as evidence of the caller.
+- `await Desktop.citations(event, since, active)` searches one `alerts.list`
+  batch for a citation; `await Desktop.incidents(alert, since, active)` reads
+  one `incidents.list` batch and checks the `incidents.show` members. Pass
+  the respective `next` cursor unchanged and check `active()` before another
+  read. An event key is not an alert key. An incident ID is not proof of
+  retained membership. Keep matches in their originating record, not the
+  shell's Alerts window. See [Traffic & history](../README.md#network--traffic--history).
 - `await Desktop.observations()` returns one validated sample body: arrays of
   `processes` and `sockets` (each socket has `connection` with `protocol`,
   `local` and optional `remote`), `gaps`, `socket_gaps`, `eligible`,

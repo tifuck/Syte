@@ -304,6 +304,73 @@ window.Agent = (() => {
     return { alert, events };
   }
 
+  const eventId = key => `${key.boot_id}/${key.event_id}`;
+  const eventKey = key => fields(key, ['boot_id', 'event_id']) && canonicalUuid(key.boot_id) && unsigned(key.event_id);
+
+  // A network event is not an alert. Only a citation in this host's evidence links them.
+  function cites(row, event, scope) {
+    const alert = row.body.alert, refs = alert.payload.evidence.events;
+    return row.id !== eventId(event) && alert.host_id === scope.host_id && alert.boot_id === event.boot_id && !refs?.truncated &&
+      items(refs).length <= 32 && items(refs).some(ref => eventKey(ref) && eventId(ref) === eventId(event));
+  }
+
+  // Separate cursors: investigation must not move the shell's alert window.
+  async function citations(event, since, active, scope) {
+    if (!eventKey(event) || (since !== undefined && !validCursor(since))) throw failure('invalid desktop request');
+    for (const size of [32, 8, 2, 1]) {
+      if (!active()) return;
+      let lines;
+      try {
+        lines = await read('alerts.list', { since, limit: size });
+      } catch (error) {
+        if (error.title !== 'Response too large') throw error;
+        if (size === 1) throw failure('unreadable alert');
+        continue;
+      }
+      check(lines.length <= size);
+      const rows = lines.map(line => alertRecord(line, scope.host_id));
+      const cursors = rows.map(row => row.body.cursor);
+      check(new Set([since, ...cursors]).size === rows.length + 1);
+      const found = rows.filter(row => cites(row, event, scope)).map(({ id, rule }) => ({ id, rule }));
+      return { found, count: rows.length, next: rows.length === size ? cursors.at(-1) : undefined };
+    }
+  }
+
+  function incidentRow(r) {
+    check(eventKey(r?.id) && validCursor(r.cursor) &&
+      ['info', 'low', 'medium', 'high', 'critical'].includes(r.severity) && unsigned(r.first_seen) && unsigned(r.last_seen) &&
+      unsigned(r.alert_count) && (r.root === null || processKey(r.root)) && (r.session === null || processKey(r.session)) &&
+      (r.closed === null || (unsigned(r.closed?.at) && code(r.closed.reason))));
+    return eventId(r.id);
+  }
+
+  async function incidents(alert, since, active, scope) {
+    if (!alertId(alert) || (since !== undefined && !validCursor(since))) throw failure('invalid desktop request');
+    const lines = await read('incidents.list', { since });
+    const page = lines[0];
+    check(lines.length === 1 && canonicalUuid(page?.boot_id));
+    if (page.boot_id !== scope.boot_id) throw failure('stale snapshot');
+    const rows = observationList(page.incidents, 4);
+    const ids = rows.map(incidentRow);
+    check(page.more === (rows.length === 4) && page.cursor === (rows.at(-1)?.cursor ?? since ?? null) &&
+      new Set(ids).size === rows.length && new Set([since, ...rows.map(r => r.cursor)]).size === rows.length + 1);
+    const found = [];
+    for (const id of ids) {
+      if (!active()) return;
+      const data = await read('incidents.show', { id });
+      const item = data[0];
+      check(data.length === 1 && canonicalUuid(item?.boot_id) && incidentRow(item.incident) === id);
+      if (item.boot_id !== scope.boot_id) throw failure('stale snapshot');
+      const keys = observationList(item.alerts, 64);
+      check(keys.every(eventKey) && item.incident.alert_count === String(keys.length));
+      const members = keys.map(eventId);
+      check(new Set(members).size === keys.length);
+      // The incident's opening alert can be pruned. Membership needs a live link.
+      if (members.includes(alert)) found.push({ id, incident: item.incident, members });
+    }
+    return { found, count: ids.length, next: page.more ? page.cursor : undefined };
+  }
+
   async function processes() {
     const data = await read('processes');
     const s = data[0];
@@ -542,6 +609,24 @@ window.Agent = (() => {
     };
   }
 
+  async function networkImages(scope) {
+    const data = await read('network.images');
+    const sample = data[0];
+    check(data.length === 1 && fields(sample, ['boot_id', 'stale', 'images']) && canonicalUuid(sample.boot_id) && typeof sample.stale === 'boolean');
+    if (sample.boot_id !== scope.boot_id) throw failure('stale snapshot');
+    const names = new Map(), seen = new Set();
+    for (const image of observationList(sample.images, 512)) {
+      check(fields(image, ['key', 'id', 'path']) && processKey(image.key) && fileId(image.id) && wireText(image.path, 512));
+      const id = `${image.key.pid}@${image.key.start_ns}`;
+      check(!seen.has(id));
+      seen.add(id);
+      if (!sample.stale && typeof image.path === 'string' && image.path.startsWith('/') && image.path.split('/').at(-1)) {
+        names.set(`${id}/${image.id}`, text(image.path.split('/').at(-1)));
+      }
+    }
+    return names;
+  }
+
   // The native bridge round-trips NetworkPage and calls valid_for. Keep the
   // document independently bounded, including the previous-page comparison.
   const fields = (obj, keys) => record(obj) && Object.keys(obj).every(k => keys.includes(k) && obj[k] != null);
@@ -629,6 +714,26 @@ window.Agent = (() => {
     }
   }
 
+  // Current-scope groups, not interval buckets. An absent caller stays unassigned.
+  function networkTotals(p) {
+    check(p.coverage.accounting);
+    const totals = observationList(p.totals, 64), groups = new Set();
+    for (const t of totals) {
+      check(fields(t, ['since', 'last', 'netns', 'protocol', 'source', 'process', 'executable', 'sent', 'received', 'incomplete']) &&
+        positive(t.since) && t.since === totals[0].since && positive(t.last) &&
+        BigInt(t.since) <= BigInt(t.last) && BigInt(t.last) <= BigInt(p.at) && positive(t.netns) &&
+        (t.protocol === 'tcp' || (t.protocol === 'udp' && p.coverage.udp)) &&
+        (t.source === 'syscall' || (t.source === 'socket_counter' && t.protocol === 'tcp' && t.process === undefined)) &&
+        (t.process === undefined || actorAt(t.process, t.last)) &&
+        (t.executable === undefined || (t.process && fileId(t.executable) && !t.executable.endsWith(':0'))) &&
+        (t.sent !== undefined || t.received !== undefined) && (t.sent === undefined || unsigned(t.sent)) &&
+        (t.received === undefined || unsigned(t.received)) && [undefined, true, false].includes(t.incomplete));
+      const id = `${t.netns}/${t.protocol}/${t.source}/${t.process?.pid}@${t.process?.start_ns}/${t.executable}`;
+      check(!groups.has(id));
+      groups.add(id);
+    }
+  }
+
   function networkDns(d, now) {
     check(fields(d, ['at', 'local', 'remote', 'netns', 'question', 'qtype', 'answer', 'ttl_s', 'expires', 'requester']) &&
       positive(d.at) && BigInt(d.at) <= now && now - BigInt(d.at) < 300000000000n && questionName(d.question) &&
@@ -696,7 +801,7 @@ window.Agent = (() => {
         args.before !== previous?.next_before) throw failure('invalid desktop request');
     const data = await read('network.list', args);
     const p = data[0];
-    check(data.length === 1 && fields(p, ['boot_id', 'at', 'wall', 'generation', 'next_before', 'records', 'traffic', 'dns', 'context', 'activity', 'coverage', 'gaps']) &&
+    check(data.length === 1 && fields(p, ['boot_id', 'at', 'wall', 'generation', 'next_before', 'records', 'traffic', 'totals', 'dns', 'context', 'activity', 'coverage', 'gaps']) &&
       canonicalUuid(p.boot_id) && positive(p.at) && unsigned(p.wall) && unsigned(p.generation));
     if (p.boot_id !== status?.boot_id) throw failure('stale snapshot');
     const c = p.coverage, gaps = p.gaps;
@@ -709,7 +814,7 @@ window.Agent = (() => {
       typeof gaps.cursor_lost === 'boolean' && Object.keys(gaps).every(k => k === 'cursor_lost' || unsigned(gaps[k])));
     const rows = observationList(p.records, args.limit ?? 64);
     const traffic = observationList(p.traffic, 64), dns = observationList(p.dns, 64);
-    check((c.enabled && !c.paused) || !(rows.length || traffic.length || dns.length || p.context !== undefined || p.activity !== undefined));
+    check((c.enabled && !c.paused) || !(rows.length || traffic.length || dns.length || p.totals !== undefined || p.context !== undefined || p.activity !== undefined));
     check(p.next_before === undefined || (positive(p.next_before) && rows.length && !gaps.cursor_lost &&
       (c.history_ms || p.next_before === rows.at(-1)?.seq) && (!args.before || BigInt(p.next_before) < BigInt(args.before))));
     if (gaps.cursor_lost) throw failure('network cursor lost');
@@ -733,6 +838,7 @@ window.Agent = (() => {
       check((b.connection.remote || (b.connection.protocol === 'udp' && b.connection.direction && b.socket && b.traffic.source === 'syscall')) &&
         (b.traffic.source === 'syscall' || (b.socket && !b.process)));
     }
+    if (p.totals !== undefined) networkTotals(p);
     for (const d of dns) {
       check(c.dns);
       networkDns(d, BigInt(p.at));
@@ -816,5 +922,5 @@ window.Agent = (() => {
     return { cancel, detach: () => { cancel(); ackListeners.delete(gen); } };
   }
 
-  return Object.freeze({ status, sameRun, confirmRun, alerts, alertId, show, processes, actions, allowlist, rules, config, observations, network, peerAddress, updateStatus, recordScopes, items, text, processKey, ackSupport, acknowledge });
+  return Object.freeze({ status, sameRun, confirmRun, alerts, alertId, show, processes, actions, allowlist, rules, config, observations, network, networkImages, cites, citations, incidents, peerAddress, updateStatus, recordScopes, items, text, processKey, ackSupport, acknowledge });
 })();
