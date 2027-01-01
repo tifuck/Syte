@@ -17,6 +17,7 @@ Decision: [../decisions/0002-linux-telemetry-ebpf-aya-fanotify.md](../decisions/
 | fanotify | system file notifications; separate lab-only exec permission group | directory handles for notifications; `CONFIG_FANOTIFY_ACCESS_PERMISSIONS` for permission events |
 | inotify | opt-in home write-close and move-in hints | verified local homes, root in host namespaces |
 | filtered packet socket | opt-in UDP metadata; additional DNS questions and selected replies | unambiguous host addresses, forwarding disabled |
+| local system journal | opt-in [PAM outcome reports](#auth-sensor) for network audit | structured audit entries and a verified live reporter |
 | procfs | startup lineage, exec enrichment, on-demand process and socket samples | readable entries and matching process keys |
 
 Other backend options (design only):
@@ -27,7 +28,7 @@ Other backend options (design only):
 | netlink sock_diag | socket snapshot with owner inode | startup snapshot, cross-view checks |
 | netlink uevent / udev | USB device attach and mount events | v1 USB monitoring |
 | procfs / sysfs / efivars | process, module, mount, cmdline and Secure Boot snapshots | startup snapshot, enrichment, boot checks, cross-view |
-| journald / utmp / wtmp | logins, sudo, su, SSH auth results | auth events |
+| journald / utmp / wtmp | login and session inventory | login context beyond the reporter |
 | audit (optional) | syscall records | fallback only; conflicts with auditd as sole owner |
 | inotify | file changes without attribution | last-resort fallback (v1, P6.7.7) |
 | nftables (netlink) | packet filtering | response, not a sensor |
@@ -830,8 +831,9 @@ from the holder sample and transition history.
   ring in reservation order. The program skips connect output when it sees
   more than 2 MiB unread, half the ring. This is a pressure check, not a
   reserved partition. The event queue behind the reader is still shared,
-  but `net.connect` and `process.fork` have low priority. Under pressure
-  they can evict each other, oldest first, but not exec, exit or file events.
+  but `net.connect`, `net.listen`, `net.accept`, `net.close` and
+  `process.fork` have low priority. Under pressure they can evict each
+  other, oldest first, but not exec, exit or file events.
   Queue losses set the `agent:queue-loss` health flag; kernel losses have
   separate counters. Under `sensor.process.connect.`:
   `attached`, `attach_failed`, `shutdown.detach_failed`, `lost.ring`
@@ -926,19 +928,26 @@ events and records. Kernel-skipped runs need not increment any counter.
   `CLOSE` means explicit failure. A positive `errno` is sampled `sk_err`,
   not the syscall result or a diagnosis. Elapsed time runs from the
   observed start, not necessarily from the handshake. An absent close is
-  unknown, not evidence of liveness. The private 16,384-entry association
-  map refuses new entries when full. The 1 MiB record ring is independent
-  of `FLOW_EVENTS`. Listen, accept and terminal observations also compete
-  for the ordered process ring as `net.listen`, `net.accept` and `net.close`;
-  close names no process. The richer phase and counters stay on the record.
-- **UDP** also needs `agent.udp_monitor` and [host namespace checks](../../crates/agent/README.md#optional-monitors).
-  Independently attached IPv4/IPv6 wrappers report successful creation,
+  unknown, not evidence of liveness. An already reset socket can have an
+  accept without a recorded close. The private 16,384-entry association
+  map refuses new entries when full. A 4,096-entry map guards concurrent
+  access by socket; contention can cost a sample. The 1 MiB record ring is
+  independent of `FLOW_EVENTS`. `net.listen`, `net.accept` and `net.close`
+  also use the ordered process ring while at most a quarter is unread.
+  Close names no process. The richer phase and counters stay on the record.
+- **UDP** also needs `agent.udp_monitor` and host root in the initial
+  user, PID and time namespaces and PID 1's mount namespace. The packet
+  worker additionally needs the host network namespace. Independently
+  attached IPv4/IPv6 wrappers report successful creation,
   bind, send and receive, and the start of final release (unknown closer)
   through a 256 KiB ring. A bind is not a listener. The message can name a
   peer. The connected socket's destination at return is weaker: reconnect,
   queued data or a corked send can make it wrong. It does not identify the
-  sender of a received datagram. Otherwise the peer stays absent, including
-  ambiguous mapped sends. Unknown peers never supply peer matches.
+  sender of a received datagram. A connected send can supply a labelled
+  destination; a connected-only receive cannot supply a peer for detection.
+  Otherwise the peer stays absent, including ambiguous mapped sends. Unknown
+  peers can contribute caller bytes but never a peer match. Unsupported
+  endpoints such as multicast and broadcast are excluded from records.
   These are socket operations, not forwarded traffic. They can survive a
   packet worker pause. A wildcard address or namespace does not establish
   an interface, route, bridge, VPN, tunnel contents or delivery.
@@ -954,12 +963,16 @@ events and records. Kernel-skipped runs need not increment any counter.
   leave gaps. No inference from a holder or PID alone.
 - **Accounting** (`agent.network_accounting`) records successful UDP
   operation lengths and positive `tcp_sendmsg`/`tcp_recvmsg` results for
-  tracked sockets, with the caller at return. TCP direction remains that
-  of the connection. Peeks, truncated reads, worker calls and paths that
-  bypass the probes can be missed. TCP deltas yield to ring pressure and
-  are limited to 4,000/s per CPU with a burst of 256. Linked TCP counter
-  differences are a separate, unattributed source. Never add the cumulative
-  close count to the calls. Neither measures packets or wire totals.
+  tracked sockets, with the caller at return. TCP transfers recheck the
+  socket lifetime. Reads can continue after half-close. TCP direction is
+  the opener's, not the byte direction. Peeks, truncated reads, worker
+  calls and paths bypassing the probes are not measured. TCP deltas yield
+  above half the ring unread and are limited to 4,000/s per CPU with a
+  burst of 256. A measured UDP zero is not missing data. TCP establishment
+  and terminal counters are cumulative socket readings; accept alone gives
+  no baseline. Only linked differences can supply unattributed intervals.
+  Never add the terminal counter to caller deltas. Neither measures packets
+  or wire totals.
 
 ### DNS evidence
 
@@ -984,9 +997,13 @@ sends from the same process and socket. A refused reply can prevent an
 address link without invalidating an independently verified question.
 Without accounting only UDP/53 send lengths are requested for DNS, and the
 page omits traffic. An answer can match a question without a known caller.
-The send watermark is provisional. Backlog can make requester coverage
-unknown; a late record invalidates previous proof without implying that the
-operation was lost. Ordinary UDP pressure is separate from the DNS queue.
+The send watermark is provisional. An empty drain and successful counter
+sample allow 500 ms for in-flight hooks. A send up to 250 ms **after**
+the packet read can contest, never prove, its requester. Backlog can make
+`dns_requester` unknown. A late record invalidates proof without implying
+that the operation was lost. With replies enabled, the packet filters
+partition ordinary UDP and DNS into separate queues. Ordinary packet
+loss alone cannot invalidate a match; DNS gaps reset the matching window.
 A stub resolver may itself be the caller. No visit, ownership of an answer
 address or link to a later connection follows.
 
@@ -1008,12 +1025,42 @@ for live inputs, not replay.
 
 ## Auth sensor
 
-The remaining sections describe design goals, not additional event sources.
+`agent.network_auth` separately opts into **live PAM outcome reports**.
+It requires `network_monitor` and `network_detection`, the alert path,
+real and effective root in the initial user, PID and time namespaces, and
+PID 1's mount namespace. The [reader](../../crates/agent/src/daemon/network_auth.rs)
+waits up to ten seconds for exec and at least one connect, listen, accept
+or UDP hook before opening the local system journal via `libsystemd.so.0`.
+No historical import, remote journal or text fallback. A source error or
+loss of the required hooks stops the sensor. Restart to try again.
 
-- journald entries from sshd, sudo, su, login; utmp and wtmp for sessions
-  (systemd required, ADR-0011).
-- Correlate a login session (source IP, user) with the processes it starts,
-  so every alert can say who did it and from where.
+- Accept only structured kernel audit `USER_AUTH` (1100) entries with
+  `_UID=0`, `PAM:authentication` and a success or failure result. Inspect
+  at most 64 fields; require the nine selected fields once each, under
+  128 bytes each including the key. Reject ambiguous or truncated input.
+  Pause 50 ms after each 16 iterations, including rejected entries.
+- Match the live reporter to an allowed system image for sshd, sshd-session,
+  login, su or sudo. Require a root-owned regular file with no group or
+  other write permissions. Check `/proc` lifetime on both sides of the
+  device/inode comparison.
+  The full start tick must precede the earliest plausible source time.
+  Short-lived processes, alternative paths or missing audit fields can
+  leave no evidence even when the reader is running.
+- Require a current-boot receipt and source age at most one second.
+  Compare journal monotonic receipt and realtime stamps against BOOTTIME
+  and wall clock. Require elapsed times to agree within one millisecond.
+  A discontinuity or journal invalidation restarts the window without
+  replay. Date events from receipt, not a guessed order within the
+  source millisecond.
+- Emit `auth.login`, `auth.su` or `auth.sudo` with service, outcome and
+  reporter key. Recheck consent before delivery to the consumer. No
+  message, account, credentials, remote address, terminal or session is
+  extracted. This is a report from a process, **not** proof of a login,
+  a particular user or an authenticated connection. Only [same-caller
+  citations](DETECTION.md#network-audit) can add this network context.
+
+The remaining sections describe design goals, not additional event sources.
+Session inventory and attribution to descendants are separate goals.
 
 ## Devices, desktop spyware and boot state (v1)
 

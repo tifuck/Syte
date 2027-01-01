@@ -131,9 +131,12 @@ never use `--keep`.
   files at installed paths, not a package, service or desktop test.
 
 Require every stage and runner exit 0. Fixture exit 1 is a contradiction or
-harness failure; 2 is unavailable evidence, not a pass. Compare the
-[isolated UI checks](../desktop-ui/observations/README.md#traffic--history)
-separately from installed GNOME and tray behavior.
+harness failure; 2 is unavailable evidence, not a pass. Neither fixture
+checks the optional [journal reader](../../docs/architecture/LINUX-SENSORS.md#auth-sensor)
+or establishes compatibility on other kernels. Run the [isolated dashboard](../desktop-ui/observations/README.md#traffic--history)
+with synthetic replies at 1280×800, 900×600 and 450×300. Verify interval
+rates separately from running totals and check exact alert and incident
+links. This is not a test of the native bridge, installed GNOME or tray.
 
 ## network-visibility.py and visibility-files.py
 

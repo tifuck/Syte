@@ -258,13 +258,18 @@ expected-alert test.
 path. This is a separate audit detector, not a YAML threshold feature.
 It consumes [live socket and DNS evidence](LINUX-SENSORS.md#socket-monitor),
 never sampled holders, stored history, scans or alerts. No score or action.
-Use boot time, process lifetime separated by observed exec and exit, and
-socket namespace. Tables expire within 30 minutes or earlier on eviction,
-scope change or detector reset. Reloading indicators resets learning.
+Use boot time, process lifetime and socket namespace. Observed exec starts
+a new image window. Exit seals the last one: a delayed operation strictly
+before exit can still use its earlier context. At or after exit, an independent
+indicator hit can survive without attributing it to the departed caller.
+Tables expire within 30 minutes or earlier on eviction, scope change or
+detector reset. Reloading indicators resets learning.
 A 512-entry live queue holds expiring references, not copies for replay.
 Expect gaps after five seconds of delay or earlier under pressure. Allow
-up to 500 ms from a TCP start for an event to arrive; a missing or late
-link can prevent deduplication across the two paths.
+up to 500 ms from a TCP start for an event to arrive. Keep 128 starts and,
+separately, up to 2,048 direct match references for a minute. An explicit
+event key never falls back to a similar event. A late or missing link can
+still prevent deduplication.
 
 **Network Activity** is transient, not a stored alert or notification.
 Track the first 32 distinct non-loopback destination IPs per subject and
@@ -308,10 +313,12 @@ caller. If no trigger event is available, say so and identify the live
 basis. Earlier context needs a real stamped event on the same process key,
 strictly earlier by less than a minute. A verified exec or identified
 `file.write_close` can add context, not proof of the writer or causation.
-The engine can also use sensitive reads (`after-read` on a first peer)
-and login, su or sudo outcomes, but these have no live producer here.
-Never infer login from ancestry or a session leader. Keep the original
-event key if details are gone. Normal [incident grouping](INCIDENTS.md)
+[Opt-in PAM reports](LINUX-SENSORS.md#auth-sensor) can add an earlier
+outcome only for the verified reporting process, not a child, another
+process with the same PID or a presumed user session. An outcome alone does
+not raise a network alert. `after-read` on a first peer still needs an
+actual sensitive-read event; the stock sensor does not supply one.
+Keep the original event key if details are gone. Normal [incident grouping](INCIDENTS.md)
 can link committed alerts; it does not turn history into evidence.
 
 ## First-seen tracking and binary provenance (MVP)

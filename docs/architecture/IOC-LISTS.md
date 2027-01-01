@@ -51,11 +51,17 @@ files by digest, source, terms and publication and expiry times (maximum
 30 days). Load at most 16 named `local-` lists, 2 MiB and 32,768 lines
 combined. Domain files additionally require DNS permission. Replace files
 atomically and reload; there is no watcher. A failed source load leaves no
-approved set for that source, not the last known good one. An invalid
-configuration or refused ruleset is not a successful source reload.
+approved set for that source, not the last known good one. Reload a valid
+configuration to apply changes. A scope cut can reload indicators before
+a replacement ruleset is refused.
 
-At lookup, check wall time again. A missing or regressed clock, expired
-coverage or ambiguous best match is a gap, not proof of absence. Prefer
+Check `network_indicators` separately from ordinary list counts.
+`approved_lists_loaded` is not proof of a hit. Detector, idle and status
+checks share a wall-clock high-water mark. After partial expiry
+(`some_lists_expired`) only active lists contribute. Full expiry, withdrawal
+or a clock fault can revoke a publication until a fresh authorized reload.
+An idle clock fault is not a lost match. Lookup rechecks validity; a missing clock,
+expired coverage or ambiguous best match is a gap, not a negative. Prefer
 the most specific active prefix (mapped IPv4 as IPv4), or an exact ASCII
 question before the longest `*.` suffix. A wildcard requires a subdomain,
 not the bare suffix. Names are case-insensitive; ignore one trailing dot.
