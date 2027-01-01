@@ -16,9 +16,8 @@ impl Client {
         let Some(net) = ctx.network else {
             // An enabled startup policy without its worker is a failure, not
             // an empty result. A disabled run has no evidence to revoke.
-            if !ctx.status.config.current().agent().network_monitor
-                && let Some(page) =
-                    Network::disabled_page(ctx.status.boot_id, params, &Default::default())
+            if let Some(requested) = ctx.status.config.network_without_worker()
+                && let Some(page) = Network::disabled_page(ctx.status.boot_id, params, &requested)
             {
                 bump(&ctx.counters.served);
                 self.respond(

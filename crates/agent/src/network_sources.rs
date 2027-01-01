@@ -59,6 +59,19 @@ pub enum SourceError {
     Indicators(network::LoadError),
 }
 
+impl SourceError {
+    /// Fixed public diagnostics only; never include list names, paths or data.
+    pub(crate) fn indicator_reason(self) -> &'static str {
+        match self {
+            Self::Clock => "clock_unavailable",
+            Self::Expired => "source_expired",
+            Self::Indicators(network::LoadError::Time) => "invalid_validity",
+            Self::Io => "source_unreadable",
+            _ => "source_refused",
+        }
+    }
+}
+
 /// Independent load outcomes. Context cannot arm or disarm detection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Report {
@@ -68,11 +81,18 @@ pub struct Report {
     pub indicators: Result<usize, SourceError>,
 }
 
+struct Approved {
+    set: NetworkIndicators,
+    count: usize,
+    first_expiry: WallTime,
+    last_expiry: WallTime,
+}
+
 /// Owned by one worker. Borrow results only for the current lookup.
 #[derive(Default)]
 pub struct NetworkSources {
     context: NetworkContext,
-    indicators: Option<(NetworkIndicators, WallTime)>,
+    indicators: Option<Approved>,
     latest: Option<WallTime>,
 }
 
@@ -96,11 +116,12 @@ impl NetworkSources {
         let indicators = if scope.indicators {
             clock.and_then(|now| {
                 let mut files = Files::new(root, uid);
-                let Some((set, expires, count)) = files.indicators(now, scope.dns)? else {
+                let Some(approved) = files.indicators(now, scope.dns)? else {
                     return Ok(0);
                 };
                 files.verify()?;
-                self.indicators = Some((set, expires));
+                let count = approved.count;
+                self.indicators = Some(approved);
                 Ok(count)
             })
         } else {
@@ -146,6 +167,13 @@ impl NetworkSources {
             .map_err(SourceError::Context)
     }
 
+    /// Health may mark partial or total expiry without reading the index.
+    pub(crate) fn indicator_expiries(&self) -> Option<(WallTime, WallTime)> {
+        self.indicators
+            .as_ref()
+            .map(|a| (a.first_expiry, a.last_expiry))
+    }
+
     /// Pass the **same current UTC reading** to the engine lookup. Individual
     /// lists expire there; release the index after the last expiry. Neither
     /// absence nor an error permits fallback to an ordinary IOC list.
@@ -157,12 +185,12 @@ impl NetworkSources {
         if self
             .indicators
             .as_ref()
-            .is_some_and(|(_, expires)| now >= *expires)
+            .is_some_and(|a| now >= a.last_expiry)
         {
             self.indicators = None;
             return Err(SourceError::Expired);
         }
-        Ok(self.indicators.as_ref().map(|(set, _)| set))
+        Ok(self.indicators.as_ref().map(|a| &a.set))
     }
 }
 
@@ -365,11 +393,7 @@ impl<'a> Files<'a> {
         Ok(Some(context))
     }
 
-    fn indicators(
-        &mut self,
-        now: WallTime,
-        dns: bool,
-    ) -> Result<Option<(NetworkIndicators, WallTime, usize)>, SourceError> {
+    fn indicators(&mut self, now: WallTime, dns: bool) -> Result<Option<Approved>, SourceError> {
         let Some(manifest) = self.read(INDICATORS, APPROVAL_BYTES)? else {
             return Ok(None);
         };
@@ -391,15 +415,29 @@ impl<'a> Files<'a> {
             }
             files.push((bytes, approval));
         }
-        let Some(expires) = files.iter().map(|(_, pin)| pin.expires).max() else {
+        let expiries = files.iter().map(|(_, pin)| pin.expires);
+        let (Some(first_expiry), Some(last_expiry)) = (expiries.clone().min(), expiries.max())
+        else {
             return Ok(None);
         };
         let inputs: Vec<_> = files
             .iter()
             .map(|(bytes, pin)| (bytes.as_slice(), *pin))
             .collect();
-        let set = NetworkIndicators::load(&inputs, Some(now)).map_err(SourceError::Indicators)?;
-        Ok(Some((set, expires, files.len())))
+        let set = NetworkIndicators::load(&inputs, Some(now)).map_err(|error| match error {
+            network::LoadError::Time
+                if now >= last_expiry && inputs.iter().all(|(_, p)| p.published < p.expires) =>
+            {
+                SourceError::Expired
+            }
+            _ => SourceError::Indicators(error),
+        })?;
+        Ok(Some(Approved {
+            set,
+            count: files.len(),
+            first_expiry,
+            last_expiry,
+        }))
     }
 }
 
@@ -651,6 +689,7 @@ mod tests {
             }
         );
         assert_eq!(f.load(&mut s, ALL, 110), LOADED);
+        assert_eq!(s.indicator_expiries(), time(200).zip(time(300)));
         let set = s.indicators(time(200)).unwrap().unwrap();
         assert_eq!(
             set.lookup_peer("192.0.2.1:80".parse().unwrap(), time(200)),
@@ -667,6 +706,11 @@ mod tests {
             Err(SourceError::Context(ContextError::Expired))
         );
         assert_eq!(s.indicators(time(300)).err(), Some(SourceError::Expired));
+        assert_eq!(s.indicator_expiries(), None);
+        assert_eq!(
+            f.load(&mut s, ALL, 300).indicators,
+            Err(SourceError::Expired)
+        );
         assert_eq!(s.indicators(time(299)).err(), Some(SourceError::Clock));
         s.revoke();
         assert_eq!(f.load(&mut s, ALL, 150).indicators, Err(SourceError::Clock));

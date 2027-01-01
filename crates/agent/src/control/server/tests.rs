@@ -1415,6 +1415,76 @@ fn check<'a>(rows: &'a [syte_common::CoverageCheck], name: &str) -> &'a syte_com
 }
 
 #[test]
+fn network_list_off_at_startup_reports_only_accepted_opt_ins_until_restart() {
+    use crate::reload::{Outcome, reload};
+    use crate::rules::Rules;
+    use syte_common::{Config, NetworkCoverage};
+    use syte_trusted_files::config_file::Origin;
+
+    let fx = Fixture::new();
+    let state = &fx.status.config;
+    let candidate = Config::from_toml_str(
+        "[agent]\nnetwork_monitor = true\nnetwork_detection = true\nnetwork_accounting = true\n[store]\nnetwork_history_ms = 60000",
+    ).unwrap();
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    let mut read = || {
+        serve_input(&mut c, &w, &fx, request(1, "network.list", "{}").as_bytes());
+        let Response::Network(page) = read_line(&mut r).response else {
+            panic!("missing policy")
+        };
+        assert!(page.valid() && fx.network.is_none());
+        assert_eq!(page.gaps, Default::default());
+        assert_eq!(
+            NetworkCoverage::from(state.current().as_ref()),
+            NetworkCoverage::default()
+        );
+        let mut coverage = page.coverage;
+        let checks = std::mem::take(&mut coverage.checks);
+        assert_eq!(coverage, NetworkCoverage::default());
+        checks
+    };
+    let publish = |file: Config, origin| {
+        let previous = state.network_without_worker();
+        reload(
+            state,
+            std::path::Path::new("agent.toml"),
+            Ok((file, origin)),
+            |_, _| Ok(Rules::empty()),
+            |_| assert_eq!(state.network_without_worker(), previous),
+        )
+    };
+    let initial = read();
+    assert!(matches!(
+        publish(candidate, Origin::File),
+        Outcome::Reloaded { .. }
+    ));
+    let pending = read();
+    for name in [
+        "network_monitor",
+        "network_detection",
+        "network_indicators",
+        "network_accounting",
+        "network_history",
+    ] {
+        assert_eq!(
+            check(pending.items(), name).state.as_str(),
+            "restart_required"
+        );
+    }
+    assert_eq!(check(pending.items(), "udp_monitor").state.as_str(), "off");
+    assert!(matches!(
+        publish(Config::default(), Origin::Defaults),
+        Outcome::Refused(_)
+    ));
+    assert_eq!(read(), pending);
+    assert!(matches!(
+        publish(Config::default(), Origin::File),
+        Outcome::Reloaded { .. }
+    ));
+    assert_eq!(read(), initial);
+}
+
+#[test]
 fn network_list_missing_outputs_and_pending_opt_ins_are_not_active() {
     let config = syte_common::Config::from_toml_str(
         "agent.network_monitor = true\nagent.network_detection = true\nstore.network_history_ms = 60000",

@@ -263,7 +263,16 @@ impl Feed {
     /// indicator files, for up to a second.
     fn follow(&self, file: &Config) {
         if let Some(control) = &self.control {
-            log_lists(control.reload(file));
+            let before = control.indicator_state();
+            let result = control.reload(file);
+            let after = control.indicator_state();
+            if after != before {
+                if matches!(result, Ok(0)) {
+                    log::info!("approved network indicators: {}", after.1);
+                } else {
+                    log_lists(result);
+                }
+            }
         } else {
             self.network.restrict(file);
         }
@@ -315,9 +324,9 @@ impl Feed {
 
 pub(crate) fn log_lists(lists: Result<usize, SourceError>) {
     match lists {
-        Ok(0) => {}
-        Ok(n) => log::info!("{n} approved network indicator lists loaded"),
-        Err(e) => log::warn!("approved network indicators refused: {e:?}; none in force"),
+        Ok(0) => log::info!("approved network indicators: none_active"),
+        Ok(_) => log::info!("approved network indicators: approved_lists_loaded"),
+        Err(e) => log::warn!("approved network indicators: {}", e.indicator_reason()),
     }
 }
 
@@ -545,7 +554,7 @@ impl Bridge {
         self.network.set_udp_verified(
             self.host && self.exec.is_some() && (!sample.attached || sample.packets.attached != 0),
         );
-        let totals = health::totals(&sample.tcp, &sample.packets, lost);
+        let (totals, _) = health::measured(&sample.tcp, sample.packets, lost);
         let dns = policy.dns && sample.capture;
         self.network
             .gaps(health::gaps(&self.reported, &totals, sample.tcp.state, dns));
