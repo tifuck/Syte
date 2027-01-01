@@ -24,7 +24,9 @@
 //! ordinary ones ([`Approval`]).
 
 use syte_common::limits::TITLE_MAX_BYTES;
-use syte_common::{Connection, DnsEvidence, NetPhase, NetworkFact, NetworkRecord, TitleText};
+use syte_common::{
+    Connection, DnsEvidence, NetPhase, NetworkFact, NetworkRecord, ProcessKey, TitleText,
+};
 use syte_engine::ioc::ListInfo;
 use syte_engine::ioc::network::{Gap, Hit, Lookup};
 use syte_engine::network::{ActiveIndicator, IndicatorValue, NetworkDetector, NetworkFinding};
@@ -45,6 +47,8 @@ const HELD_MAX: usize = 64;
 
 /// Events kept for citations: the detector cites none older than a minute.
 const STARTS_MAX: usize = 128;
+/// Compact direct matches only, allowing for both the feed and worker backlogs.
+const REPORTS_MAX: usize = 4 * LIVE_MAX;
 const CONTEXT_MAX: usize = 256;
 const CONTEXT_BYTES_MAX: usize = 1 << 20;
 const RECENT_NS: u64 = 60_000_000_000;
@@ -60,15 +64,19 @@ pub(in crate::alerts) struct Detection {
     recent: Recent,
 }
 
-/// A stamped TCP start and whether [`LISTED_PEER`] matched it.
-struct Start {
-    event: Event,
-    direct: bool,
+/// Keep the link after the much larger cited event leaves the cache.
+struct Report {
+    key: EventKey,
+    at: MonoTime,
+    process: Option<ProcessKey>,
+    phase: NetPhase,
+    connection: Connection,
 }
 
 #[derive(Default)]
 struct Recent {
-    starts: VecDeque<Start>,
+    starts: VecDeque<Event>,
+    reports: VecDeque<Report>,
     context: VecDeque<Event>,
     context_bytes: usize,
 }
@@ -84,16 +92,20 @@ fn tcp_start(event: &Event) -> Option<(NetPhase, &Connection)> {
 }
 
 /// The same operation, seen by both streams.
-fn same(event: &Event, fact: &NetworkFact) -> bool {
-    let Some((phase, c)) = tcp_start(event) else {
-        return false;
-    };
+fn same(
+    at: MonoTime,
+    process: Option<ProcessKey>,
+    phase: NetPhase,
+    c: &Connection,
+    fact: &NetworkFact,
+) -> bool {
     let f = &fact.connection;
-    event.ts_mono_ns == fact.at
+    at == fact.at
         && phase == fact.phase
         && fact.process.is_some()
-        && event.proc.as_ref().map(|p| p.key) == fact.process
+        && process == fact.process
         && c.protocol == f.protocol
+        && c.direction == f.direction
         && c.remote == f.remote
         && (c.local == f.local || (phase != NetPhase::Listen && c.local.is_none()))
 }
@@ -104,10 +116,7 @@ impl Recent {
             if self.starts.len() == STARTS_MAX {
                 self.starts.pop_front();
             }
-            self.starts.push_back(Start {
-                event: event.clone(),
-                direct: false,
-            });
+            self.starts.push_back(event.clone());
         } else if event.proc.is_some()
             && matches!(
                 event.payload,
@@ -136,26 +145,57 @@ impl Recent {
     fn expire(&mut self, now: MonoTime) {
         let old =
             |event: &Event| now.as_nanos().saturating_sub(event.ts_mono_ns.as_nanos()) >= RECENT_NS;
-        while self.starts.front().is_some_and(|s| old(&s.event)) {
+        while self.starts.front().is_some_and(old) {
             self.starts.pop_front();
+        }
+        while self
+            .reports
+            .front()
+            .is_some_and(|r| now.as_nanos().saturating_sub(r.at.as_nanos()) >= RECENT_NS)
+        {
+            self.reports.pop_front();
         }
         while self.context.front().is_some_and(old) {
             self.pop_context();
         }
     }
 
-    fn start(&self, record: &NetworkRecord) -> Option<&Start> {
-        self.starts.iter().rev().find(|s| match record.event {
-            Some(key) => s.event.key() == key,
-            None => same(&s.event, &record.fact),
+    fn start(&self, record: &NetworkRecord) -> Option<EventKey> {
+        self.starts.iter().rev().find_map(|event| {
+            let (phase, c) = tcp_start(event)?;
+            let process = event.proc.as_ref().map(|p| p.key);
+            (event.boot_id == record.boot_id
+                && same(event.ts_mono_ns, process, phase, c, &record.fact))
+            .then(|| event.key())
+        })
+    }
+
+    fn direct(&self, record: &NetworkRecord, trigger: Option<EventKey>) -> Option<EventKey> {
+        if !matches!(record.fact.phase, NetPhase::Attempt | NetPhase::Accept) {
+            return None;
+        }
+        // Stamping order, not clock order. An explicit citation never falls
+        // back to another event, even one with identical endpoints and time.
+        if let Some(key) = trigger {
+            let i = self
+                .reports
+                .binary_search_by_key(&key.event_id, |r| r.key.event_id)
+                .ok()?;
+            return (self.reports.get(i)?.key == key).then_some(key);
+        }
+        // Only scan when neither stream retained the event key, once on
+        // delivery, not on every poll for held records.
+        self.reports.iter().rev().find_map(|r| {
+            (r.key.boot_id == record.boot_id
+                && same(r.at, r.process, r.phase, &r.connection, &record.fact))
+            .then_some(r.key)
         })
     }
 
     fn get(&self, key: EventKey) -> Option<&Event> {
-        let starts = self.starts.iter().map(|s| &s.event);
         self.context
             .iter()
-            .chain(starts)
+            .chain(&self.starts)
             .rev()
             .find(|event| event.key() == key)
     }
@@ -340,10 +380,21 @@ impl Detection {
 
     /// Notes that the direct rule already reported the event last observed.
     pub(in crate::alerts) fn reported(&mut self, key: EventKey) {
-        if let Some(start) = self.recent.starts.back_mut()
-            && start.event.key() == key
+        if let Some(event) = self.recent.starts.back()
+            && event.key() == key
+            && let Some((phase, connection)) = tcp_start(event)
         {
-            start.direct = true;
+            if self.recent.reports.len() == REPORTS_MAX {
+                self.recent.reports.pop_front();
+                bump(&self.link.stats.lost);
+            }
+            self.recent.reports.push_back(Report {
+                key,
+                at: event.ts_mono_ns,
+                process: event.proc.as_ref().map(|p| p.key),
+                phase,
+                connection: connection.clone(),
+            });
         }
     }
 
@@ -442,13 +493,12 @@ impl Detection {
 
     fn fact(&mut self, record: &NetworkRecord, path: &mut AlertPath, stamper: &mut EventStamper) {
         let fact = &record.fact;
-        let start = self.recent.start(record);
-        let trigger = start.map(|s| s.event.key()).or(record.event);
-        let reported = start.is_some_and(|s| s.direct);
+        let trigger = record.event.or_else(|| self.recent.start(record));
+        let reported = self.recent.direct(record, trigger);
         let now = self.link.utc();
         // Never the remote itself: a receive need not prove its sender.
         let peer = fact.peer_evidence().filter(|_| {
-            !reported
+            reported.is_none()
                 && matches!(
                     fact.phase,
                     NetPhase::Attempt | NetPhase::Accept | NetPhase::UdpSend | NetPhase::UdpReceive
@@ -465,7 +515,7 @@ impl Detection {
         self.raise(
             findings,
             record.executable,
-            trigger,
+            trigger.or(reported),
             "live socket record",
             path,
             stamper,

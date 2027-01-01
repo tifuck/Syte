@@ -692,6 +692,80 @@ fn a_linked_start_is_reported_once_and_other_rules_do_not_need_the_direct_one() 
 }
 
 #[test]
+fn a_burst_of_starts_does_not_report_the_same_listed_peer_twice() {
+    for (local, linked, inbound, expected) in [
+        ("", true, false, "LNX-C2-0001"),
+        ("", false, true, "LNX-C2-0001"),
+        (OFF, true, false, "network:listed-peer"),
+    ] {
+        let mut rig = Rig::new("network-starts", DETECT, local, peers);
+        let mut live = fact(1, LISTED);
+        if inbound {
+            live.phase = NetPhase::Accept;
+            live.connection.direction = Some(Direction::Inbound);
+        }
+        let start = rig.event(SensorEvent {
+            payload: if inbound {
+                EventPayload::NetAccept(live.connection.clone())
+            } else {
+                EventPayload::NetConnect(live.connection.clone())
+            },
+            ..connected(&live)
+        });
+        // More than the citation cache holds while the feed waits for an image.
+        for id in 2..=257 {
+            rig.event(connected(&fact(id, "198.51.100.1:443")));
+        }
+        assert!(
+            rig.net
+                .try_linked(live, linked.then_some(start.key()), None)
+        );
+        rig.observe(1);
+        let alerts = rig.finish();
+        assert_eq!(ids(&alerts), [expected]);
+        assert_eq!(count_of(&alerts[0]), 1);
+        let cited = alerts[0].alert().unwrap().evidence.events.items();
+        assert_eq!(cited, [start.key()]);
+    }
+}
+
+#[test]
+fn a_direct_match_does_not_hide_nearby_unlinked_operations() {
+    let mut rig = Rig::new("network-distinct", DETECT, "", peers);
+    let first = fact(1, LISTED);
+    rig.event(SensorEvent {
+        payload: EventPayload::NetConnect(first.connection.clone()),
+        ..connected(&first)
+    });
+    for id in 2..=6 {
+        let mut other = first.clone();
+        other.socket.as_mut().unwrap().lifetime = id;
+        match id {
+            2 => other.at = MonoTime::from_nanos(first.at.as_nanos() + 1),
+            3 => other.process = Some(ProcessKey::new(42, 2)),
+            4 => other.connection.local.as_mut().unwrap().set_port(40001),
+            5 => other.connection.remote.as_mut().unwrap().set_port(8443),
+            _ => {
+                other.phase = NetPhase::Accept;
+                other.connection.direction = Some(Direction::Inbound);
+            }
+        }
+        assert!(rig.net.try_send(other));
+    }
+    rig.observe(5);
+    let alerts = rig.finish();
+    let matches = |rule: &[u8]| {
+        alerts
+            .iter()
+            .filter(|a| rule_of(a) == rule)
+            .map(count_of)
+            .sum::<u32>()
+    };
+    assert_eq!(matches(b"LNX-C2-0001"), 1);
+    assert_eq!(matches(b"network:listed-peer"), 5);
+}
+
+#[test]
 fn an_approval_adds_to_the_ordinary_list_and_never_takes_from_it() {
     const DIRECT: &str = "LNX-C2-0001";
     const SEQUENCE: &str = "LNX-C2-0002";
