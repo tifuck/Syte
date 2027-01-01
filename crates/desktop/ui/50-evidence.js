@@ -391,13 +391,18 @@ const networkEvidence = (() => {
       follow.textContent = following ? 'Stop following' : 'Follow traffic';
       follow.hidden = !following && (tab !== 'Applications' || !page?.coverage.accounting || page.coverage.paused);
       if (following && !busy && !follow.hidden) timer = setTimeout(() => {
-        if (document.hidden || report.contains(document.activeElement) || filters.contains(document.activeElement) || results.contains(document.activeElement) ||
-            panel.querySelector('details[open]') || document.querySelector('dialog[open]')) {
-          following = false;
-          updateFollow();
-          state.textContent = state.textContent.replace(' · Following every 5 s', ' · Follow stopped');
-        } else load();
+        if (fresh() && continueFollow()) load();
       }, 5000);
+    }
+
+    function continueFollow() {
+      const focused = document.activeElement;
+      if (following && !report.contains(focused) && !filters.contains(focused) && !results.contains(focused) &&
+          !panel.querySelector('details[open]') && !document.querySelector('dialog[open]')) return true;
+      following = false;
+      updateFollow();
+      state.textContent = state.textContent.replace(' · Following every 5 s', ' · Follow stopped');
+      return false;
     }
 
     function clear() {
@@ -617,6 +622,7 @@ const networkEvidence = (() => {
 
     async function load(olderPage = false, find = false) {
       if (busy || !fresh() || (olderPage && !page?.next_before)) return;
+      const followRead = following;
       let previous = page && (olderPage || following) ? checkpoint(page, olderPage) : undefined;
       const prior = page?.generation;
       busy = true;
@@ -655,6 +661,12 @@ const networkEvidence = (() => {
               unavailable = true;
             }
             if (!fresh()) return;
+          }
+          // A user can stop Follow or begin inspecting while either read is in
+          // flight. Check access and scope first, then leave the focused DOM intact.
+          if (followRead && !continueFollow()) {
+            busy = false;
+            return;
           }
           names = labels;
           started = start;
