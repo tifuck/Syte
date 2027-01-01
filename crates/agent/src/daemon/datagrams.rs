@@ -273,6 +273,25 @@ impl Datagrams {
         question
     }
 
+    // Statistics reset on read. Preserve both outcomes even when one read
+    // fails. Only losses on the isolated DNS queue can invalidate matches.
+    fn account(&self, (main, dns): (io::Result<u64>, io::Result<u64>)) -> io::Result<u64> {
+        match (main, dns) {
+            (Ok(n), dns) => {
+                add(&self.kernel_dropped, n);
+                dns
+            }
+            (Err(e), Ok(n)) => {
+                add(&self.kernel_dropped, n);
+                Err(e)
+            }
+            (Err(e), Err(_)) => {
+                add(&self.stats_failed, 1);
+                Err(e)
+            }
+        }
+    }
+
     fn publish(
         &self,
         packets: impl Iterator<Item = Option<Packet>>,
@@ -287,7 +306,7 @@ impl Datagrams {
             return false;
         }
         if drops != 0 {
-            state.dns.gap(checked);
+            state.dns.lost(checked, drops);
         }
         let mut question = false;
         for packet in packets {
@@ -542,7 +561,7 @@ fn monitor(stats: &Datagrams) {
                 stats.active.store(1, Ordering::Release);
                 drop(state);
                 let Err((error, failure)) = collect(stats, &socket, scope, &mut pending) else {
-                    match socket.drops() {
+                    match stats.account(socket.drops()) {
                         Ok(n) => add(&stats.kernel_dropped, n),
                         Err(_) => add(&stats.stats_failed, 1),
                     }
@@ -551,7 +570,7 @@ fn monitor(stats: &Datagrams) {
                 if started.elapsed() >= MAX_RETRY {
                     retry = FIRST_RETRY;
                 }
-                (error, failure, socket.drops())
+                (error, failure, stats.account(socket.drops()))
             }
         };
         let (next, first) = stats.failed(&mut pending, failure, drops, retry);
@@ -561,6 +580,80 @@ fn monitor(stats: &Datagrams) {
         stats.wait(Instant::now() + retry);
         retry = next;
     }
+}
+
+#[derive(Default)]
+struct Batch {
+    empty: bool,
+    dns_empty: bool,
+    dns_seen: bool,
+}
+
+impl Batch {
+    // Packet timestamps are read times. Without a recent empty DNS queue
+    // we cannot bound delay or rule out a queued conflicting reply.
+    fn dns_gap(&self, last_empty: &mut u64, start: u64, now: u64) -> bool {
+        let stale = now.saturating_sub(*last_empty) > dns::SEND_SKEW;
+        if self.dns_empty {
+            *last_empty = start;
+        }
+        !self.dns_empty || (self.dns_seen && stale)
+    }
+}
+
+// Both queues share the original read budget, including invalid packets.
+// Reserve at least half for ordinary traffic. The DNS queue's empty read is
+// independent of how far the ordinary socket is behind.
+fn read_batch(
+    pending: &mut Vec<Option<Packet>>,
+    scope: Scope,
+    woken: bool,
+    mut receive: impl FnMut(bool) -> io::Result<Option<Packet>>,
+    readable: impl FnOnce(Duration) -> io::Result<bool>,
+) -> io::Result<Batch> {
+    let split = scope == Scope::Answers;
+    let mut batch = Batch {
+        dns_empty: !split,
+        ..Batch::default()
+    };
+    let mut tail = woken.then_some(readable);
+    for attempt in 0..BATCH {
+        let dns = !batch.dns_empty && attempt < BATCH / 2;
+        match receive(dns) {
+            Ok(packet) => {
+                batch.dns_seen |= dns;
+                pending.push(packet);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if dns {
+                    batch.dns_empty = true;
+                    continue;
+                }
+                // An idle wake can race a short burst. Give its tail one
+                // bounded chance to join the same recheck, rather than
+                // leaving it unverified for a full busy cooldown.
+                if batch.dns_empty
+                    && (!split || attempt + 1 < BATCH / 2)
+                    && !pending.is_empty()
+                    && let Some(ready) = tail.take()
+                {
+                    match ready(Duration::from_micros(200)) {
+                        Ok(true) => {
+                            batch.dns_empty = !split;
+                            continue;
+                        }
+                        Err(e) if e.kind() != io::ErrorKind::Interrupted => return Err(e),
+                        _ => {}
+                    }
+                }
+                batch.empty = true;
+                break;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(batch)
 }
 
 fn collect(
@@ -575,32 +668,20 @@ fn collect(
     while !stats.stop.load(Ordering::Relaxed) && stats.state().scope == scope {
         let start = Instant::now();
         let batch_start = crate::alerts::boot_ns();
-        // Nonblocking reads, including invalid packets, share the same budget.
-        // The bounded socket queue sheds excess traffic; PACKET_STATISTICS
-        // returns and resets its drop count, not a cumulative total.
-        let mut empty = false;
-        for _ in 0..BATCH {
-            match socket.receive() {
-                Ok(packet) => pending.push(packet),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    empty = true;
-                    break;
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err((e, Failure::Capture)),
-            }
-        }
-        // Timestamps are read times. Without a recent empty queue we cannot
-        // bound packet delay or rule out a still-queued conflicting reply.
+        let batch = read_batch(
+            pending,
+            scope,
+            woken,
+            |dns| socket.receive(dns),
+            |left| socket.readable(left),
+        )
+        .map_err(|e| (e, Failure::Capture))?;
         if scope == Scope::Answers
-            && (!empty || crate::alerts::boot_ns().saturating_sub(last_empty) > dns::SEND_SKEW)
+            && batch.dns_gap(&mut last_empty, batch_start, crate::alerts::boot_ns())
         {
             stats.dns_gap();
         }
-        if empty {
-            last_empty = batch_start;
-        }
-        let busy = woken || !empty || !pending.is_empty();
+        let busy = woken || !batch.empty || !pending.is_empty();
         let recheck = !pending.is_empty() || checked.elapsed() >= Duration::from_secs(1);
         // Readiness cannot order a packet against a topology change. Even
         // an unrelated address change invalidates the locked filter snapshot;
@@ -609,7 +690,9 @@ fn collect(
             socket.revalidate().map_err(|e| (e, Failure::Recheck))?;
             checked = Instant::now();
         }
-        let drops = socket.drops().map_err(|e| (e, Failure::Statistics))?;
+        let drops = stats
+            .account(socket.drops())
+            .map_err(|e| (e, Failure::Statistics))?;
         let question = stats.publish(pending.drain(..), drops, scope, batch_start);
         record_checks(recheck, question, crate::alerts::boot_ns, |scope, now| {
             stats.history.record(scope, now);

@@ -76,7 +76,15 @@ fn snapshot(data: &[u8], link: &libc::sockaddr_ll, dns: bool) -> usize {
 }
 
 fn snapshot_with(data: &[u8], link: &libc::sockaddr_ll, scope: Scope) -> usize {
-    let code = filter::program(&locals(), scope).unwrap();
+    let (main, extra) = filter::queues(scope);
+    let primary = filtered(data, link, main);
+    let dns = extra.map_or(0, |queue| filtered(data, link, queue));
+    assert!(primary == 0 || dns == 0, "duplicate UDP observation");
+    primary + dns
+}
+
+fn filtered(data: &[u8], link: &libc::sockaddr_ll, queue: filter::Queue) -> usize {
+    let code = filter::program(&locals(), queue).unwrap();
     let (mut pc, mut a, mut x) = (0usize, 0u32, 0u32);
     while let Some(op) = code.get(pc) {
         pc += 1;
@@ -800,6 +808,185 @@ fn incomplete_unknown_or_overlapping_sends_never_identify_a_requester() {
 }
 
 #[test]
+fn refused_replies_do_not_unprove_a_question_or_allow_a_later_address_link() {
+    let mut nxdomain = QUERY.to_vec();
+    nxdomain[2..4].copy_from_slice(&[0x81, 0x83]);
+    let mut alias = response();
+    alias[32] = 5;
+    let mut unsupported = response();
+    unsupported[32] = 16;
+    let zero = answer(QUERY, &[192, 0, 2, 1], 0);
+    for refused in [nxdomain, alias, unsupported, zero] {
+        for valid_first in [true, false] {
+            let mut t = tracker();
+            t.send(send());
+            feed(&mut t, message(QUERY, false, ASK));
+            let valid = response();
+            let (a, b) = if valid_first {
+                (&valid, &refused)
+            } else {
+                (&refused, &valid)
+            };
+            feed(&mut t, message(a, true, REPLY));
+            feed(&mut t, message(b, true, REPLY + 1));
+            let rows = finish(&mut t, READY);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].requester, send().requester);
+            assert_eq!(rows[0].lifetime, Some(send().lifetime));
+            assert!(!rows[0].ambiguous && rows[0].answer.is_none());
+            assert_eq!(t.counts.unsupported, 1);
+        }
+    }
+}
+
+fn dual_questions() -> Tracker {
+    let mut t = tracker();
+    let mut q6 = QUERY.to_vec();
+    q6[1] = 2;
+    q6[26] = 28;
+    feed(&mut t, message(QUERY, false, ASK));
+    feed(&mut t, message(&q6, false, ASK + 1));
+    let a6 = answer(&q6, &Ipv6Addr::LOCALHOST.octets(), 10);
+    feed(&mut t, message(&a6, true, REPLY));
+    feed(&mut t, message(&response(), true, REPLY + 1));
+    t
+}
+
+#[test]
+fn simultaneous_a_aaaa_need_two_proven_sends_from_one_socket_and_process() {
+    let first = send();
+    let second = DnsSend {
+        at: MonoTime::from_nanos(ASK),
+        ..first
+    };
+    let deadline = ASK + 1 + dns::SEND_SKEW;
+    for reverse in [true, false] {
+        let mut t = dual_questions();
+        t.send(if reverse { second } else { first });
+        t.send(if reverse { first } else { second });
+        assert!(finish(&mut t, READY).is_empty());
+        t.checked(READY + 1);
+        assert!(
+            t.drain(READY + 1, Some(MonoTime::from_nanos(deadline - 1)))
+                .is_empty()
+        );
+        let rows = t.drain(READY + 1, Some(MonoTime::from_nanos(deadline)));
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().all(|r| !r.ambiguous
+            && r.requester == first.requester
+            && r.lifetime == Some(first.lifetime)));
+        assert_eq!(t.counts.matched, 2);
+    }
+    let other = Some(ProcessKey::new(19, 1));
+    for sends in [
+        vec![first],
+        vec![first, first],
+        vec![
+            first,
+            DnsSend {
+                lifetime: 91,
+                ..second
+            },
+        ],
+        vec![
+            first,
+            DnsSend {
+                requester: None,
+                ..second
+            },
+        ],
+        vec![
+            first,
+            DnsSend {
+                requester: other,
+                ..second
+            },
+        ],
+        vec![
+            first,
+            DnsSend {
+                at: MonoTime::from_nanos(ASK + 2),
+                ..second
+            },
+        ],
+        vec![
+            first,
+            second,
+            DnsSend {
+                at: MonoTime::from_nanos(deadline),
+                requester: other,
+                ..second
+            },
+        ],
+    ] {
+        let mut t = dual_questions();
+        for s in sends {
+            t.send(s);
+        }
+        let rows = finish(&mut t, READY + 1);
+        assert_eq!(rows.len(), 4);
+        assert!(
+            rows.iter()
+                .all(|r| r.ambiguous && r.requester.is_none() && r.lifetime.is_none())
+        );
+    }
+    let mut t = dual_questions();
+    t.send(first);
+    t.send(second);
+    t.checked(READY + 1);
+    let rows = t.drain(READY + 1, None);
+    assert_eq!(rows.len(), 4);
+    assert!(
+        rows.iter()
+            .all(|r| r.requester.is_none() && r.lifetime.is_none())
+    );
+}
+
+#[test]
+fn partial_send_windows_never_prove_callers_or_hide_known_conflicts() {
+    let mut t = tracker();
+    t.reset(Some(NETNS), ASK - 1);
+    t.send(send());
+    feed(&mut t, message(QUERY, false, ASK));
+    let rows = finish(&mut t, READY);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].requester.is_none() && rows[0].lifetime.is_none());
+
+    let mut t = tracker();
+    t.send(send());
+    t.send(DnsSend {
+        requester: None,
+        ..send()
+    });
+    feed(&mut t, message(QUERY, false, ASK));
+    t.checked(READY);
+    let rows = t.drain(READY, None);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].ambiguous && rows[0].requester.is_none() && rows[0].lifetime.is_none());
+}
+
+#[test]
+fn a_late_competing_send_can_only_disprove_an_earlier_candidate() {
+    let mut t = tracker();
+    feed(&mut t, message(QUERY, false, ASK));
+    t.send(send());
+    t.checked(READY);
+    let end = ASK + dns::SEND_SKEW;
+    assert!(
+        t.drain(READY, Some(MonoTime::from_nanos(end - 1)))
+            .is_empty()
+    );
+    t.send(DnsSend {
+        at: MonoTime::from_nanos(end),
+        requester: Some(ProcessKey::new(19, 1)),
+        ..send()
+    });
+    let rows = finish(&mut t, READY);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].ambiguous && rows[0].requester.is_none());
+}
+
+#[test]
 fn a_late_reply_cannot_transfer_to_a_retry_after_the_first_question_was_drained() {
     let mut t = tracker();
     feed(&mut t, message(QUERY, false, ASK));
@@ -862,6 +1049,183 @@ fn ttl_is_per_address_and_expires_even_before_a_delayed_read() {
     feed(&mut t, message(QUERY, false, READY));
     assert!(finish(&mut t, READY + dns::RETENTION).is_empty());
     assert_eq!(t.counts.expired, 2);
+}
+
+#[test]
+fn only_opted_in_dns_candidates_enter_the_transaction_queue() {
+    for scope in [Scope::Off, Scope::Questions] {
+        assert!(filter::queues(scope).1.is_none());
+    }
+    let (main, extra) = filter::queues(Scope::Answers);
+    let dns = extra.unwrap();
+    for inbound in [false, true] {
+        let (mut frame, addr) = if inbound {
+            v6_frame(&response(), true)
+        } else {
+            v6_frame(QUERY, false)
+        };
+        assert_eq!(filtered(&frame, &addr, main), 0);
+        assert_eq!(filtered(&frame, &addr, dns), frame.len());
+        frame[51] = 3;
+        assert_eq!(filtered(&frame, &addr, main), 0);
+        assert_eq!(filtered(&frame, &addr, dns), 48);
+        frame[if inbound { 41 } else { 43 }] = 54;
+        assert_eq!(filtered(&frame, &addr, main), 48);
+        assert_eq!(filtered(&frame, &addr, dns), 0);
+    }
+    let mut local = loopback_to(&response(), 1);
+    local[20..24].copy_from_slice(&[0, 53, 0x12, 0x34]);
+    assert_eq!(filtered(&local, &link(packet::IPV4), main), 0);
+    assert_eq!(filtered(&local, &link(packet::IPV4), dns), local.len());
+    let (mut external, addr) = v6_frame(&response(), false);
+    external[40..44].copy_from_slice(&[0, 53, 0x12, 0x34]);
+    assert_eq!(filtered(&external, &addr, main), 48);
+    assert_eq!(filtered(&external, &addr, dns), 0);
+}
+
+#[test]
+fn ordinary_backlog_and_drops_do_not_invalidate_dns_evidence() {
+    let stats = Datagrams::with_dns_answers();
+    stats.activate_dns(NETNS);
+    let epoch = stats.dns_epoch();
+    stats.observe_dns_send(send());
+    let mut last_empty = ASK;
+    let mut pending = Vec::new();
+    let mut plain = message(QUERY, false, ASK).observation;
+    plain.remote.set_port(1234);
+    plain.query = None;
+    for tick in 0..=60 {
+        let now = ASK + tick * 100_000_000;
+        plain.at = MonoTime::from_nanos(now);
+        let mut extra = match tick {
+            0 => Some(message(QUERY, false, ASK)),
+            1 => Some(message(&response(), true, now)),
+            _ => None,
+        };
+        let batch = read_batch(
+            &mut pending,
+            Scope::Answers,
+            false,
+            |dns| {
+                if dns {
+                    return extra
+                        .take()
+                        .map(Some)
+                        .ok_or(io::ErrorKind::WouldBlock.into());
+                }
+                Ok(Some(Packet {
+                    observation: plain.clone(),
+                    dns: None,
+                }))
+            },
+            |_| panic!("busy queue must not wait for more packets"),
+        )
+        .unwrap();
+        assert!(!batch.empty);
+        assert_eq!(pending.len(), BATCH - 1);
+        assert!(!batch.dns_gap(&mut last_empty, now, now + 1));
+        let lost = stats.account((Ok(2), Ok(0))).unwrap();
+        assert_eq!(
+            stats.publish(pending.drain(..), lost, Scope::Answers, now),
+            tick == 0
+        );
+    }
+    assert_eq!(stats.dns_epoch(), epoch);
+    assert_eq!(stats.dns_losses(), 0);
+    assert_eq!(losses(&stats), [122, 122, 0, 0, 0]);
+    let rows = finish(&mut stats.state().dns, ASK + 6_000_000_000);
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|r| r.requester == send().requester && !r.ambiguous)
+    );
+    assert_eq!(rows[0].question.as_bytes(), b"example.com");
+    assert!(rows[1].answer.is_some());
+    let lost = stats.account((Ok(7), Ok(3))).unwrap();
+    stats.publish(pending.drain(..), lost, Scope::Answers, ASK + 6_000_000_000);
+    assert_eq!(stats.dns_losses(), 3);
+    assert_ne!(stats.dns_epoch(), epoch);
+    assert_eq!(losses(&stats), [132, 132, 0, 0, 0]);
+}
+
+#[test]
+fn stale_or_backlogged_dns_fails_closed_and_both_stats_reads_are_counted() {
+    let mut pending = Vec::new();
+    let batch = read_batch(
+        &mut pending,
+        Scope::Answers,
+        false,
+        |_| Ok(None),
+        |_| panic!("no wake"),
+    )
+    .unwrap();
+    let mut last = ASK;
+    assert_eq!(pending.len(), BATCH);
+    assert!(batch.dns_gap(&mut last, ASK + 1, ASK + 2));
+    assert_eq!(last, ASK);
+    let mut drained = Batch {
+        empty: true,
+        dns_empty: true,
+        dns_seen: true,
+    };
+    assert!(drained.dns_gap(&mut last, READY, READY + 1));
+    assert_eq!(last, READY);
+    drained.dns_seen = false;
+    assert!(!drained.dns_gap(&mut last, READY * 2, READY * 2 + 1));
+    let stats = Datagrams::with_dns_answers();
+    stats.activate_dns(NETNS);
+    let failed = || Err(io::ErrorKind::InvalidData.into());
+    assert!(stats.account((failed(), Ok(3))).is_err());
+    let final_read = stats.account((failed(), failed()));
+    stats.failed(&mut pending, Failure::Statistics, final_read, FIRST_RETRY);
+    assert_eq!(losses(&stats), [131, 3, 0, 128, 3]);
+    assert!(stats.dns_epoch().is_none());
+    let final_read = stats.account((Ok(4), failed()));
+    stats.failed(&mut pending, Failure::Capture, final_read, MAX_RETRY);
+    assert_eq!(losses(&stats), [135, 7, 0, 128, 4]);
+}
+
+#[test]
+fn idle_burst_tail_joins_the_recheck_or_is_discarded_with_it() {
+    for changed in [false, true] {
+        let stats = Datagrams::default();
+        let mut frame = loopback(&[]);
+        frame[23] = 54;
+        let plain = parse(&frame, &link(packet::IPV4)).unwrap();
+        let mut burst = [Some(plain), None, Some(message(QUERY, false, ASK))].into_iter();
+        let mut pending = Vec::new();
+        let batch = read_batch(
+            &mut pending,
+            Scope::Questions,
+            true,
+            |dns| {
+                assert!(!dns);
+                burst
+                    .next()
+                    .flatten()
+                    .map(Some)
+                    .ok_or(io::ErrorKind::WouldBlock.into())
+            },
+            |left| {
+                assert!(left < INTERVAL);
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(batch.empty);
+        assert_eq!(pending.len(), 2);
+        if changed {
+            stats.failed(&mut pending, Failure::Recheck, Ok(0), FIRST_RETRY);
+            assert_eq!(losses(&stats), [2, 0, 2, 0, 0]);
+            assert!(stats.recent().is_empty());
+            assert_eq!(stats.queries.load(Ordering::Relaxed), 0);
+        } else {
+            assert!(stats.publish(pending.drain(..), 0, Scope::Questions, ASK));
+            assert_eq!(stats.sent.load(Ordering::Relaxed), 2);
+            assert_eq!(stats.queries.load(Ordering::Relaxed), 1);
+            assert_eq!(losses(&stats), [0; 5]);
+        }
+    }
 }
 
 #[test]
