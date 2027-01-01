@@ -17,7 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use syte_common::{
     BootId, ByteSource, Direction, DnsEvidence, Event, EventId, EventKind, EventPayload, MonoTime,
-    NetActor, NetPhase, NetworkFact, PeerSource, ProcessKey, Protocol, SocketKey, WallTime,
+    NetActor, NetPhase, NetworkFact, PeerSource, ProcessKey, Protocol, SocketKey, Traffic,
+    WallTime,
 };
 
 pub use activity::ActivityLog;
@@ -40,9 +41,9 @@ pub struct NetworkLosses {
     pub stale: u64,
     /// State removed before its normal expiry, including duplicate guards.
     pub evicted: u64,
-    /// Saturated destination or service sets; absence no longer proves novelty.
+    /// Saturated destination, service or per-socket caller sets.
     pub saturated: u64,
-    /// Discontinuous counters or unrepresentable sums, never interpreted as a transfer.
+    /// Discontinuous counters, uncovered directions or unrepresentable sums.
     pub accounting: u64,
     /// Findings refused by a per-minute output budget.
     pub refused: u64,
@@ -73,11 +74,54 @@ struct Subject {
 
 type Route = (Subject, bool, SocketAddr);
 
+/// Direction coverage of one tracked TCP lifetime. A socket can count
+/// retransmissions or unread data: never subtract calls from socket bytes.
+#[derive(Default)]
+pub struct TcpMeasurements {
+    baseline: [Option<u64>; 2],
+    measured: [bool; 2],
+}
+
+impl TcpMeasurements {
+    /// Observe an initial counter sample or a completed operation.
+    pub fn observe(&mut self, traffic: Traffic) {
+        let bytes = [traffic.sent, traffic.received];
+        match traffic.source {
+            ByteSource::SocketCounter => self.baseline = bytes,
+            ByteSource::Syscall => {
+                for (seen, n) in self.measured.iter_mut().zip(bytes) {
+                    *seen |= n.is_some_and(|v| v > 0);
+                }
+            }
+        }
+    }
+
+    /// A close shows activity in a direction with no measured calls. Allow
+    /// one sequence byte for FIN. Without a baseline (e.g. accept) only the
+    /// presence of socket activity is known, not a delta or its caller.
+    pub fn uncovered(&self, close: Traffic) -> bool {
+        close.source == ByteSource::SocketCounter
+            && [close.sent, close.received]
+                .into_iter()
+                .enumerate()
+                .any(|(i, end)| {
+                    !self.measured[i]
+                        && match (self.baseline[i], end) {
+                            (Some(start), Some(end)) => end > start.saturating_add(1),
+                            (None, Some(end)) => end > 1,
+                            (_, None) => false,
+                        }
+                })
+    }
+}
+
 #[derive(Default)]
 struct SocketTraffic {
     counters: Counters,
+    coverage: TcpMeasurements,
     operations: bool,
-    terminal_delta: bool,
+    routes: Vec<Route>,
+    ended: bool,
 }
 
 #[derive(Default)]
@@ -454,11 +498,29 @@ impl NetworkDetector {
                         .state
                         .counters
                         .slot(socket, now, HISTORY, &mut self.losses);
-                    if base.terminal_delta {
+                    if base.ended {
                         bump(&mut self.losses.stale);
                         return;
                     }
                     base.operations = true;
+                    base.coverage.observe(traffic);
+                    let Some(scope) = subject else { return };
+                    let route = (scope, false, canonical(peer));
+                    if !base.routes.contains(&route) {
+                        // Bound the reverse links needed to invalidate partial
+                        // baselines even for a heavily shared socket.
+                        if base.routes.len() == 8 {
+                            bump(&mut self.losses.saturated);
+                            *self.state.volumes.slot(
+                                (route, traffic.source, None),
+                                now,
+                                HISTORY,
+                                &mut self.losses,
+                            ) = Volumes::default();
+                            return;
+                        }
+                        base.routes.push(route);
+                    }
                 }
                 let Some(scope) = subject else { return };
                 (scope, [traffic.sent, traffic.received])
@@ -481,16 +543,38 @@ impl NetworkDetector {
                 // A cumulative terminal transition would replay the socket's
                 // operations into the unattributed peer baseline. Standalone
                 // counter samples still have their independent source window.
-                let terminal = matches!(fact.phase, NetPhase::Closed | NetPhase::Failed);
-                if base.operations && terminal {
+                if base.ended {
+                    bump(&mut self.losses.stale);
                     return;
+                }
+                base.ended = matches!(fact.phase, NetPhase::Closed | NetPhase::Failed);
+                if !base.ended {
+                    base.coverage.observe(traffic);
+                } else if base.operations {
+                    let routes = std::mem::take(&mut base.routes);
+                    if fact.phase == NetPhase::Closed && base.coverage.uncovered(traffic) {
+                        bump(&mut self.losses.accounting);
+                        // A shared socket proves neither the missing caller nor
+                        // its bytes. Relearn only the participating routes.
+                        for route in routes {
+                            *self.state.volumes.slot(
+                                (route, ByteSource::Syscall, None),
+                                now,
+                                HISTORY,
+                                &mut self.losses,
+                            ) = Volumes::default();
+                        }
+                    }
+                    return;
+                } else if fact.phase == NetPhase::Closed
+                    && base.coverage.baseline == [None; 2]
+                    && base.coverage.uncovered(traffic)
+                {
+                    bump(&mut self.losses.accounting);
                 }
                 let delta = base
                     .counters
                     .delta(at, &fact.connection, traffic, &mut self.losses);
-                if terminal && delta.iter().flatten().any(|n| *n > 0) {
-                    base.terminal_delta = true;
-                }
                 (
                     Subject {
                         epoch: 0,

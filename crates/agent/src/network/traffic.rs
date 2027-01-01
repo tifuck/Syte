@@ -8,6 +8,7 @@ use syte_common::{
     ByteSource, Connection, List, MonoTime, NETWORK_PAGE_SIZE, NetActor, NetPhase, NetworkGaps,
     NetworkRecord, Protocol, SocketKey, Traffic, TrafficBucket, TrafficTotal,
 };
+use syte_engine::network::TcpMeasurements;
 
 use super::{MEMORY_NS, SECOND, bump};
 
@@ -20,7 +21,10 @@ struct Track {
 }
 
 enum Basis {
-    Operations,
+    Operations {
+        coverage: TcpMeasurements,
+        groups: u64,
+    },
     Counter {
         connection: Connection,
         baseline: Traffic,
@@ -35,7 +39,9 @@ enum Basis {
 pub(super) struct Windows {
     tracked: HashMap<SocketKey, Track>,
     buckets: VecDeque<TrafficBucket>,
-    totals: VecDeque<TrafficTotal>,
+    // One stable bit per complete group, independent of LRU order. A
+    // socket tracks its participants without retaining extra identities.
+    totals: VecDeque<(u64, TrafficTotal)>,
 }
 
 impl Windows {
@@ -53,19 +59,21 @@ impl Windows {
     }
 
     pub(super) fn totals(&self) -> List<TrafficTotal, NETWORK_PAGE_SIZE> {
-        List::from_items(self.totals.iter().rev().cloned())
+        List::from_items(self.totals.iter().rev().map(|(_, t)| t.clone()))
     }
 
     // Update before bucket coalescing: even a bucket we can't display
     // contributes to the running subtotal exactly once. Return any loss.
-    fn accumulate(&mut self, mut total: TrafficTotal) -> bool {
+    fn accumulate(&mut self, socket: SocketKey, mut total: TrafficTotal) -> bool {
         if total.sent.is_none() && total.received.is_none() {
             return false;
         }
         let mut lost = false;
-        if let Some(i) = self.totals.iter().position(|t| t.same_group(&total))
-            && let Some(old) = self.totals.remove(i)
+        let bit;
+        if let Some(i) = self.totals.iter().position(|(_, t)| t.same_group(&total))
+            && let Some((existing, old)) = self.totals.remove(i)
         {
+            bit = existing;
             total.last = old.last.max(total.last);
             let mut add = |a, b| match (a, b) {
                 (Some(x), Some(y)) => Some(u64::checked_add(x, y).unwrap_or_else(|| {
@@ -83,8 +91,20 @@ impl Windows {
             self.totals.pop_front();
             total.incomplete = true;
             lost = true;
+            // Never reuse an evicted bit. New rows at capacity are already incomplete.
+            bit = 0;
+        } else {
+            const { assert!(NETWORK_PAGE_SIZE <= 64) };
+            bit = 1 << self.totals.len();
         }
-        self.totals.push_back(total);
+        if let Some(Track {
+            basis: Basis::Operations { groups, .. },
+            ..
+        }) = self.tracked.get_mut(&socket)
+        {
+            *groups |= bit;
+        }
+        self.totals.push_back((bit, total));
         lost
     }
 
@@ -126,8 +146,8 @@ impl Windows {
             matches!(prev.basis, Basis::Final)
                 || prev.at > f.at
                 || (prev.at == f.at
-                    && (!matches!(prev.basis, Basis::Operations)
-                        || t.source != ByteSource::Syscall))
+                    && (!matches!(prev.basis, Basis::Operations { .. })
+                        || (t.source != ByteSource::Syscall && !terminal)))
         }) {
             bump(&mut gaps.traffic);
             return;
@@ -164,6 +184,23 @@ impl Windows {
                         if !terminal {
                             self.tracked.insert(socket, prev);
                             bump(&mut gaps.traffic);
+                        } else if f.phase == NetPhase::Closed
+                            && let Basis::Operations { coverage, groups } = prev.basis
+                            && coverage.uncovered(t)
+                        {
+                            bump(&mut gaps.traffic);
+                            for (bit, total) in &mut self.totals {
+                                if *bit & groups != 0 {
+                                    total.incomplete = true;
+                                }
+                            }
+                            self.tracked.insert(
+                                socket,
+                                Track {
+                                    at: f.at,
+                                    basis: Basis::Final,
+                                },
+                            );
                         }
                         return;
                     };
@@ -184,15 +221,9 @@ impl Windows {
                         bucket.start = prev.at;
                         bucket.traffic = delta;
                     }
-                } else if f.phase == NetPhase::Closed
-                    && f.started.is_none()
-                    && [t.sent, t.received, t.sent_packets, t.received_packets]
-                        .into_iter()
-                        .flatten()
-                        .any(|n| n != 0)
-                {
-                    // An unlinked final count cannot establish a delta. A first
-                    // sample or a failed connection is not itself a loss.
+                } else if f.phase == NetPhase::Closed && TcpMeasurements::default().uncovered(t) {
+                    // Even an observed accept with a start time supplies no
+                    // counter baseline. Report the gap, not a made-up delta.
                     bump(&mut gaps.traffic);
                 }
                 if !terminal {
@@ -227,11 +258,25 @@ impl Windows {
                 }
             }
             ByteSource::Syscall => {
+                let (mut coverage, groups) = match previous.map(|p| p.basis) {
+                    Some(Basis::Operations { coverage, groups }) => (coverage, groups),
+                    Some(Basis::Counter {
+                        connection,
+                        baseline,
+                        ..
+                    }) if connection == f.connection => {
+                        let mut coverage = TcpMeasurements::default();
+                        coverage.observe(baseline);
+                        (coverage, 0)
+                    }
+                    _ => (TcpMeasurements::default(), 0),
+                };
+                coverage.observe(t);
                 self.tracked.insert(
                     socket,
                     Track {
                         at: f.at,
-                        basis: Basis::Operations,
+                        basis: Basis::Operations { coverage, groups },
                     },
                 );
                 let base = f.at.as_nanos() / SECOND * SECOND;
@@ -247,18 +292,21 @@ impl Windows {
             bump(&mut gaps.traffic);
             return;
         }
-        let lost = self.accumulate(TrafficTotal {
-            since,
-            last: f.at,
-            netns: socket.netns,
-            protocol: f.connection.protocol.clone(),
-            source: t.source,
-            process: bucket.process,
-            executable: bucket.executable,
-            sent: bucket.traffic.sent,
-            received: bucket.traffic.received,
-            incomplete: false,
-        });
+        let lost = self.accumulate(
+            socket,
+            TrafficTotal {
+                since,
+                last: f.at,
+                netns: socket.netns,
+                protocol: f.connection.protocol.clone(),
+                source: t.source,
+                process: bucket.process,
+                executable: bucket.executable,
+                sent: bucket.traffic.sent,
+                received: bucket.traffic.received,
+                incomplete: false,
+            },
+        );
         if lost {
             bump(&mut gaps.traffic);
         }

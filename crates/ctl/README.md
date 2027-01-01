@@ -283,8 +283,15 @@ syte-ctl network --before 35 --json
   (`up_bytes` and `down_bytes`) can be missing independently. `syscall`
   bytes without a verified caller and TCP `socket_counter` deltas stay
   **unassigned**, separate from each other and from callers. Never add
-  sources, buckets or pages. `incomplete=true` flags possible earlier
-  eviction or a saturated sum. Check coverage and gaps even without that flag.
+  sources, buckets or pages. Sampled syscall bytes are **lower bounds** on
+  bytes accepted or copied by successful calls. `incomplete=true` flags
+  possible earlier eviction, a saturated sum or a TCP close showing activity
+  in a direction without a measured call. That gap affects participating
+  groups, not necessarily any specific caller. Without a baseline (as on
+  accept), socket activity alone can flag `gaps.traffic` but supplies no
+  delta. One sequence byte can be FIN. Retransmissions, unread data and
+  unobserved paths make the counts incomparable: a sampled direction can
+  still miss calls. Check coverage and gaps even without that flag.
 - `activity` lists informational patterns of the audit detector, newest first
   and independent of the cursor: current run only, in memory up to 30
   minutes, at most 64 rows. These are never alerts, stored or a threat
