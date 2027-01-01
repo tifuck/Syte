@@ -168,6 +168,7 @@ impl Network {
             next_before: None,
             records: List::new(),
             traffic: List::new(),
+            totals: None,
             dns: List::new(),
             context: None,
             activity: None,

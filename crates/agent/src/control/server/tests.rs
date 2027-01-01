@@ -1383,6 +1383,7 @@ fn network_list_default_off_is_an_empty_policy_page_not_a_failed_worker() {
         assert!(page.valid_for(&params));
         assert_eq!(page.boot_id, fx.status.boot_id);
         assert!(!page.coverage.enabled && !page.coverage.paused);
+        assert!(page.totals.is_none());
         assert!(page.records.items().is_empty() && page.next_before.is_none());
         assert_eq!(
             page.gaps,
