@@ -706,14 +706,10 @@ impl Reloader<'_> {
         let narrowed = Cell::new(false);
         let load_rules = |config: &Config, running: &rules::Rules| {
             if let (Some(feed), Some(file)) = (feed, &file) {
-                let auth = self.auth.as_ref().is_some_and(|gate| gate.narrow(file));
-                let other = feed.narrow(file);
-                if auth && !other {
-                    // Clear detector citations even on an auth-only opt-out
-                    // followed by a refused rule pack.
-                    feed.reload(file, false);
+                if let Some(auth) = &self.auth {
+                    auth.narrow(file);
                 }
-                if auth || other {
+                if feed.narrow(file) {
                     narrowed.set(true);
                     log::info!("network collection narrowed; opting in again needs a restart");
                 }
@@ -912,10 +908,10 @@ fn run_pipeline(
     if real && let Some(auth) = &reloader.auth {
         if monitor_host
             && detector
-            && feed.is_some()
+            && let Some(health) = feed.as_ref().and_then(|f| f.network().auth_health())
             && let Some(exec) = &exec
         {
-            sensors.push(auth.sensor(Arc::clone(exec)));
+            sensors.push(auth.sensor(Arc::clone(exec), health));
             consumer = auth.guard(consumer);
         } else {
             log::error!(

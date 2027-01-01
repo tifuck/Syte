@@ -3,7 +3,7 @@
 //! attached hook or an empty loss count is not proof of completeness.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use syte_common::{
     BootId, Counter, CoverageCheck, Ident, List, NetPhase, NetworkCoverage, NetworkGaps,
@@ -12,7 +12,7 @@ use syte_common::{
 use syte_sensor_linux::exec::ExecCounters;
 use syte_sensor_linux::exec::sensor::{tcp::TcpStatus, udp};
 
-use super::{Hooks, Input, LIVE_NS, Network, Scope, health_clock, lock};
+use super::{Hooks, Input, LIVE_NS, Network, Requested, Scope, health_clock, lock};
 use crate::pipeline::CounterSource;
 
 /// Dates of admissions and successful retained reads, by source.
@@ -64,11 +64,76 @@ const LOSS: (&str, &str) = ("degraded", "loss_since_start");
 const ATTACHED: (&str, &str) = ("live", "attached");
 const PARTIAL: (&str, &str) = ("degraded", "partial_hooks");
 
+/// No reporter metadata or cumulative counter. Only a successful queue
+/// admission can supply an age, and only within the current policy window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AuthStatus {
+    #[default]
+    Missing,
+    Waiting,
+    Unstructured,
+    QueueFull,
+    Stopped,
+    Admitted(u64),
+}
+
+#[derive(Default)]
+pub(crate) struct AuthHealth(Mutex<AuthStatus>);
+
+impl AuthHealth {
+    pub(crate) fn set(&self, state: AuthStatus) {
+        *lock(&self.0) = state;
+    }
+
+    pub(crate) fn status(&self, since: u64) -> AuthStatus {
+        match *lock(&self.0) {
+            AuthStatus::Admitted(at) if at == 0 || at < since => AuthStatus::Waiting,
+            other => other,
+        }
+    }
+}
+
+fn auth_check(
+    requested: bool,
+    status: Option<AuthStatus>,
+    paused: bool,
+    no_detector: bool,
+    now: u64,
+) -> Option<CoverageCheck> {
+    let mut age = None;
+    let (state, reason) = match status {
+        None if requested => ("restart_required", "still_off"),
+        None => ("off", "disabled"),
+        Some(_) if paused => ("paused", "collection_paused"),
+        Some(_) if no_detector => ("unavailable", "no_detector"),
+        Some(AuthStatus::Missing) => ("unavailable", "sensor_unavailable"),
+        Some(AuthStatus::Stopped) => ("unavailable", "auth_source_unavailable"),
+        Some(AuthStatus::Unstructured) => ("unavailable", "structured_auth_unavailable"),
+        Some(AuthStatus::QueueFull) => ("degraded", "queue_full"),
+        Some(AuthStatus::Waiting) => ("unknown", "awaiting_verified_auth"),
+        Some(AuthStatus::Admitted(at)) => match now.checked_sub(at) {
+            Some(delta) if delta < LIVE_NS => {
+                age = u32::try_from(delta / super::SECOND).ok();
+                ("live", "verified_auth_admitted")
+            }
+            _ => ("unknown", "no_recent_auth"),
+        },
+    };
+    Some(CoverageCheck {
+        name: Ident::new("network_auth").ok()?,
+        state: Ident::new(state).ok()?,
+        reason: Ident::new(reason).ok()?,
+        required: false,
+        last_success_age_s: age,
+    })
+}
+
 /// Refine the policy rows with source evidence. Policy wins where it already
 /// decides the state (off or paused), and other rows are kept as they are.
 pub(super) fn overlay(
     page: &NetworkCoverage,
-    requested: &NetworkCoverage,
+    policy: &Requested,
+    auth: Option<AuthStatus>,
     health: &[Health],
     seen: &[u64; Source::COUNT],
     now: u64,
@@ -85,6 +150,7 @@ pub(super) fn overlay(
             }),
         })
     };
+    let requested = &policy.coverage;
     let wanted = |name: &str| match name {
         "network_monitor" => requested.enabled,
         "udp_monitor" => requested.udp,
@@ -121,6 +187,10 @@ pub(super) fn overlay(
             }
         }
     }
+    let no_detector = rows
+        .iter()
+        .any(|c| c.name.as_str() == "network_detection" && c.state.as_str() == "unavailable");
+    rows.extend(auth_check(policy.auth, auth, page.paused, no_detector, now));
     List::from_items(rows)
 }
 
@@ -150,13 +220,14 @@ impl Network {
     pub(crate) fn disabled_page(
         boot_id: BootId,
         params: NetworkParams,
-        requested: &NetworkCoverage,
+        requested: &Requested,
     ) -> Option<NetworkPage> {
         let (at, wall) = health_clock();
-        let mut coverage = Scope::new(NetworkCoverage::default(), at).coverage(&Hooks::default());
+        let mut coverage = Scope::new(Requested::default(), at).coverage(&Hooks::default());
         coverage.checks = overlay(
             &coverage,
             requested,
+            None,
             &[],
             &[0; Source::COUNT],
             at.as_nanos(),
@@ -213,20 +284,28 @@ impl Network {
             self.consumers(&scope, &mut health, now, store_loss);
         }
         let seen = lock(&self.0.inbox).seen;
-        overlay(&coverage, &scope.requested, &health, &seen, now)
-            .items()
-            .iter()
-            .filter(|c| {
-                matches!(
-                    c.name.as_str(),
-                    "network_monitor"
-                        | "network_detection"
-                        | "network_indicators"
-                        | "network_history"
-                )
-            })
-            .cloned()
-            .collect()
+        overlay(
+            &coverage,
+            &scope.requested,
+            scope.auth_status(),
+            &health,
+            &seen,
+            now,
+        )
+        .items()
+        .iter()
+        .filter(|c| {
+            matches!(
+                c.name.as_str(),
+                "network_monitor"
+                    | "network_detection"
+                    | "network_indicators"
+                    | "network_auth"
+                    | "network_history"
+            )
+        })
+        .cloned()
+        .collect()
     }
 
     fn consumers(
@@ -569,7 +648,7 @@ mod tests {
     use crate::network::Retained;
     use syte_common::Config;
 
-    const ALL: &str = "[agent]\nnetwork_monitor = true\nnetwork_detection = true\nnetwork_accounting = true\nudp_monitor = true\ndns_queries = true\n[store]\nnetwork_history_ms = 60000";
+    const ALL: &str = "[agent]\nnetwork_monitor = true\nnetwork_detection = true\nnetwork_auth = true\nnetwork_accounting = true\nudp_monitor = true\ndns_queries = true\n[store]\nnetwork_history_ms = 60000";
     const BOOT: BootId = BootId::from_bytes([9; 16]);
 
     #[test]
@@ -607,7 +686,7 @@ mod tests {
 
     #[test]
     fn requested_only_has_no_active_policy_or_measured_gaps() {
-        let requested = NetworkCoverage::from(&Config::from_toml_str(ALL).unwrap());
+        let requested = Requested::from(&Config::from_toml_str(ALL).unwrap());
         let page = Network::disabled_page(BOOT, NetworkParams::default(), &requested).unwrap();
         assert!(
             !page.coverage.enabled && !page.coverage.detection && page.coverage.history_ms == 0
@@ -620,6 +699,80 @@ mod tests {
                 .iter()
                 .all(|c| c.state.as_str() == "restart_required")
         );
+    }
+
+    #[test]
+    fn auth_age_requires_recent_admission_and_uninterrupted_consent() {
+        let config = Config::from_toml_str(ALL).unwrap();
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let hooks = Hooks {
+            detection: Some(tx),
+            ..Default::default()
+        };
+        let net = Network::new(BOOT, &config, hooks, health_clock().0);
+        let health = net.auth_health().unwrap();
+        let check = |state: &str, reason: &str| {
+            let (page, permit) = net.snapshot(Default::default(), None).unwrap();
+            let rows = &page.coverage.checks;
+            assert!(page.valid() && !rows.is_truncated());
+            let mut auth = rows
+                .items()
+                .iter()
+                .filter(|r| r.name.as_str() == "network_auth");
+            let row = auth.next().unwrap();
+            assert!(auth.next().is_none() && !row.required);
+            assert_eq!((row.state.as_str(), row.reason.as_str()), (state, reason));
+            assert_eq!(row.last_success_age_s.is_some(), state == "live");
+            assert!(
+                net.output_checks()
+                    .iter()
+                    .any(|c| c.name == row.name && c.state == row.state)
+            );
+            permit
+        };
+        check("unavailable", "sensor_unavailable");
+        health.set(AuthStatus::Waiting);
+        let waiting = check("unknown", "awaiting_verified_auth");
+        health.set(AuthStatus::Unstructured);
+        assert!(waiting.while_current(|| ()).is_none());
+        check("unavailable", "structured_auth_unavailable");
+        health.set(AuthStatus::QueueFull);
+        check("degraded", "queue_full");
+        let at = health_clock().0.as_nanos();
+        health.set(AuthStatus::Admitted(at));
+        let permit = check("live", "verified_auth_admitted");
+        assert_eq!(permit.expires, at + LIVE_NS);
+        assert!(permit.while_current(|| ()).is_some());
+        for now in [at - 1, at + LIVE_NS] {
+            let row = auth_check(true, Some(AuthStatus::Admitted(at)), false, false, now).unwrap();
+            assert_eq!(row.state.as_str(), "unknown");
+            assert_eq!(row.last_success_age_s, None);
+        }
+        assert_eq!(health.status(at + 1), AuthStatus::Waiting);
+        health.set(AuthStatus::Stopped);
+        assert!(permit.while_current(|| ()).is_none());
+        check("unavailable", "auth_source_unavailable");
+        assert!(net.pause(true));
+        check("paused", "collection_paused");
+        assert!(net.pause(false));
+        health.set(AuthStatus::Admitted(health_clock().0.as_nanos()));
+        let permit = check("live", "verified_auth_admitted");
+        let off =
+            Config::from_toml_str(&ALL.replace("network_auth = true", "network_auth = false"))
+                .unwrap();
+        let generation = net.generation();
+        assert!(net.narrows(&off) && net.restrict(&off));
+        assert_eq!(
+            net.generation(),
+            generation,
+            "unrelated socket evidence stays valid"
+        );
+        assert!(permit.while_current(|| ()).is_none());
+        assert!(net.auth_health().is_none());
+        health.set(AuthStatus::Admitted(health_clock().0.as_nanos()));
+        check("off", "disabled");
+        assert!(!net.restrict(&config));
+        check("restart_required", "still_off");
     }
 
     #[test]
@@ -702,7 +855,8 @@ mod tests {
             .collect();
         assert_eq!(names.len(), memory.coverage.checks.items().len());
         assert!(
-            names.len() <= 16
+            names.len() < 16 // room for a separate failed-purge check
+                && names.contains("network_auth")
                 && names.contains("network_indicators")
                 && names.contains("dns_requester")
         );

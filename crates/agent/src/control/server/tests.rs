@@ -1424,7 +1424,7 @@ fn network_list_off_at_startup_reports_only_accepted_opt_ins_until_restart() {
     let fx = Fixture::new();
     let state = &fx.status.config;
     let candidate = Config::from_toml_str(
-        "[agent]\nnetwork_monitor = true\nnetwork_detection = true\nnetwork_accounting = true\n[store]\nnetwork_history_ms = 60000",
+        "[agent]\nnetwork_monitor = true\nnetwork_detection = true\nnetwork_auth = true\nnetwork_accounting = true\n[store]\nnetwork_history_ms = 60000",
     ).unwrap();
     let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
     let mut read = || {
@@ -1454,6 +1454,12 @@ fn network_list_off_at_startup_reports_only_accepted_opt_ins_until_restart() {
         )
     };
     let initial = read();
+    let auth = check(initial.items(), "network_auth");
+    assert_eq!(
+        (auth.state.as_str(), auth.reason.as_str()),
+        ("off", "disabled")
+    );
+    assert_eq!(auth.last_success_age_s, None);
     assert!(matches!(
         publish(candidate, Origin::File),
         Outcome::Reloaded { .. }
@@ -1463,6 +1469,7 @@ fn network_list_off_at_startup_reports_only_accepted_opt_ins_until_restart() {
         "network_monitor",
         "network_detection",
         "network_indicators",
+        "network_auth",
         "network_accounting",
         "network_history",
     ] {
@@ -1487,7 +1494,7 @@ fn network_list_off_at_startup_reports_only_accepted_opt_ins_until_restart() {
 #[test]
 fn network_list_missing_outputs_and_pending_opt_ins_are_not_active() {
     let config = syte_common::Config::from_toml_str(
-        "agent.network_monitor = true\nagent.network_detection = true\nstore.network_history_ms = 60000",
+        "agent.network_monitor = true\nagent.network_detection = true\nagent.network_auth = true\nstore.network_history_ms = 60000",
     ).unwrap();
     let mut fx = Fixture::new();
     let (net, worker) = Network::start(fx.status.boot_id, &config, Default::default()).unwrap();
@@ -1508,6 +1515,7 @@ fn network_list_missing_outputs_and_pending_opt_ins_are_not_active() {
     for (name, reason) in [
         ("network_detection", "no_detector"),
         ("network_indicators", "no_detector"),
+        ("network_auth", "no_detector"),
         ("network_history", "store_incomplete"),
     ] {
         let row = check(missing.coverage.checks.items(), name);
@@ -1526,6 +1534,7 @@ fn network_list_missing_outputs_and_pending_opt_ins_are_not_active() {
         "network_monitor",
         "network_detection",
         "network_indicators",
+        "network_auth",
         "network_history",
     ] {
         let row = check(again.coverage.checks.items(), name);
