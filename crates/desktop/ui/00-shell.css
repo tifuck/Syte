@@ -306,12 +306,11 @@ dialog::backdrop { background: rgb(6 8 11 / 72%); }
 .shell-probe small { flex-basis: 100%; unicode-bidi: isolate; }
 .shell-details { border-top: 1px solid var(--line); }
 .shell-details summary { min-height: var(--row); font-weight: 500; }
-.shell-results { display: grid; gap: 1px; grid-template-columns: minmax(0, 1fr); }
+.shell-results { display: grid; grid-auto-rows: max-content; gap: 1px; grid-template-columns: minmax(0, 1fr); }
 .shell-results .icon { color: var(--accent); }
 .shell-results button { display: flex; gap: 10px; align-items: center; text-align: left; border-color: transparent; background: transparent; padding: 6px 8px; }
 .shell-results button:hover:not(:disabled) { background: var(--raise); }
-.shell-results button span { flex: 1; }
-.shell-results button small { display: block; }
+.shell-results button span { flex: 1; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 12px; }
 #commands { width: 100%; background: var(--bg); margin-bottom: 6px; }
 #commands + small { font-size: 13px; }
 #overlay-body:has(#commands) { overflow: hidden; grid-auto-rows: minmax(0, 1fr); }

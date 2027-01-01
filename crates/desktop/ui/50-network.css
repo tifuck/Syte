@@ -109,7 +109,7 @@
 .obs-view .obs-detail footer { padding: 8px 14px; border-top: 1px solid var(--line2); }
 .obs-view .obs-facts { container-type: inline-size; flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 8px 14px 14px; scroll-padding: 14px; }
 .obs-view .obs-facts:focus-visible, .obs-view .obs-notes:focus-visible { outline-offset: -3px; }
-.obs-view .obs-facts h2 { padding-top: 2px; font-size: 16px; }
+.obs-view .obs-facts h2 { display: flow-root; padding-top: 2px; font-size: 16px; }
 .obs-view .obs-facts > .tile { float: left; width: 26px; height: 26px; margin-right: 10px; }
 .obs-view .obs-facts h2 + p { clear: left; font-size: 13px; }
 .obs-view .obs-facts dl { display: grid; grid-template-columns: 30% minmax(0, 1fr); gap: 6px 12px; margin-top: 12px; font-size: 13px; }

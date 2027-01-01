@@ -162,7 +162,7 @@
 .processes-route .proc-detail:focus-visible { outline-offset: -4px; }
 .processes-route .proc-detail header, .processes-route .proc-detail section { padding: 10px 14px; }
 .processes-route .proc-detail > :not(header) { border-top: 1px solid var(--line2); }
-.processes-route .proc-detail h2 { padding-top: 2px; font-size: 16px; }
+.processes-route .proc-detail h2 { display: flow-root; padding-top: 2px; font-size: 16px; }
 .processes-route .proc-detail header .tile { float: left; width: 26px; height: 26px; margin-right: 10px; }
 .processes-route .proc-detail header h2 + p { clear: left; padding-top: 6px; }
 .processes-route .proc-detail header p { font-size: 13px; }
