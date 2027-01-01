@@ -312,9 +312,9 @@ impl NetworkDetector {
 
     fn subject(&mut self, at: u64, evidence: &mut NetworkEvidence) -> Option<Subject> {
         let actor = self.actor(evidence.process?, false)?;
-        let after_exit = actor
-            .exit_at
-            .is_some_and(|end| evidence.at.as_nanos() >= end);
+        // A socket can outlive its originator. Check both image bounds at
+        // the linked operation, not the later socket transition.
+        let after_exit = actor.exit_at.is_some_and(|end| at >= end);
         if after_exit || actor.exec_at >= at {
             if after_exit {
                 // Preserve an independent indicator match, not the conflicting attribution.

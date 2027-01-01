@@ -403,6 +403,37 @@ mod lifetime {
     }
 
     #[test]
+    fn post_exit_outcomes_need_a_verified_pre_exit_origin() {
+        let mut d = NetworkDetector::new(BOOT);
+        d.observe_event(&exec(1));
+        d.observe_event(&exit(7));
+        let failed = |t, started| NetworkFact {
+            actor: NetActor::Originator,
+            started,
+            errno: Some(111),
+            ..fact(t, NetPhase::Failed)
+        };
+        for t in 2..6 {
+            assert!(d.observe(&failed(t + 6, Some(at(t)))).is_empty());
+        }
+        let found = d.observe(&failed(12, Some(at(6))));
+        assert_eq!(d.losses(), NetworkLosses::default());
+        assert_eq!(rules(&found), ["network:failures"]);
+        let ev = found[0].evidence();
+        assert_eq!(ev.at, at(12));
+        assert_eq!((ev.actor, ev.process), (NetActor::Originator, Some(KEY)));
+        assert!(ev.citations.is_empty());
+
+        for (t, start) in [(13, None), (14, Some(at(7))), (15, Some(at(8)))] {
+            assert!(d.observe(&failed(t, start)).is_empty());
+        }
+        let mut caller = transfer(16, ByteSource::Syscall, Some(1), None);
+        caller.started = Some(at(6));
+        assert!(d.observe(&caller).is_empty());
+        assert_eq!(d.losses().stale, 4);
+    }
+
+    #[test]
     fn exit_is_exclusive_even_after_another_exec_for_the_dead_key() {
         let mut d = NetworkDetector::new(BOOT);
         d.observe_event(&exec(1));
