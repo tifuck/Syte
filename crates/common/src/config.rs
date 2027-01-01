@@ -756,6 +756,11 @@ impl Config {
                 needs_monitor,
             ),
             (
+                agent.network_auth && !agent.network_detection,
+                "agent.network_auth",
+                "requires agent.network_detection = true",
+            ),
+            (
                 config.store.network_history_ms.get() != 0 && !agent.network_monitor,
                 "store.network_history_ms",
                 needs_monitor,
@@ -1120,6 +1125,8 @@ pub struct AgentConfig {
     pub network_accounting: bool,
     /// Audit live network evidence (P3.5.5). Requires `network_monitor`. Default false.
     pub network_detection: bool,
+    /// Correlate local authentication outcomes. Requires `network_detection`. Default false.
+    pub network_auth: bool,
     /// Audit downloaded files. Default false.
     pub scan_downloads: bool,
     /// Audit changes to user persistence locations. Default false.
@@ -1136,6 +1143,7 @@ impl Default for AgentConfig {
             network_monitor: false,
             network_accounting: false,
             network_detection: false,
+            network_auth: false,
             scan_downloads: false,
             watch_user_persistence: false,
         }
@@ -1544,6 +1552,11 @@ pub const RELOAD: &[KeyReload] = &[
         reason: "live network detection starts with the network worker",
     },
     KeyReload {
+        key: "agent.network_auth",
+        reload: Reload::Restart,
+        reason: "authentication correlation starts with the network worker",
+    },
+    KeyReload {
         key: "agent.scan_downloads",
         reload: Reload::Restart,
         reason: "download monitoring starts with the agent",
@@ -1719,6 +1732,7 @@ impl Config {
                 "agent.network_detection",
                 agent.network_detection.to_string(),
             ),
+            ("agent.network_auth", agent.network_auth.to_string()),
             ("agent.scan_downloads", agent.scan_downloads.to_string()),
             (
                 "agent.watch_user_persistence",
@@ -1936,6 +1950,7 @@ dns_queries = true
 network_monitor = true
 network_accounting = true
 network_detection = true
+network_auth = true
 scan_downloads = true
 watch_user_persistence = true
 
@@ -2024,6 +2039,24 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
     }
 
     #[test]
+    fn network_auth_requires_separate_consent_and_detection() {
+        check_err(
+            "[agent]\nnetwork_monitor = true\nnetwork_auth = true",
+            Some("agent.network_auth"),
+            3,
+            "requires agent.network_detection",
+        );
+        let base = "[agent]\nnetwork_monitor = true\nnetwork_detection = true";
+        assert!(!parse_ok(base).agent().network_auth);
+        parse_err(&format!("{base}\nnetwork_auth = 'true'"));
+        assert!(
+            parse_ok(&format!("{base}\nnetwork_auth = true"))
+                .agent()
+                .network_auth
+        );
+    }
+
+    #[test]
     fn network_history_uses_bounded_toml_integers() {
         let text = |value: &str| {
             format!("[store]\nnetwork_history_ms = {value}\n[agent]\nnetwork_monitor = true")
@@ -2064,6 +2097,9 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
             "network_accounting" | "network_detection" => {
                 "[agent]\nnetwork_monitor = true\n".to_owned()
             }
+            "network_auth" => {
+                "[agent]\nnetwork_monitor = true\nnetwork_detection = true\n".to_owned()
+            }
             "network_history_ms" => "[agent]\nnetwork_monitor = true\n[store]\n".to_owned(),
             _ => format!("[{section}]\n"),
         };
@@ -2078,6 +2114,7 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
         assert_eq!(agent.log_level, LogLevel::Debug);
         assert!(agent.udp_monitor && agent.dns_queries);
         assert!(agent.network_monitor && agent.network_accounting && agent.network_detection);
+        assert!(agent.network_auth);
         assert!(agent.scan_downloads && agent.watch_user_persistence);
         let store = config.store();
         assert_eq!(store.retention_ms.get(), 86_400_000);
@@ -2596,6 +2633,7 @@ public_keys = ["RWRURVNUT05MWQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB", "RWRU
         assert_eq!(agent.log_level, LogLevel::Info);
         assert!(!agent.udp_monitor && !agent.dns_queries);
         assert!(!agent.network_monitor && !agent.network_accounting && !agent.network_detection);
+        assert!(!agent.network_auth);
         assert!(!agent.scan_downloads && !agent.watch_user_persistence);
         let store = config.store();
         assert_eq!(store.retention_ms.get(), 90 * 86_400_000);

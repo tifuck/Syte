@@ -940,6 +940,15 @@ cp "$stage/$config" "$work/with-updates"
 		[ "$installed" = "0.0.$patch" ]
 		cmp "$work/expected-config" "$stage/$config"
 	done
+	for auth in true false; do
+		printf '%s\n' '[agent]' "network_auth = $auth" 'network_detection = true' \
+			'network_monitor = true' > "$stage/$config"
+		cp "$stage/$config" "$work/expected-config"
+		patch=$((patch + 1))
+		manifest "0.0.$patch"
+		apply
+		cmp "$work/expected-config" "$stage/$config"
+	done
 )
 manifest 0.0.1
 printf '[updates]\npublic_keys = [\n]\n[response] # local\n\tmode=\t"audit"  # keep\n' > "$stage/$config"
@@ -976,6 +985,11 @@ for invalid in 'scan_downloads = "true"' 'scan_downloads = 1' '"udp_monitor" = t
 done
 bad_config '[agent]' 'network_accounting = true'
 bad_config '[agent]' 'network_detection = true' 'network_monitor = false # true'
+bad_config '[agent]' 'network_monitor = true' 'network_auth = true'
+bad_config '[agent]' 'network_monitor = true' 'network_detection = false # true' 'network_auth = true'
+bad_config '[agent]' 'network_monitor = true' 'network_detection = true' 'network_auth = "true"'
+bad_config '[agent]' 'network_auth = false' 'network_auth = false'
+bad_config '[updates]' 'network_auth = true'
 bad_config '[store]' 'network_history_ms = 1'
 bad_config '[agent]' 'network_monitor = false' '[store]' 'network_history_ms = 0b1'
 bad_config '[agent]' 'network_monitor = true' 'network_monitor = false'

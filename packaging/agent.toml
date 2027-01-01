@@ -35,7 +35,7 @@
 # can see peers, times and available process identities. Missing outcomes
 # and owners stay unknown. No payload storage. Restart to opt in. While it
 # runs, a reload opts out at once: of this key, udp_monitor, dns_queries,
-# the two network_ keys below and a shorter store.network_history_ms.
+# the three network_ keys below and a shorter store.network_history_ms.
 #network_monitor = false
 # Measure socket traffic by peer and, when verified, application. Counts
 # can reveal usage patterns and are not wire totals. Requires
@@ -46,6 +46,12 @@
 # UDP or DNS. Requires network_monitor = true. Restart to opt in, reload
 # to opt out.
 #network_detection = false
+# Correlate structured local journal audit outcomes with the same verified
+# reporting process, not a user or session. Only selected live PAM reports;
+# needs systemd audit fields and network_detection = true. Service, time,
+# outcome and process key may appear in events and retained alerts. No
+# account names or messages. Restart to opt in, reload to opt out.
+#network_auth = false
 # Read eligible files directly in watched Downloads directories after a
 # write closes or a file moves in. Contents may be private. Restart.
 #scan_downloads = false
