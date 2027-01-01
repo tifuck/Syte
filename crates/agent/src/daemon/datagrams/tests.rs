@@ -1,6 +1,9 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use syte_common::{MonoTime, NameText, ProcessKey};
+use syte_common::{
+    ByteSource, Connection, Direction, MonoTime, NameText, NetActor, NetPhase, NetworkFact,
+    PeerSource, ProcessKey, Protocol, SocketKey, Traffic,
+};
 
 use super::dns::{DnsEvidence, DnsSend, Tracker};
 
@@ -497,6 +500,7 @@ fn send() -> DnsSend {
         remote: observed.remote,
         bytes: u64::from(observed.bytes),
         requester: Some(ProcessKey::new(15, 1)),
+        message_peer: true,
     }
 }
 
@@ -940,6 +944,268 @@ fn simultaneous_a_aaaa_need_two_proven_sends_from_one_socket_and_process() {
         rows.iter()
             .all(|r| r.requester.is_none() && r.lifetime.is_none())
     );
+}
+
+fn receipt(s: DnsSend) -> NetworkFact {
+    NetworkFact {
+        at: MonoTime::from_nanos(REPLY + 1),
+        wall: crate::alerts::health_clock().1,
+        phase: NetPhase::UdpReceive,
+        socket: Some(SocketKey {
+            netns: s.netns,
+            lifetime: s.lifetime,
+        }),
+        connection: Connection {
+            protocol: Protocol::Udp,
+            direction: Some(Direction::Inbound),
+            local: Some(s.local),
+            remote: Some(s.remote),
+        },
+        peer_source: Some(PeerSource::Message),
+        process: s.requester,
+        actor: NetActor::Caller,
+        cgroup: None,
+        ifindex: None,
+        started: None,
+        errno: None,
+        traffic: Some(Traffic {
+            source: ByteSource::Syscall,
+            sent: None,
+            received: Some(response().len() as u64),
+            sent_packets: None,
+            received_packets: None,
+        }),
+    }
+}
+
+#[test]
+fn send_return_after_packet_needs_a_drained_window_and_an_independent_receive() {
+    let addr = link(packet::IPV4);
+    let loop_packet = |data: &[u8], at| {
+        packet::parse(
+            data,
+            &addr,
+            &locals(),
+            Scope::Answers,
+            MonoTime::from_nanos(at),
+        )
+        .unwrap()
+    };
+    let mut reply = loopback_to(&response(), 1);
+    reply[20..24].copy_from_slice(&[0, 53, 0x12, 0x34]);
+    for (q, a) in [
+        (
+            loop_packet(&loopback_to(QUERY, 1), ASK),
+            loop_packet(&reply, REPLY),
+        ),
+        (
+            message(QUERY, false, ASK),
+            message(&response(), true, REPLY),
+        ),
+    ] {
+        let s = DnsSend {
+            at: MonoTime::from_nanos(ASK + 1),
+            local: q.observation.local,
+            remote: q.observation.remote,
+            ..send()
+        };
+        for before in [true, false] {
+            let mut t = tracker();
+            if before {
+                t.send(s);
+                t.receive(&receipt(s));
+            }
+            feed(&mut t, q.clone());
+            feed(&mut t, a.clone());
+            t.checked(READY);
+            let deadline = ASK + dns::SEND_SKEW;
+            assert!(
+                t.drain(READY, Some(MonoTime::from_nanos(deadline - 1)))
+                    .is_empty()
+            );
+            if !before {
+                let mut read = receipt(s);
+                read.at = MonoTime::from_nanos(REPLY - 1);
+                t.receive(&read);
+                t.send(s);
+            }
+            let rows = t.drain(READY, Some(MonoTime::from_nanos(deadline)));
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|r| !r.ambiguous
+                && r.requester == s.requester
+                && r.lifetime == Some(s.lifetime)));
+            assert_eq!(rows[1].expires.as_nanos(), REPLY + 10_000_000_000);
+        }
+    }
+}
+
+#[test]
+fn reply_corroboration_never_guesses_caller_socket_peer_or_length() {
+    let s = DnsSend {
+        at: MonoTime::from_nanos(ASK + 1),
+        ..send()
+    };
+    let changes: [fn(&mut NetworkFact); 10] = [
+        |f| f.socket.as_mut().unwrap().lifetime += 1,
+        |f| f.socket.as_mut().unwrap().netns += 1,
+        |f| f.process = Some(ProcessKey::new(15, 2)),
+        |f| f.peer_source = Some(PeerSource::ConnectedSocket),
+        |f| f.connection.local.as_mut().unwrap().set_port(1234),
+        |f| {
+            f.connection
+                .remote
+                .as_mut()
+                .unwrap()
+                .set_ip("2001:db8::9".parse().unwrap())
+        },
+        |f| f.traffic = None,
+        |f| f.traffic.as_mut().unwrap().received = Some(1),
+        |f| f.at = MonoTime::from_nanos(ASK),
+        |f| f.at = MonoTime::from_nanos(ASK + dns::SEND_SKEW + 1),
+    ];
+    for change in changes {
+        let mut t = tracker();
+        let mut r = receipt(s);
+        change(&mut r);
+        t.send(s);
+        t.receive(&r);
+        feed(&mut t, message(QUERY, false, ASK));
+        feed(&mut t, message(&response(), true, REPLY));
+        let rows = finish(&mut t, READY);
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|r| r.requester.is_none() && r.lifetime.is_none())
+        );
+    }
+    for candidate in [
+        DnsSend {
+            requester: Some(ProcessKey::new(15, ASK + 1)),
+            ..s
+        },
+        DnsSend {
+            message_peer: false,
+            ..s
+        },
+        DnsSend {
+            at: MonoTime::from_nanos(REPLY + 1),
+            ..s
+        },
+    ] {
+        let mut t = tracker();
+        t.send(candidate);
+        t.receive(&receipt(candidate));
+        feed(&mut t, message(QUERY, false, ASK));
+        feed(&mut t, message(&response(), true, REPLY));
+        let rows = finish(&mut t, READY);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.requester.is_none()));
+    }
+}
+
+#[test]
+fn independent_receive_cannot_override_conflict_loss_or_epoch_change() {
+    let s = DnsSend {
+        at: MonoTime::from_nanos(ASK + 1),
+        ..send()
+    };
+    for case in 0..5 {
+        let mut t = tracker();
+        t.receive(&receipt(s));
+        if case == 0 {
+            t.reset(Some(NETNS), 2);
+        }
+        t.send(s);
+        feed(&mut t, message(QUERY, false, ASK));
+        feed(&mut t, message(&response(), true, REPLY));
+        t.checked(READY);
+        let through = MonoTime::from_nanos(ASK + dns::SEND_SKEW);
+        match case {
+            1 => t.receive(&receipt(s)),
+            2 => t.send(DnsSend {
+                at: through,
+                requester: None,
+                ..s
+            }),
+            3 => t.send(DnsSend {
+                at: through,
+                requester: Some(ProcessKey::new(22, 1)),
+                ..s
+            }),
+            _ => {}
+        }
+        let rows = t.drain(READY, (case != 4).then_some(through));
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|r| r.requester.is_none() && r.lifetime.is_none())
+        );
+    }
+}
+
+#[test]
+fn late_return_cannot_reuse_a_send_or_an_unrelated_or_expired_receipt() {
+    let mut q2 = QUERY.to_vec();
+    q2[1] += 1;
+    let s = DnsSend {
+        at: MonoTime::from_nanos(ASK + 5),
+        ..send()
+    };
+    for case in 0..3 {
+        let mut t = tracker();
+        t.send(s);
+        t.receive(&receipt(s));
+        feed(&mut t, message(QUERY, false, ASK));
+        feed(&mut t, message(&response(), true, REPLY));
+        match case {
+            0 => feed(&mut t, message(&q2, false, ASK + dns::SEND_SKEW + 1)),
+            1 => feed(
+                &mut t,
+                message(&answer(&q2, &[192, 0, 2, 1], 10), true, REPLY + 1),
+            ),
+            _ => {}
+        }
+        let rows = finish(
+            &mut t,
+            if case == 2 {
+                REPLY + 10_000_000_000
+            } else {
+                READY + dns::SEND_SKEW + 1
+            },
+        );
+        assert_eq!(rows.len(), 3 - case);
+        assert!(
+            rows.iter()
+                .all(|r| r.requester.is_none() && r.lifetime.is_none())
+        );
+    }
+}
+
+#[test]
+fn unsupported_and_unrelated_replies_are_not_permanent_coverage_losses() {
+    let stats = Datagrams::with_dns_answers();
+    stats.activate_dns(NETNS);
+    let mut negative = QUERY.to_vec();
+    negative[2..4].copy_from_slice(&[0x81, 0x83]);
+    let mut unrelated = response();
+    unrelated[1] += 1;
+    for p in [
+        message(QUERY, false, ASK),
+        message(&negative, true, REPLY),
+        message(&unrelated, true, REPLY + 1),
+    ] {
+        feed(&mut stats.state().dns, p);
+    }
+    let rows = finish(&mut stats.state().dns, READY);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].answer.is_none());
+    assert_eq!(stats.state().dns.counts.unsupported, 1);
+    assert_eq!(stats.state().dns.counts.unmatched, 1);
+    assert_eq!(stats.dns_losses(), 0);
+    feed(&mut stats.state().dns, message(&negative, false, READY + 1));
+    assert_eq!(stats.dns_losses(), 1);
+    stats.dns_gap();
+    assert_eq!(stats.dns_losses(), 2);
 }
 
 #[test]
