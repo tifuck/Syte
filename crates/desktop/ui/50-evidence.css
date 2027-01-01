@@ -20,6 +20,12 @@
 .net-evidence .net-app > p { font-size: 15px; }
 .net-evidence .net-app section { padding: 8px 0; }
 .net-evidence .net-plot { margin: 12px 0; }
+.net-evidence .net-citation { padding-left: 12px; border-left: 2px solid var(--edge); }
+.net-evidence .net-citation button { white-space: normal; height: auto; }
+.net-evidence .net-history { margin: 0 0 12px; }
+.net-evidence .net-history svg { display: block; width: 100%; height: 48px; fill: #a6ceff; margin-top: 8px; }
+.net-evidence .net-history div { display: flex; border-top: 1px solid var(--edge); }
+.net-evidence .net-history span { flex: 1; text-align: center; }
 .net-evidence .net-band {
   display: grid;
   grid-template-columns: minmax(0, .8fr) minmax(0, 1fr) minmax(0, 1fr);

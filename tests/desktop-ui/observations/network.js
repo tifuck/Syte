@@ -48,11 +48,22 @@ document.addEventListener('DOMContentLoaded', () => {
     p.activity = JSON.parse(JSON.stringify([periodic, first, { ...first, at: at(4), peer: '192.0.2.3:53', peer_source: undefined }]));
     p.gaps.activity = '0';
   };
+  for (const [i, row] of page.records.entries()) row.fact.wall = String(BigInt(wall) - BigInt(i) * 1000000000n);
   const older = { ...page, records: [{ boot_id: earlier, seq: '99', executable, fact, event: { boot_id: earlier, event_id: '99' } }] };
   delete older.next_before;
   const bridge = window.webkit.messageHandlers.agent;
   const post = bridge.postMessage;
-  let change, error, requests = 0, last;
+  let change, error, requests = 0, last, labels, abortRead, lookupError, seek, held;
+  const citations = [], incidentReads = [], details = [], opened = [];
+  let labelError;
+  const large = '18446744073709551615';
+  const key = event_id => ({ boot_id, event_id: String(event_id) });
+  const alert = (id, event) => ({ type: 'alert', body: { cursor: `alert:${id}!`, alert: {
+    ...key(id), host_id: earlier, kind: 'alert.raise', ts_wall: wall,
+    payload: { rule_id: `CITE-${id}`, severity: 'medium', title: 'Synthetic alert', evidence: { events: [event] } }
+  } } });
+  const incident = n => ({ id: key(n), cursor: `incident:${n}!`, severity: 'medium', first_seen: wall, last_seen: wall,
+    root: null, session: null, closed: null, alert_count: '2' });
   const deliver = window.agentReply;
   window.agentReply = reply => {
     for (const row of reply.data ?? []) {
@@ -62,12 +73,42 @@ document.addEventListener('DOMContentLoaded', () => {
   };
   bridge.postMessage = message => {
     const { id, op, args } = JSON.parse(message);
+    const reply = (...data) => window.agentReply({ id, ok: true, data });
+    if (op === 'network.images' && labelError) return window.agentReply({ id, ok: false, error: labelError, data: [] });
+    if (op === 'alerts.show') opened.push(args.id);
+    if (op === 'network.images') return reply(labels ?? { boot_id, stale: false, images: [
+      { key: process, id: executable, path: '/opt/example/bin/relay' }
+    ] });
+    if (op === 'alerts.list' && args.limit === 32) {
+      citations.push(args.since);
+      if (abortRead) { held = () => reply(alert(large, key(99))); return; }
+      if (lookupError) return window.agentReply({ id, ok: false, error: lookupError, data: [] });
+      if (args.since) return reply(alert(large, key(99)));
+      return reply(...Array.from({ length: 32 }, (_, i) => alert(68 + i, i === 0 ? { boot_id: earlier, event_id: '99' } : key(i === 31 ? 99 : 98))));
+    }
+    if (op === 'incidents.list') {
+      incidentReads.push(args.since);
+      const incidents = (args.since ? [7] : [1, 2, 3, 5]).map(incident);
+      return reply({ boot_id, incidents, more: incidents.length === 4, cursor: incidents.at(-1).cursor });
+    }
+    if (op === 'incidents.show') {
+      details.push(args.id);
+      const n = args.id.split('/')[1];
+      const alerts = n === '7' ? [key(5), key(large)] : [key(99), { boot_id: earlier, event_id: '5' }];
+      return reply({ boot_id, incident: incident(n), alerts });
+    }
     if (op !== 'network.list') return post.call(bridge, message);
     requests++;
     last = args;
+    if (seek && args.before) {
+      seek.push(args.before);
+      const hit = seek.length === 3;
+      return reply({ ...page, records: [{ boot_id, seq: String(50 - seek.length), fact, executable: hit ? executable : `${executable}0` }],
+        next_before: String(BigInt(args.before) - 1n) });
+    }
     const data = JSON.parse(JSON.stringify(args.before ? older : page));
-    data.records = data.records.slice(0, args.limit ?? 64);
     if (change) change(data);
+    if (args.limit !== undefined) data.records = data.records.slice(0, args.limit);
     window.agentReply({ id, ok: !error, error, data: error ? [] : [data] });
   };
 
@@ -101,6 +142,8 @@ document.addEventListener('DOMContentLoaded', () => {
     assert(q('.net-app').textContent.includes('Sent 8 KiB · Received 3 KiB') && has('Sent 2 KiB/s') && has('Received 512 B/s') &&
       has('Sent 0 B/s') && has('Unattributed') && has('18446744073709551615') && has('Sent unknown') &&
       document.querySelectorAll('.net-app').length === 2 && document.querySelectorAll('.net-band').length === 4, 'Invalid basis, totals or interval rates');
+    assert(has('1024 records or 512 KiB') && has('Window subtotals only') && !has('Last 5 minutes') &&
+      q('.net-app h3').textContent.includes('relay') && has('Caller 501@9007199254740993'), 'Retention, label, identity or interval limit');
     changeValue('Traffic window', '10');
     assert(has('Sent 4 KiB · Received 1 KiB') && !has('Sent 0 B/s'), 'Incorrect interval filter');
     changeValue('Direction', 'inbound');
@@ -109,7 +152,7 @@ document.addEventListener('DOMContentLoaded', () => {
     changeValue('Protocol', 'tcp');
     assert(has('Unattributed') && !has(executable) && !has('View process'), 'Attributed a socket counter to an application');
     changeValue('Protocol', '');
-    const input = q('.net-evidence input');
+    let input = q('.net-evidence input');
     input.value = '501@9007199254740992';
     input.dispatchEvent(new Event('input'));
     assert(has('No matching evidence'), 'PID reuse');
@@ -127,15 +170,72 @@ document.addEventListener('DOMContentLoaded', () => {
     assert(!has('example.com') && has('Errno 111') && has('Elapsed 2 s') && has('originator') && has('TCP Accepted') && has('TCP Listened') &&
       has('ASN: 64512') && has('<Example> ASN') && !q('.net-results example') && has('2001:db8::/32') &&
       has('Cited by TEST-5') && has('View process') && requests === 1, 'Missing outcomes, context or evidence links');
+    assert(q('.net-history svg').getAttribute('aria-label').includes('1, 0, 0, 1') &&
+      [...document.querySelectorAll('.net-history span')].reduce((n, span) => n + Number(span.textContent), 0) === 4,
+      'Transition graph not labelled or miscounted');
+    click('Check retained alerts');
+    await ready();
+    assert(has('Partial results') && !has('CITE-') && !has(`Alert ${boot_id}/99`), 'Used event ID or wrong boot as citation');
+    click('Check more alerts');
+    await ready();
+    assert(citations.length === 2 && citations[1] === 'alert:99!' && has(`Cited by CITE-${large}`) &&
+      has(`Alert ${boot_id}/${large}`), 'Missed exact paged alert or rounded ID');
+    click('Check retained incidents');
+    await ready();
+    assert(has('4 incidents checked') && !q('.net-citation details') && !details.includes(`${boot_id}/99`), 'Incident inferred from event or opening alert ID');
+    click('Check more incidents');
+    await ready();
+    const incident = q('.net-citation details');
+    assert(incidentReads[1] === 'incident:5!' && details.length === 5 && incident?.textContent.includes(`Incident ${boot_id}/7`) &&
+      incident.textContent.includes(`Open alert ${boot_id}/${large}`), 'Exact membership not followed across incident pages');
+    incident.open = true;
+    checkWidth();
+    click(`Open alert ${boot_id}/${large}`);
+    assert(opened.length === 1 && opened[0] === `${boot_id}/${large}` && !q('.net-evidence'), 'Opened a network or incident ID as an alert');
+    Desktop.go('network', 'evidence');
+    await ready();
+    click('History');
+    input = q('.net-evidence input');
+    q('.net-results details').open = true;
     const detached = find('View process');
     click('Older records');
     await ready();
     detached.click();
     assert(last.before === page.next_before && has(earlier) && !has('View process') && !has('Open alert') && !has('Older records available') &&
       document.activeElement.textContent === 'History', 'Opaque cursor, focus or earlier-run join');
+    assert(!has('relay'), 'Current image label assigned to an older boot');
     click('Newest');
     await ready();
     assert(!last.before && has('Cited by TEST-5'), 'Newest failed');
+    click('Applications');
+    click('Filter history');
+    assert(input.value === executable && q('.net-history') && has('History: 1 shown'), 'Filter did not carry the exact image into history');
+    seek = [];
+    click('Find older matches');
+    await ready();
+    assert(seek.length === 3 && seek[0] === page.next_before && has('Checked 3 older pages') && has('Record 47') &&
+      !has('Record 48') && input.value === executable && document.activeElement === find('History'), 'Did not skip nonmatching pages exactly');
+    seek = null;
+    click('Older records');
+    await ready();
+    assert(has('No matching records') && !has('Record 99'), 'Image reused across boots');
+    input.value = '';
+    input.dispatchEvent(new Event('input'));
+    for (const [key, id, stale] of [[{ ...process, start_ns: '9007199254740992' }, executable, false],
+      [process, '8:9007199254740993', false], [process, executable, true]]) {
+      labels = { boot_id, stale, images: [{ key, id, path: '/opt/example/bin/other' }] };
+      click('Newest');
+      await ready();
+      assert(!has('other') && !has('relay') && has(executable), 'Label from stale, reused or changed image');
+    }
+    labels = null;
+    click('Newest');
+    await ready();
+    input.value = 'relay';
+    input.dispatchEvent(new Event('input'));
+    assert(has('History: 1 shown') && has('TCP Failed') && !has('TCP Attempted'), 'Name assigned without image evidence');
+    input.value = '';
+    input.dispatchEvent(new Event('input'));
 
     for (const mutation of [
       p => { p.next_before = '00'; }, p => { p.records[0].fact.actor = 'caller'; p.records[0].fact.phase = 'closed'; },
@@ -312,10 +412,96 @@ document.addEventListener('DOMContentLoaded', () => {
     click('Newest');
     await ready();
     const clock = Date.now;
+    const timeout = window.setTimeout;
     try {
+      let next;
+      window.setTimeout = (callback, ms, ...args) => {
+        if (ms !== 5000) return timeout(callback, ms, ...args);
+        next = callback;
+      };
+      click('Applications');
+      find('Follow traffic').focus();
+      click('Follow traffic');
+      await ready();
+      const tab = find('Applications');
+      tab.focus();
+      for (const age of [31000, 62000]) {
+        const prior = requests;
+        Date.now = () => clock() + age;
+        next();
+        assert(q('.net-app') && tab.getClientRects().length, 'Follow blanked results during renewal');
+        const start = performance.now();
+        while (requests === prior && performance.now() - start < 2000) await ready();
+        assert(requests === prior + 1 && document.activeElement === tab && find('Stop following') && q('.net-app') &&
+          has('Following every 5 s'), 'Follow stopped, lost the tab or did not renew access');
+      }
+      change = p => { p.generation = '42'; };
+      next();
+      await ready();
+      assert(clean() && has('Network scope changed'), 'Following across a policy change');
+    } finally {
+      window.setTimeout = timeout;
+      Date.now = clock;
+      change = null;
+    }
+    await Desktop.refresh();
+    await ready();
+    click('History');
+    q('.net-results details').open = true;
+    abortRead = true;
+    click('Check retained alerts');
+    click('DNS');
+    held();
+    abortRead = false;
+    await ready();
+    assert(has('example.com') && !has('CITE-') && !q('.net-citation'), 'Late investigation repopulated replaced tab');
+    click('History');
+    q('.net-results details').open = true;
+    lookupError = 'permission_denied';
+    click('Check retained alerts');
+    await ready();
+    assert(clean() && has('Access denied') && !q('.net-citation'), 'Access loss retained evidence');
+    lookupError = null;
+    for (const [message, failed] of [['Access denied', 'permission_denied'], ['Image labels unavailable', 'unknown_request']]) {
+      labelError = failed;
+      Desktop.go('network', 'evidence');
+      await ready();
+      assert(has(message) && !has('relay') && (failed === 'permission_denied' ? clean() : has(executable)), 'Unsafe image fallback');
+    }
+    labelError = null;
+    click('DNS');
+    assert(has('example.com'), 'Missing question before hide');
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    try {
+      document.dispatchEvent(new Event('visibilitychange'));
+      assert(clean() && has('Evidence hidden'), 'Hidden document kept evidence');
+    } finally { delete document.hidden; }
+    change = p => {
+      p.records[3].fact.wall = String(BigInt(wall) - 3590000000000n);
+      p.context[0].expires = String(BigInt(wall) + 5000000000n);
+    };
+    Desktop.go('network', 'evidence');
+    await ready();
+    try {
+      click('History');
+      const kept = q('.net-results details');
+      kept.open = true;
+      const scan = find('Check retained alerts');
+      scan.focus();
+      Date.now = () => clock() + 11000;
+      scan.click();
+      await ready();
+      assert(kept.isConnected && kept.open && document.activeElement === scan, 'Unrelated expiry lost inspection or focus');
+      assert(has('History: 3 shown') && has('1 expired') && !has('TCP Accepted') && has('Errno 111') &&
+        !has('Example local snapshot') && !has('<Example> ASN'), 'One expired history row or peer invalidated the page');
+      click('Applications');
+      assert(has('Sent 8 KiB') && has('relay'), 'History expiry discarded independent traffic');
       Date.now = () => clock() + 29000;
       click('DNS');
       assert(has('Question') && !has('Matched answer'), 'Expired answer still visible');
+      Date.now = () => clock() + 59001;
+      click('Applications');
+      assert(!q('.net-app') && has('No matching evidence'), 'Traffic retained past the rolling minute');
       Date.now = () => clock() + 60001;
       click('History');
       assert(clean() && has('Snapshot expired'), 'Stale view retained');

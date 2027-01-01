@@ -82,17 +82,18 @@ const observationScreen = (() => {
       const notes = [el('strong', '', stale ? 'Current destination coverage unknown' : summary), el('small', stale ? 'shell-warning' : '',
         `${stale ? 'Stale status snapshot' : 'Last status snapshot'} · ${new Date(now).toLocaleTimeString()}. Refresh to check for changes.`),
         el('p', '', 'These are sampled socket holders, not connection history. IP matching uses outbound connection attempts, ' +
-          'including refused attempts, not success or data transfer. It does not cover UDP or inbound connections. ' +
-          'Recent activity is separate from IP matching.')];
+          'including refused attempts, and inbound TCP accepts when the agent reports them. A listener alone is not a match. ' +
+          'The outbound hook does not establish inbound coverage. Check Traffic & history for scope and gaps. ' +
+          'A match does not establish data transfer. UDP and Recent activity are separate from this rule.')];
       if (truncated) notes.push(el('small', 'shell-warning', 'Status counters truncated. Affected counts are unknown.'));
       if (!stale) notes.push(
         el('p', '', validDates ? `Local IP lists loaded: ${lists}. Date concerns: ${concerns(dates)}. ` +
-          'Generation dates are advisory. They do not establish trust or expire lists.' :
+          'These generation dates do not establish trust or expire lists. Approved network lists have separate validity checks.' :
           'Local IP list dates: not reported. Counts are missing, incomplete or inconsistent.'),
         el('p', '', `TCP attempt gaps since agent startup — ${concerns(attempts)}. ` +
           'Zero gaps do not mean that attempts were observed.'),
         el('p', '', `Shared queue losses since agent startup (all event types) — ${concerns(queue)}`));
-      if (!stale && count === 0n) notes.push(el('p', '', 'With no IP indicators, no destination can match the list. ' +
+      if (!stale && count === 0n) notes.push(el('p', '', 'No ordinary IP indicators are loaded. This count does not cover separately approved network lists. ' +
         'Ask an administrator to add a trusted *.ioc.txt list of type ip to the local rules directory ' +
         '(default /etc/syte/rules.d), reload the agent and verify ioc.ip in syte-ctl status.'));
       if (skipped > 0n) notes.push(el('p', '', `Local indicator lists skipped: ${skipped}. This includes all list types, ` +

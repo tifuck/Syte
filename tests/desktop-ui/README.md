@@ -27,7 +27,8 @@ data, use the [Rules and Settings supplement](rules-settings/README.md).
 
 Use the matching supplement, not the shared document alone, for
 [protection checks and scrolling](overview/README.md),
-[DNS and TCP coverage](observations/README.md#monitor-coverage) and
+[DNS and TCP coverage](observations/README.md#monitor-coverage),
+[traffic and network investigations](observations/README.md#traffic--history) and
 [alert delivery and exact IDs](alerts/README.md#alert-delivery-and-exact-ids).
 These exercise synthetic replies, not an installed service or desktop.
 

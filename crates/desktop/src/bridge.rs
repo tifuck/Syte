@@ -19,14 +19,16 @@ use syte_common::limits::{
 use syte_common::update::{Channel, Version, public_error};
 use syte_common::{
     BootId, Capability, ClientBufferBytes, Confidence, Cursor, Decoded, EventId, EventKey, HostId,
-    List, LogLevel, Mode, MonoTime, NetworkPage, NetworkParams, ObservationSample, ProcessInfo,
-    ProcessRef, QueueBytes, QueueCapacity, Response, ResponseLine, SCHEMA_VERSION, Severity,
-    Sha256, SkipReason, Status, TechniqueId, Text, TitleText, WallTime,
+    IncidentDetail, IncidentsPage, List, LogLevel, Mode, MonoTime, NetworkPage, NetworkParams,
+    ObservationSample, ProcessInfo, ProcessRef, QueueBytes, QueueCapacity, Response, ResponseLine,
+    SCHEMA_VERSION, Severity, Sha256, SkipReason, Status, TechniqueId, Text, TitleText, WallTime,
 };
 
 const CTL: &str = "/usr/bin/syte-ctl";
 pub const MAX_REQUEST: usize = 1024;
 const MAX_OUTPUT: usize = 4 << 20;
+// The document can inspect one detail per listed incident in one user step.
+const INCIDENT_BATCH: usize = 4;
 const DEADLINE: Duration = Duration::from_secs(10);
 const DELIVERY: Duration = Duration::from_secs(3);
 const CHUNK_BYTES: usize = 256 << 10;
@@ -53,6 +55,12 @@ enum Operation {
     Observations {},
     #[serde(rename = "network.list")]
     Network(NetworkParams),
+    #[serde(rename = "network.images")]
+    Images {},
+    #[serde(rename = "incidents.list")]
+    Incidents { since: Option<Cursor> },
+    #[serde(rename = "incidents.show")]
+    Incident { id: String },
     #[serde(rename = "alerts.list")]
     List {
         since: Option<Cursor>,
@@ -83,7 +91,19 @@ impl Operation {
             ],
             Self::Config {} => vec!["config".into(), "show".into()],
             Self::UpdateStatus {} => vec!["update".into(), "status".into()],
-            Self::Observations {} => vec!["observations".into()],
+            Self::Observations {} | Self::Images {} => vec!["observations".into()],
+            Self::Incidents { since } => {
+                let mut args = vec![
+                    "incidents".into(),
+                    "list".into(),
+                    "--limit".into(),
+                    INCIDENT_BATCH.to_string(),
+                ];
+                if let Some(cursor) = since {
+                    args.extend(["--since".into(), cursor.as_str().to_owned()]);
+                }
+                args
+            }
             Self::Network(params) => return network_argv::argv(*params).ok_or(INVALID),
             Self::List {
                 since,
@@ -105,7 +125,7 @@ impl Operation {
                 }
                 args
             }
-            Self::Show { id } => {
+            Self::Show { id } | Self::Incident { id } => {
                 let (boot, event) = id.split_once('/').ok_or(INVALID)?;
                 // The page indexes records by the exact key printed by ctl.
                 let key = EventKey {
@@ -115,7 +135,12 @@ impl Operation {
                 if key.to_string() != *id {
                     return Err(INVALID);
                 }
-                vec!["alerts".into(), "show".into(), id.clone()]
+                let kind = if matches!(self, Self::Show { .. }) {
+                    "alerts"
+                } else {
+                    "incidents"
+                };
+                vec![kind.into(), "show".into(), id.clone()]
             }
             Self::Actions { before } | Self::Allowlist { before } => {
                 let name = if matches!(self, Self::Actions { .. }) {
@@ -196,7 +221,39 @@ impl Operation {
                         return Err(PROTOCOL);
                     }
                 }
-                Self::Observations {} if rows.is_empty() => {
+                Self::Incidents { since } if rows.is_empty() => {
+                    let page: IncidentsPage = public_body(line, &row)?;
+                    let items = page.incidents.items();
+                    if page.incidents.is_truncated()
+                        || items.len() > INCIDENT_BATCH
+                        || page.more != (items.len() == INCIDENT_BATCH)
+                        || page.cursor.as_ref()
+                            != items.last().map(|r| &r.cursor).or(since.as_ref())
+                        || items.iter().enumerate().any(|(i, item)| {
+                            Some(&item.cursor) == since.as_ref()
+                                || items[..i]
+                                    .iter()
+                                    .any(|prev| prev.id == item.id || prev.cursor == item.cursor)
+                        })
+                    {
+                        return Err(PROTOCOL);
+                    }
+                }
+                Self::Incident { id } if rows.is_empty() => {
+                    let detail: IncidentDetail = public_body(line, &row)?;
+                    let keys = detail.alerts.items();
+                    if detail.incident.id.to_string() != *id
+                        || detail.alerts.is_truncated()
+                        || usize::try_from(detail.incident.alert_count) != Ok(keys.len())
+                        || keys
+                            .iter()
+                            .enumerate()
+                            .any(|(i, key)| keys[..i].contains(key))
+                    {
+                        return Err(PROTOCOL);
+                    }
+                }
+                Self::Observations {} | Self::Images {} if rows.is_empty() => {
                     let sample: ObservationSample = public_body(line, &row)?;
                     if sample.processes.is_truncated()
                         || sample.sockets.is_truncated()
@@ -206,6 +263,14 @@ impl Operation {
                         || sample.processes.items().len() > sample.offered as usize
                     {
                         return Err(PROTOCOL);
+                    }
+                    if matches!(self, Self::Images {}) {
+                        // Never send the legacy packet history or holder data with image labels.
+                        let images: Vec<_> = sample.processes.items().iter().filter_map(|p| {
+                            let image = p.executable.as_ref()?;
+                            Some(serde_json::json!({"key":p.key,"id":image.id,"path":image.path}))
+                        }).collect();
+                        row = serde_json::json!({"boot_id":sample.boot_id,"stale":sample.stale,"images":images});
                     }
                 }
                 Self::List { limit, unacked, .. }

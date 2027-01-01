@@ -572,7 +572,8 @@ document.addEventListener('DOMContentLoaded', () => {
       assert(notes.includes('lacks the process sensor') === (limited || absent), 'Missing sensor confused with unknown status');
       if (limited) assert(notes.includes('lists skipped: 2') && notes.includes('all list types') && notes.includes('agent log'), 'Missing skipped lists');
       assert(notes.includes('sampled socket holders') && notes.includes('outbound connection attempts') &&
-        notes.includes('including refused attempts'), 'Missing source distinction');
+        notes.includes('including refused attempts') && notes.includes('inbound TCP accepts') &&
+        notes.includes('A listener alone is not a match'), 'Missing source distinction');
       assert(notes.includes('Status counters truncated') === truncated, 'Wrong counter truncation');
       if (impossible || duplicate || missing || truncated) {
         assert(notes.includes('Local IP list dates: not reported') && !notes.includes('Date concerns:') &&
