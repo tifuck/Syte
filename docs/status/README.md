@@ -3,14 +3,15 @@
 **Linux preview, not the MVP.** The `v0.1.5` tag contains pack v10 (10
 experimental behavior rules, including two sequences). This page describes
 the **source tree** with pack v12 (13 experimental behavior rules,
-including three sequences), not a release. The [socket monitor](#inspect-network-activity)
-is unreleased and guest acceptance is open. Check `syte-ctl rules list`
+including three sequences), not a release. Guest acceptance of the
+[socket monitor](#inspect-network-activity) is open. Check `syte-ctl rules list`
 for the active pack and modes.
 
 By default the packaged agent attempts to observe **process exec, fork and
 exit**, **outbound TCP attempts**, selected TCP transitions and **changes at
 specific persistence paths**. Additional socket monitoring, UDP, DNS,
-traffic accounting, network audit, disk history and home watches are opt-in.
+traffic accounting, network audit, journal authentication reports, disk
+history and home watches are opt-in.
 Audit is the default. Even in `protect`, behavior rules never act automatically.
 
 See [remaining work](REMAINING.md) for gaps and release criteria. Task IDs
@@ -108,8 +109,8 @@ is partly implemented, only the working part is described here.
   Compare [loss counters](../../crates/agent/README.md#check-audit-coverage)
   across reads in the same run. Missing counts are unknown; zero does not
   prove complete capture. `events tail` streams live events without replay.
-  Authentication and kernel module events have schema types but no live
-  producers here. (P1.4.4, P5.1.3)
+  Authentication reports require a separate [opt-in](#detect-and-investigate).
+  Kernel module events have no live producer here. (P1.4.4, P5.1.3)
 - **Access and mode.** Read access to the control socket exposes host-wide
   data, including command arguments, paths and network activity. Mode `off`
   sets the default for behavior rules; explicit rule modes can override it.
@@ -164,8 +165,8 @@ used both opt-ins and local hashes, not defaults.
 
 ## Inspect network activity
 
-**Unreleased, audit only.** The [guest checks](../../tests/integration/README.md#network-acceptance)
-on an earlier build do not establish acceptance of this source. See
+**Audit only.** Earlier [guest checks](../../tests/integration/README.md#network-acceptance)
+do not establish acceptance of this source. See
 [open gates](REMAINING.md#wave-11a-inbound-tcp-and-connection-history).
 Use matching agent and clients. Root or the control socket's admin group
 can read **host-wide** data. Neither client enables monitoring.
@@ -177,24 +178,28 @@ can read **host-wide** data. Neither client enables monitoring.
 - **What happened?** `agent.network_monitor = true` adds **Traffic & history**
   and [syte-ctl network](../../crates/ctl/README.md#network-evidence) evidence.
   Check **Settings → Check network scope**, source checks and gaps before
-  interpreting an empty page. A disabled monitor returns an explicit
-  disabled page. An older agent can lack `network.list`. `health ok`
-  alone does not establish coverage of optional hooks.
+  interpreting an empty page. Off at startup returns `coverage.enabled=false`
+  with no records, even if a new opt-in awaits restart. A missing worker
+  on an enabled run is `unavailable`. Older agents may lack `network.list`.
+  `health ok` alone does not establish coverage of optional hooks.
 - **TCP and UDP.** The [socket hooks](../architecture/LINUX-SENSORS.md#socket-monitor)
   can report IPv4/IPv6 listens, inbound accepts, attempts, establishment,
   explicit failure, close, endpoints, elapsed time and sampled socket errors
   when known. With `udp_monitor`, see UDP creation, bind, send, receive and
-  release. A connected peer is weaker than a message address. Missing
-  transitions stay unknown. The actor field distinguishes the operation's
-  caller from an earlier originator. Image and cgroup IDs can be absent.
+  release. A connected UDP destination can support a labelled send, not
+  identify a received datagram's sender. Missing transitions stay unknown.
+  The actor field distinguishes the caller from an earlier originator.
+  Image and cgroup IDs can be absent.
   Socket namespace IDs do not identify a container, interface or tunnel.
 - **Traffic.** Add `agent.network_accounting` for measured upload/download
-  intervals and rates. Application bars and text subtotals use displayed
-  buckets, not the whole history. **Applications → Running totals** and
-  `syte-ctl network` show current-scope byte totals across peers, including
-  unfinished seconds (`totals` in JSON). Direction filters omit them. Keep
-  caller operations separate from unattributed socket counter differences.
-  Both can miss bytes. Neither reports packet totals or wire traffic.
+  intervals and rates. Measured TCP and UDP calls count for the verified
+  caller, not a presumed owner. Application bars and window subtotals use
+  up to 64 intervals ending in the last minute. **Running totals** and
+  `syte-ctl network` show up to 64 groups across peers since the current
+  accounting scope began, including unfinished seconds (`totals` in JSON).
+  Direction filters omit them. Do not add those totals, window deltas and
+  cumulative TCP readings. Socket counter differences remain unassigned.
+  Gaps can reduce both views. Neither measures packet totals or wire bytes.
 - **DNS.** With both `udp_monitor` and `dns_queries`, the socket page can
   show [questions and matched answers](../architecture/LINUX-SENSORS.md#dns-evidence)
   with TTL. Only verified sends identifying one caller can add a requester,
@@ -202,10 +207,15 @@ can read **host-wide** data. Neither client enables monitoring.
   payload storage.
 - **Investigation.** Filter the displayed page by protocol, direction or
   process, for example `syte-ctl network --protocol tcp --direction inbound`.
-  Desktop adds peer and image search, interval bars and foreground refresh.
-  An exact current-boot process key can open Processes. From a retained
-  event key, check alerts that explicitly cite it and then confirmed incident
-  membership. An event key is not an alert ID. Only [approved local data](../../crates/agent/NETWORK-SOURCES.md)
+  [Desktop Network](../../crates/desktop/README.md#network--traffic--history)
+  adds peer and image search and optional five-second foreground refresh.
+  A sampled name requires matching boot, process key and image ID. The
+  history graph counts matching records on this page, not connections or
+  bytes. **Find older matches** checks up to four more pages. Open Processes
+  only for a current-run key. Check retained alerts for exact event citations,
+  then retained incidents for confirmed alert membership. These bounded
+  searches can miss links. An event key is not an alert ID.
+- **Peer context.** Only [approved local data](../../crates/agent/NETWORK-SOURCES.md)
   can label a record peer with a current country, ASN and organization
   estimate, prefix, source and dates. No provider, download, location-based
   risk or claim to identify the operator of a service.
@@ -213,9 +223,15 @@ can read **host-wide** data. Neither client enables monitoring.
   `store.network_history_ms` defaults to 0. A positive value requests
   [persistent records](../../crates/store/README.md#network-history) instead,
   up to seven days, 1,024 rows and 512 KiB of JSON. Pressure can shorten
-  this. Socket history excludes TCP call samples, DNS names, context and
-  aggregate totals. Only records page; never sum windows across `--before`
-  requests. Restart at newest on a lost cursor, boot or generation change.
+  this or clear the history to make room for alerts. Disk history samples
+  repeated UDP operations and excludes TCP call samples, DNS names, context
+  and aggregate totals. Only records page; never sum windows across
+  `--before` requests. Start over on a lost cursor, boot or scope change.
+- **Gaps.** Check `network_monitor` for TCP state coverage. `syte-ctl status`
+  separates `network.socket.udp_excluded` from measured socket losses and
+  packet drops. Check `network_history` for read, write and pruning gaps.
+  A failed purge can still appear as `network_purge` when history is off.
+  Disabling access is not proof of deletion.
 - **Privacy.** [Enable or expand](../architecture/OVERVIEW.md#configuration)
   by restart. With the monitor running, reload a valid file to narrow scope
   or retention even if the rules are refused. Disable dependent keys too.
@@ -224,6 +240,11 @@ can read **host-wide** data. Neither client enables monitoring.
   Revocation invalidates affected queues and cached results, not bytes
   already sent or stored alerts. Refresh to check access. Desktop clears
   the network page on failed reads, reported scope loss, hiding or expiry.
+
+**Offline dashboard verification.** An independent run of the [synthetic
+Network fixture](../../tests/desktop-ui/observations/README.md#traffic--history)
+passed at 1280×800, 900×600 and 450×300. This checks the browser document,
+not native GTK/WebKitGTK, an installed service, live sensors or notifications.
 
 ## Detect and investigate
 
@@ -319,6 +340,15 @@ can read **host-wide** data. Neither client enables monitoring.
   file read, causation or automatic action. **Network → Activity** shows
   first peers in detector memory and similar intervals for up to 30 minutes,
   not alerts, notifications or a persistent baseline.
+- `agent.network_auth` additionally requires `network_detection`. Selected
+  [local PAM reports](../architecture/LINUX-SENSORS.md#auth-sensor) can
+  supply `auth.login`, `auth.su` and `auth.sudo` events. A later network
+  finding can cite a report only for the same verified caller within a
+  minute. Service, outcome, time and process key can reach retained alerts
+  even without disk history. No credentials, account names or journal
+  messages are collected by this reader. Missing structured audit fields,
+  a fast exit or a clock gap can prevent attribution. This is not session
+  tracking or proof of a login. Live journal acceptance remains open.
 - **First seen** means the store first recorded a verified executable
   path after its 24-hour learning period. Learning starts with the first
   stored executable path. Recorded paths stay known across restarts.
@@ -412,8 +442,9 @@ can read **host-wide** data. Neither client enables monitoring.
   this run are unknown. Status omits a delivery sample when it detects
   a partially reported failure or a transition into or out of failure.
 - Age pruning targets acknowledged alerts outside open incidents and
-  eligible old audit records. The agent also reclaims **only acknowledged
-  alerts** under size pressure. Inserts and repeats leave 64 KiB of headroom
+  eligible old audit records. Size pressure can remove socket history;
+  among alerts, only acknowledged ones are eligible for reclamation.
+  Inserts and repeats leave 64 KiB of headroom
   for acknowledgements or roll back if bounded reclamation cannot make room.
   New findings can be lost, but open alerts stay. The cap measures database
   pages in use, not disk usage; the store can stay over budget. Size pruning
@@ -426,9 +457,10 @@ can read **host-wide** data. Neither client enables monitoring.
   16. Read-only startup lost two queued findings with one warning. A full
   filesystem (`ENOSPC`) exhausted two retries each for an insert and an
   update. Queue saturation refused both kinds of write; admitted inserts
-  drained in order. SQLite lock timeouts exceeded the retry window. An idle
-  incident close succeeded on retry. Neither unlocking, freeing space nor
-  closing the incident restored delivery before a later alert commit.
+  drained in order. SQLite lock timeouts exceeded the retry window in that
+  build, before the 200 ms alert lock limit. An idle incident close succeeded
+  on retry. Neither unlocking, freeing space nor closing the incident
+  restored delivery before a later alert commit.
   These passes are separate from the incomplete direct contention and
   idle-close pre-checks.
 - In the same supplemental checks, 44 inserts and four updates failed

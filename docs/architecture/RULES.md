@@ -522,6 +522,9 @@ and `LNX-C2-0003`. Keep their CIDR exclusions and all other predicates.
 
 Kinds: `auth.login`, `auth.sudo`, `auth.su` (`AuthEvent`). The acting
 process is the service process that reported the attempt, when known.
+The [Linux journal opt-in](LINUX-SENSORS.md#auth-sensor) supplies only
+`auth.service`, `auth.outcome` and the verified reporter's `process.key`.
+It does not populate account, terminal, address or session fields.
 
 | Field | Rust | Class | Absent when |
 |---|---|---|---|
@@ -531,7 +534,7 @@ process is the service process that reported the attempt, when known.
 | `auth.user.name` | `User.name` (`AuthEvent.user`) | `text` (256) | not reported |
 | `auth.target_user.id` | `User.id` (`AuthEvent.target_user`) | `uid` | not `sudo` or `su`, or unknown |
 | `auth.target_user.name` | `User.name` (`AuthEvent.target_user`) | `text` (256) | same |
-| `auth.source` | `AuthEvent.source` | `ip` | not remote |
+| `auth.source` | `AuthEvent.source` | `ip` | not remote or not reported |
 | `auth.session` | `AuthEvent.session` | `text` (256) | not reported |
 | `auth.tty` | `AuthEvent.tty` | `text` (256) | not reported |
 
@@ -923,8 +926,8 @@ The supported session conditions are `process.session_id`, `process.tty`
 (the source address of the login the process descends from, P2.4.2), plus
 the reserved `process.login_user.*` (4.13). A "non-interactive" process
 is written `process.tty: {exists: false}`; B.2 (item 8) records why that
-is approximate today. Auth events carry their own `auth.session`, which is
-not the kernel session id.
+is approximate today. An optional `auth.session` is not the kernel session
+id. An authentication report does not establish a login origin.
 
 ## 7. Sequences and thresholds
 

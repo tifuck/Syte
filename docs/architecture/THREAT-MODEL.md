@@ -87,6 +87,13 @@ any control-socket reader. Treat all as private and untrusted. Shared sockets,
 resolver services, clock changes, overload and incomplete hooks can mislead.
 Never infer a visit, container identity, login or current owner from them.
 
+`agent.network_auth` requires separate consent. [Selected PAM reports](LINUX-SENSORS.md#auth-sensor)
+can expose the reporting process, service, outcome and timing in live events
+and retained alert citations even with socket history off. The reader does
+not collect credentials, account names or journal messages. A kernel audit
+envelope and a verified reporter image do not prove the reporter's claims,
+a session or who used a socket. Revocation cannot retract earlier reports.
+
 No raw payload storage, decryption, remote lookups or geography-based risk.
 [Local inputs](../../crates/agent/NETWORK-SOURCES.md) need independent pins;
 file checks cannot validate authorship, accuracy or the host clock. Replace

@@ -121,8 +121,8 @@ deterministically as unverified.
   behavior before recovery, not just the final totals. Extend retry count,
   byte and age limits from source tests to installed guests. Test lost
   feedback, ordering, deduplication and losses.
-  Insert and update retries must start within one second; a five-second
-  SQLite wait misses that window. Natural
+  Recheck insert and update retries within one second under contention
+  with the 200 ms lock timeout. This is not an I/O deadline. Earlier
   idle expiry did not exercise blocked writes. Force initial incident link
   retries, retry queue overflow, expiry and exhaustion.
   Observe the desktop, tray and helper during `alerts.update_refused` and
@@ -221,9 +221,9 @@ Verify both installed clients and the tray separately. (P2.2.1, P3.5.5)
   image or infer current ownership, a container name or a route. Compare
   holder samples with socket lifetimes without joining by PID or tuple.
 - **Indicators and views.** Verify sensor, list and effective rule status
-  separately. Correct the desktop destination help that excludes all
-  inbound and UDP matches. Test ordinary and approved lists separately
-  and together on `net.connect` and `net.accept`. Verify `LNX-C2-0002`
+  separately. Check installed destination help against actual inbound and
+  UDP coverage. Test ordinary and approved lists separately and together
+  on `net.connect` and `net.accept`. Verify `LNX-C2-0002`
   and `LNX-C2-0003` survive turning `LNX-C2-0001` off. Ordinary list
   dates remain advisory, not trusted expiry. Close provenance gaps: neither
   alert form alone shows outcome, peer, direction, matched prefix, list, source,
@@ -250,17 +250,21 @@ After 11a, the **observations lead** owns attribution and retention fields.
   intervals against current-scope caller subtotals, cap eviction and gaps.
   Per-peer packet totals are missing. Do not assume complete application
   totals or route and tunnel coverage. A socket call is not a wire packet.
-- **DNS.** Require a unique send before naming a requester. Verify both
-  families, TTL, retries, conflicts, shared addresses, unknown callers,
-  capture loss, unsupported replies, resolver processes and encrypted DNS
-  limits. Do not infer a later visit from a name or shared address.
+- **DNS.** Require unambiguous sender evidence, including two compatible
+  sends for an isolated A/AAAA pair. Verify both families, TTL, retries,
+  conflicts, shared addresses, unknown callers, late sends, independent
+  queues, capture loss, unsupported replies and resolver processes. No
+  encrypted DNS visibility or inferred visits from shared addresses.
 - **Privacy and clients.** Test accounting-only opt-out, a valid restriction
   with refused rules, UDP/DNS pause, access loss and expiry during slow reads.
   Check Settings, graphs, filters, scope changes, lost cursors, retained
-  rows after restart, store pressure and failed purges. Reconcile memory
-  versus disk limits and the separate lifetime of committed alerts. Check
-  CLI text, JSON and installed Network for window versus scope totals and
-  links based on exact event, agent boot and process keys.
+  rows after restart, store pressure and failed purges including startup
+  with monitoring disabled. Distinguish intentional UDP sampling from real
+  losses. Verify transition headroom and that disk pressure yields to alerts.
+  Compare CLI text and JSON against installed GTK Network, including window
+  versus running totals, exact event and process keys, retained membership
+  and partial searches. The [offline fixture](README.md#inspect-network-activity)
+  does not verify the native bridge, accessibility or installer.
 
 **Exit.** Compare known counts and gaps for local traffic, forwarding,
 address changes, tunnels and recovery. Replay malformed, unanswered, expired
@@ -361,8 +365,12 @@ in Alerts and the CLI. The **engine lead** owns correlation and scoring.
   failures and DNS bursts. Verify regular polling and novelty alone create
   no alert, incident or notification. Check same-key exec and write-close
   citations against unrelated, stale and reordered events. Sensitive reads
-  and authentication still need live producers; synthetic events do not
-  establish either correlation. Verify investigation links across clients.
+  still need a live producer. Verify the separately consented [PAM reader](../architecture/LINUX-SENSORS.md#auth-sensor)
+  on stock guests with and without structured audit fields. Require a
+  verified reporter, no user or session inference and no credential or
+  message collection. Exercise exit, PID reuse, clock changes, journal
+  rotation, source failure and auth-only opt-out with queued events.
+  Synthetic projections do not establish deployed correlation.
 - **Rules.** Extend two-step equality with bounded references and thresholds.
   Count late events and per-rule evictions. Combine provenance and argument
   signals with abnormal logins, new listeners, first network use, unusual

@@ -23,7 +23,8 @@ current Linux preview, see [what works](../status/README.md).
 
 **Linux event path.** When attached, the process hooks report exec, fork,
 exit and outbound TCP attempts. The [socket monitor](LINUX-SENSORS.md#socket-monitor)
-adds TCP listen, accept and close events. File notifications cover selected paths.
+adds TCP listen, accept and close events. [PAM reports](LINUX-SENSORS.md#auth-sensor)
+require separate consent. File notifications cover selected paths.
 Events that reach the consumer update the process tree and tap, then feed
 single-event and bounded sequence rules. Matches can produce alerts for
 the local store. This path never takes action, even in `protect` mode.
@@ -506,8 +507,12 @@ Linux-specific interfaces behind shared types.
   sample the answer is `unavailable`, never an empty sample. See the
   [CLI contract](../../crates/ctl/README.md#process-observations).
 - `network.list` (read role, v1) returns a single `network` page, including
-  policy, checks, gaps and both clocks. Disabled is an explicit empty page,
-  not a missing worker (`unavailable`) or an older agent (`unknown_request`).
+  policy, checks, gaps and both clocks. Off at startup returns generation
+  zero, `coverage.enabled=false`, no evidence or continuation, no measured
+  loss counts and `gaps.cursor_lost` if a cursor was supplied. Accepted
+  opt-ins can show `restart_required` without starting collection. An
+  enabled run missing its worker returns `unavailable`, not a disabled
+  page. An older agent can return `unknown_request`.
   `limit` (1–64, default 64) pages records only, newest admissions first.
   Pass the exclusive `next_before` as `before`, never a record sequence.
   With a history reader this reads the store, not a union with memory.
@@ -527,8 +532,11 @@ Linux-specific interfaces behind shared types.
   - `totals`, when reported, accumulate measured bytes in the current
     accounting scope, including the unfinished second. Groups span peers
     but separate protocol, socket namespace, source, caller and image.
-    Counter deltas stay unassigned. Eviction or saturation can mark a
-    subtotal incomplete; always check losses. No lifetime or wire totals.
+    `since` dates the scope, `last` the latest included observation.
+    This is neither a login session nor lifetime traffic. Missing directions
+    are unknown; a missing list is unavailable, an empty list means no
+    measurements reported. Counter deltas stay unassigned. Eviction or
+    saturation can mark a subtotal incomplete; always check losses.
   - `context` labels record peers at read time, not as of the event.
     [DNS](LINUX-SENSORS.md#dns-evidence) and [Activity](DETECTION.md#network-audit)
     are transient. The server rechecks scope, packet and context generations
@@ -875,15 +883,25 @@ paths, for example, can cause writes even when no alert is raised.
   across agent runs with an independent cursor. Memory alone keeps up to
   1,024 records for at most five minutes. Disk keeps at most 1,024 records
   and 512 KiB of JSON (2 KiB each). Configured wall-clock age is a ceiling,
-  not a promise. Keep TCP transitions, not transfer samples. Sample up to
-  four eligible UDP operations per stream per second before admitting up
-  to 64 operations per second. Reserve 64 of the 256 queue slots for
-  transitions. Coalesced repeats are not losses. No DNS rows, packet
-  history, context, activity or aggregate totals. History yields to alerts
-  and can be cleared under pressure. Scope cuts hide earlier records for
-  the run. Reads exclude future, expired and disallowed rows; maintenance
-  prunes them, clearing history when disabled. A failed purge must be
-  retried. This is not secure erasure and does not delete alerts.
+  not a promise. No DNS rows, packet history, context, activity or aggregate
+  totals. Scope cuts hide earlier records for the run. Reads exclude future,
+  expired and disallowed rows. Maintenance prunes them, clearing history
+  when disabled. This is not secure erasure and does not delete alerts.
+  - Keep TCP transitions with their original counters, not transfer samples.
+    For up to 256 UDP streams keep at most four eligible uncited operations
+    per second from first admission. Group only matching socket, endpoints,
+    direction, peer source, caller, image and measurement fields. No grouping
+    without socket or peer provenance or for delays of a second or more.
+    Coalescing omits repeats, never sums them or reduces live accounting.
+  - After sampling, admit up to 64 UDP operations per boot-clock second.
+    Reserve 64 of 256 queue slots for transitions. During rotation protect
+    up to 64 transitions against UDP operations. Expiry and alert pressure
+    still apply. The writer yields to alerts and normally appends at most
+    64 rows every 200 ms. Count budget refusals, expired tickets, failed
+    writes and sacrifices to alerts in `gaps.store`, not coalesced repeats.
+    Logs report omitted repeats without peers. History admission must leave
+    2 MiB for alerts plus 64 KiB for acknowledgements; pressure can clear
+    the entire history.
 - `scan_history`, `scan_findings`: reserved schema. On-demand results go
   to the caller; committed scan alerts use normal alert storage.
 - Planned `quarantine` index. Manual quarantine uses a private metadata
@@ -960,15 +978,18 @@ In the agent (P1.6.2, `crates/agent/src/alerts.rs`):
   time when it was already acknowledged. The operator comes from the
   connection's peer credentials. An unknown key is a distinct answer, not
   a failure.
-- **Write attempts.** Each failed attempt increments `alerts.store_failed`
-  or `alerts.update_failed`. For transient SQLite busy, locked, I/O or full
-  errors and selected transient system I/O errors, the worker can retry the
-  same transaction twice in place, 10 ms apart. Retries require a write
-  estimate at most 2 MiB, less than 1 s since the first attempt (including
-  suspend) and an alert service not stopping. These bounds limit starts,
-  not SQLite call duration. Capacity refusals, invalid evidence and missing
-  keys are final. Incident writes and audit finalization have separate
-  retry policies; no action is replayed.
+- **Write attempts.** Acquiring the alert insert/update lock has a 200 ms
+  busy timeout. A network history writer does not wait for another writer.
+  These are not I/O deadlines. On capacity refusal, reclaiming socket
+  history allows one immediate retry before reporting a failed attempt
+  (`alerts.store_failed` or `alerts.update_failed`). For transient SQLite
+  busy, locked, I/O or full errors and selected transient system I/O errors,
+  the worker can retry the same transaction twice in place, 10 ms apart.
+  Retries require an estimate of at most 2 MiB, less than 1 s since the
+  first attempt (including suspend) and an alert service not stopping.
+  These bounds limit starts, not SQLite call duration. A remaining capacity
+  refusal, invalid evidence or a missing key is final. Incident writes and
+  audit finalization have separate retry policies; no action is replayed.
 - **Dedupe after failure.** A terminal insert failure or missing repeat
   target sends the key back for the consumer to forget, subject to a
   bounded feedback queue (`alerts.forget_lost`). Other failed repeats keep
@@ -1057,21 +1078,27 @@ In the agent (P1.6.2, `crates/agent/src/alerts.rs`):
 **Optional network checks.** `network.list` distinguishes TCP state,
 listen and accept, UDP socket hooks, accounting, DNS packet and requester
 coverage, context, approved indicators, detection and retained reads.
-Source ages date admission to the worker queue, not delivery. A detector
-poll is a heartbeat, not a match. A history read dates neither a write nor
-a purge. The last two checks can become unknown after five idle seconds.
+Socket and DNS source ages date admission to the worker queue, not
+receipt by a client. A detector poll is a heartbeat, not a match. A
+history read dates neither a write nor a purge. The detector and history
+checks can become unknown after five seconds without a poll or read.
 `status` can report output checks even when a history read fails. A failed
 purge degrades `network_history` until maintenance succeeds. With history
 off or paused, `network_purge` reports the failure separately without
 reenabling reads or counting an invented row loss.
 
-- The `network_monitor` coverage check reports TCP state hook health.
-  `network.socket.udp_excluded` counts exclusions and unsupported endpoints
-  separately from losses. `network.socket.delivered` and
-  `network.socket.lost` are aggregate socket
-  counts, not packet drops. `alerts.network_observed` and `alerts.network_lost`
-  concern detector inputs and gaps. `alerts.network_stored` and
-  `alerts.network_store_lost` concern history writes and losses, not alert commits.
+- `status` and `network.list` report TCP state hook health under
+  `network_monitor`. `network.socket.delivered` counts socket records sent
+  to the feed. `network.socket.lost` aggregates known tracking, ring, field
+  and delivery gaps, not packet drops. `network.socket.udp_excluded` counts
+  excluded operations and unsupported endpoints separately. An excluded
+  worker can leave a tracking gap. `alerts.network_observed` and
+  `alerts.network_lost` concern detector inputs and gaps. `alerts.network_stored`
+  and `alerts.network_store_lost` concern history, not alert commits.
+- `network_auth` is a separate sensor in `status` when registered, not a
+  `network.list` policy bit. `seen`, `filtered`, `sent` and `dropped` count
+  reader and queue outcomes, not logins. Neither registration nor zero
+  drops proves that the journal supplies the required fields.
 - Compare like scopes only. Page gaps distinguish tracking, ring, invalid
   data, queues, history, traffic, DNS, store and activity. Counts can overlap
   or saturate. An absent count is unknown. Zero reported losses or `live`
@@ -1136,7 +1163,10 @@ A failed directory recheck preserves history. A new mark resets only that
 system root or home option until a later recheck. Neither checks file contents.
 Buffered or partial lines, control messages and list replies do not count
 as stream writes. Writing to one socket does not prove catch-up, client
-receipt or display. Loss, queue and history rows have no success age.
+receipt or display. Loss, queue and delivery history rows have no success
+age. `network_history` instead dates a successful retained read on the boot
+clock. On `network.list`, `udp_monitor` and `dns_queries` date evidence
+admissions, not the packet worker checks of the same names in `status`.
 
 ## Outputs
 
@@ -1220,6 +1250,7 @@ existing file; older configurations can omit new optional keys.
 | `agent.network_monitor` | `false` | boolean | TCP socket records and events, gates additional socket features | restart to enable |
 | `agent.network_accounting` | `false` | boolean; requires `network_monitor` | measured socket traffic | restart to enable |
 | `agent.network_detection` | `false` | boolean; requires `network_monitor` | audit live network evidence | restart to enable |
+| `agent.network_auth` | `false` | boolean; requires `network_detection` | selected local journal PAM outcomes | restart to enable |
 | `agent.scan_downloads` | `false` | boolean | live checks of direct Downloads entries | restart |
 | `agent.watch_user_persistence` | `false` | boolean | selected user startup and SSH authorization metadata | restart |
 | `store.retention_ms` | `7776000000` (90 days) | 1 to 3650 days | store retention (P5.3.3) | restart: the alerts thread takes the limits at start |
@@ -1277,11 +1308,12 @@ least one line of the longest size (1 MiB).
   values. Omit unsupported keys on older agents. `status` distinguishes
   requested and running packet and home settings from observed coverage.
 - **Network scope cuts.** While the socket monitor runs, a valid reload
-  can revoke the monitor, UDP, DNS, accounting or detection or shorten
-  retention. Disable dependent keys too. Restrictions apply before rule
-  loading and survive a refused rule replacement. They invalidate queued
-  evidence, in-memory windows and outstanding pages; sensor policy follows
-  on the reader's next pass. `network.list` reports effective scope.
+  can revoke the monitor, UDP, DNS, accounting, detection or authentication,
+  or shorten retention. Disable dependent keys too. Restrictions apply before
+  rule loading and survive a refused rule replacement. Socket scope changes
+  invalidate queues, windows and outstanding pages; sensor policy follows
+  on the reader's next pass. An auth-only opt-out gates queued auth events
+  and resets detector citations without clearing unrelated socket records.
   Restoring access requires restart. With the socket monitor off
   at startup, standalone packet settings remain restart-only. Disabling
   socket monitoring alone does not turn off separately enabled packet
