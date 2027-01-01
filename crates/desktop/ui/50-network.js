@@ -77,16 +77,20 @@ const observationScreen = (() => {
     const off = config?.effective_mode === 'off';
     const indicators = count === null ? 'not reported' : `${count} loaded`;
     const summary = `Destination IP indicators: ${indicators} · TCP hook: ${sensor}${off ? ' · Global mode: off' : ''}`;
-    const control = button(`Last snapshot · ${summary}${details ? ' · Check details' : ''}`, () => {
+    const attention = details ? 'Check details' : off ? 'Global mode off' : absent || detached || count === 0n ? 'Limited' : '';
+    const control = button(`IP checks${attention ? ` · ${attention}` : ''}`, () => {
       const stale = staleStatus(now) || configError?.title === 'Stale snapshot';
-      const notes = [el('strong', '', stale ? 'Current destination coverage unknown' : summary), el('small', stale ? 'shell-warning' : '',
+      const limits = el('details', 'shell-details');
+      limits.append(el('summary', '', 'List dates and monitoring gaps'));
+      const notes = [el('p', '', 'Syte can compare addresses with lists of known indicators. Loading a list does not turn on a rule.'),
+        el('strong', '', stale ? 'Current destination coverage unknown' : summary), el('small', stale ? 'shell-warning' : '',
         `${stale ? 'Stale status snapshot' : 'Last status snapshot'} · ${new Date(now).toLocaleTimeString()}. Refresh to check for changes.`),
         el('p', '', 'These are sampled socket holders, not connection history. IP matching uses outbound connection attempts, ' +
           'including refused attempts, and inbound TCP accepts when the agent reports them. A listener alone is not a match. ' +
           'The outbound hook does not establish inbound coverage. Check Traffic & history for scope and gaps. ' +
           'A match does not establish data transfer. UDP and Recent activity are separate from this rule.')];
       if (truncated) notes.push(el('small', 'shell-warning', 'Status counters truncated. Affected counts are unknown.'));
-      if (!stale) notes.push(
+      if (!stale) limits.append(
         el('p', '', validDates ? `Local IP lists loaded: ${lists}. Date concerns: ${concerns(dates)}. ` +
           'These generation dates do not establish trust or expire lists. Approved network lists have separate validity checks.' :
           'Local IP list dates: not reported. Counts are missing, incomplete or inconsistent.'),
@@ -101,16 +105,18 @@ const observationScreen = (() => {
       if (absent) notes.push(el('p', '', 'This agent build lacks the process sensor needed to observe outbound TCP attempts.'));
       else if (detached) notes.push(el('p', '', 'Without the TCP hook, the agent cannot observe outbound TCP attempts. ' +
         'Check the process sensor in the agent logs.'));
+      if (!stale) notes.push(limits);
       const policy = config ? 'Overrides can change the global default.' : 'Configuration unavailable; global mode unknown.';
-      notes.push(el('p', '', `Loaded indicators do not mean a rule is active. ${policy} ` +
+      notes.push(el('p', '', `${policy} ` +
         'In Rules, check the effective mode of LNX-C2-0001. ' +
         'Off skips evaluation. Audit only reports matches; it does not block connections.'),
         button('View rules', () => Desktop.go('rules')));
       Desktop.modal('Destination IP matching', ...notes);
     }, 'obs-destination');
     control.setAttribute('aria-haspopup', 'dialog');
-    control.classList.toggle('obs-warning', off || count === 0n || absent || detached || details);
-    control.append(icon('right', 14));
+    control.classList.toggle('obs-warning', Boolean(attention));
+    control.append(el('span', 'sr-only', `. Last snapshot · ${summary}`));
+    control.title = `Last snapshot · ${summary}`;
     return control;
   }
 
@@ -161,9 +167,9 @@ const observationScreen = (() => {
     const times = [`Started ${elapsed(start)} after boot`];
     if (flow.established !== undefined) times.push(`Setup ${elapsed(BigInt(flow.established) - start)}`);
     if (flow.closed !== undefined) times.push(`Start to close ${elapsed(BigInt(flow.closed) - start)}`);
-    item.append(el('strong', '', outcome), el('span', 'mono', `Remote ${flow.remote} · Connector PID ${flow.process.pid}`),
+    item.append(el('strong', '', outcome), el('span', '', `Remote ${flow.remote}`),
       el('small', '', times.join(' · ')), el('span', '', `Sent: ${byteSize(flow.sent)} · Received: ${byteSize(flow.received)}`),
-      exactValues('Connector and exact values', index, `Connector (PID@start) ${key(flow.process)}`,
+      exactValues('Connection details', index, `Connector (PID@start) ${key(flow.process)}`,
         `Started ${flow.started} · Established ${flow.established ?? 'unknown'} · Closed ${flow.closed ?? 'unknown'}`,
         `Bytes sent: ${flow.sent ?? 'unknown'} · Received: ${flow.received ?? 'unknown'}`));
     return item;
@@ -172,10 +178,10 @@ const observationScreen = (() => {
   function packetRow(packet, index) {
     const item = el('li');
     item.append(el('strong', '', packet.outbound ? 'Observed outgoing' : 'Observed incoming'),
-      el('span', 'mono', `Local ${packet.local} · Remote ${packet.remote}`),
+      el('span', '', `Remote ${packet.remote}`),
       el('small', '', `${elapsed(BigInt(packet.at))} after boot · Payload: ${byteSize(packet.bytes)}`));
-    if (packet.query !== undefined) item.append(el('span', 'mono', `DNS question: ${packet.query}`));
-    item.append(exactValues('Exact values', index, `At ${packet.at} · Payload: ${packet.bytes} B`));
+    if (packet.query !== undefined) item.append(el('span', '', `DNS question: ${packet.query}`));
+    item.append(exactValues('Packet details', index, `Local ${packet.local}`, `At ${packet.at} · Payload: ${packet.bytes} B`));
     return item;
   }
 
@@ -200,7 +206,7 @@ const observationScreen = (() => {
     report.setAttribute('role', 'status');
     const note = el('p');
     const list = el('ol');
-    panel.append(report, el('p', '', 'Separate from socket holders. Up to 64 recent records per protocol.'), note, list);
+    panel.append(report, list);
     let tcp = true;
 
     function describe() {
@@ -228,20 +234,23 @@ const observationScreen = (() => {
       if (stale || ['inactive', 'paused'].includes(udp)) datagrams = undefined;
       if (['disabled', 'paused'].includes(dns)) datagrams = datagrams?.map(({ query, ...packet }) => packet);
       const rows = tcp ? sample.tcp_flows : datagrams;
-      const summary = rows === undefined ? 'List not reported · activity unknown' :
-        rows.length ? `${rows.length} shown · newest first` : 'No entries in this snapshot';
-      report.replaceChildren(el('strong', '', `Last status · ${availability}`), el('div', '', summary));
+      const summary = rows === undefined ? 'List not reported. Recent activity is unknown.' :
+        rows.length ? `${rows.length} shown · newest first` : 'No entries in this snapshot. Refresh to check again.';
+      const details = el('details');
+      details.append(el('summary', '', 'What this sample covers'),
+        el('p', '', 'Separate from socket holders. Up to 64 recent records per protocol.'), note);
+      report.replaceChildren(el('div', '', summary), el('small', '', availability), details);
       const warnings = [sample.stale && 'Stale sample', stale && 'Stale status', pipeline?.truncated && 'Status counters truncated',
         cut && 'Coverage checks truncated', sample.incomplete && 'Partial sample; older activity may be omitted'];
-      if (warnings.some(Boolean)) report.append(el('div', 'shell-warning', warnings.filter(Boolean).join(' · ')));
+      if (warnings.some(Boolean)) report.insertBefore(el('div', 'shell-warning', warnings.filter(Boolean).join(' · ')), details);
       const failed = count('sensor.process.tcp.failed');
-      if (tcp && failed != null) report.append(el('small', '', `Failed connections observed since startup: ${failed} (not sensor loss)`));
+      if (tcp && failed != null) details.append(el('small', '', `Failed connections observed since startup: ${failed} (not sensor loss)`));
       if (!tcp && ctx.status.coverage && !stale) {
         for (const [key, label] of [['udp_monitor', 'UDP'], ['dns_queries', 'DNS']]) {
-          report.append(el('small', '', `${label} · ${agentCoverage.monitorSettings(ctx.status.coverage, key)}`));
+          details.append(el('small', '', `${label} · ${agentCoverage.monitorSettings(ctx.status.coverage, key)}`));
         }
       }
-      report.append(el('small', counts.some(([, n]) => n > 0n) ? 'shell-warning' : '',
+      details.append(el('small', counts.some(([, n]) => n > 0n) ? 'shell-warning' : '',
         `Gaps since startup — ${counts.map(([name, n]) => `${name}: ${n ?? 'unknown'}`).join(' · ')}`));
       if (tcp) return;
       const fields = ['kernel_dropped', 'recheck_discarded', 'other_discarded', 'stats_failed'].map(key => `network.udp.${key}`);
@@ -252,7 +261,7 @@ const observationScreen = (() => {
       const max = 18446744073709551615n;
       const sources = sum != null && count('network.udp.dropped') === (sum > max ? max : sum) ?
         `kernel: ${kernel} · address recheck discards: ${recheck} · other discards: ${other}` : 'unknown';
-      report.append(el('small', '', `Drop sources — ${sources}`),
+      details.append(el('small', '', `Drop sources — ${sources}`),
         el('small', statsFailed > 0n ? 'shell-warning' : '', `Failed stats reads: ${statsFailed ?? 'unknown'} (not packets)`));
     }
 
@@ -305,11 +314,12 @@ const observationScreen = (() => {
     const heading = el('summary', state ? 'obs-warning' : '');
     const title = state || (other.length ? 'Other sample limitations' : 'Sample details');
     heading.setAttribute('aria-label', title);
-    heading.append(icon('info'), el('span', 'obs-full', title),
-      el('span', 'obs-brief', stale ? 'Stale' : partial ? 'Partial' : other.length ? 'Limits' : 'Sample'), icon('down', 14));
+    heading.append(el('span', 'obs-full', title),
+      el('span', 'obs-brief', stale ? 'Stale' : partial ? 'Partial' : other.length ? 'Limits' : 'Sample'));
     const info = el('div', 'obs-notes');
     info.tabIndex = 0;
     info.append(el('h3', '', screen.title), el('p', '', screen.source), el('p', '', screen.scope),
+      el('p', '', `Sample age at last read: ${elapsed(BigInt(sample.age_ns))}.`),
       el('p', 'mono', `Observed (ns): ${sample.observed_ns} · age (ns): ${sample.age_ns}`),
       el('p', '', `Process keys: ${sample.offered} offered of ${sample.eligible} eligible · ${processes.length} with details · ${sample.sockets.length} socket holders`));
     if (sample.incomplete) info.append(el('p', '', 'The agent marked the overall sample incomplete.'));
@@ -330,7 +340,7 @@ const observationScreen = (() => {
   function inspect(panel, row, screen, origin, back, expire) {
     const stale = origin.stale();
     const head = el('header');
-    const heading = el('h2', 'mono', row.title);
+    const heading = el('h2', '', row.title);
     heading.tabIndex = -1;
     const close = button('', back, 'icon-button');
     close.setAttribute('aria-label', 'Back to list');
@@ -339,7 +349,7 @@ const observationScreen = (() => {
     head.append(el('span', stale ? 'obs-warning' : 'muted', stale ? 'Stale sample' : screen.detail), close);
     function facts(pairs) {
       const dl = el('dl');
-      for (const [name, value] of pairs) dl.append(el('dt', '', name), el('dd', 'mono', value));
+      for (const [name, value] of pairs) dl.append(el('dt', '', name), el('dd', '', value));
       return dl;
     }
     const process = row.process;
@@ -347,8 +357,7 @@ const observationScreen = (() => {
     const owner = el('section');
     owner.append(el('h3', '', `Process ${row.key.pid}`));
     const identity = [['Start (ns)', row.key.start_ns]];
-    if (process) identity.push(['Service', row.service || 'Not reported'],
-      ['Session leader', process.session_leader ? key(process.session_leader) : 'Not reported'],
+    if (process) identity.push(['Session leader', process.session_leader ? key(process.session_leader) : 'Not reported'],
       ['Network namespace', process.net_namespace || 'Not reported'],
       ['CPU ticks', process.cpu_ticks], ['RSS (bytes)', process.rss_bytes]);
     owner.append(facts(identity));
@@ -375,29 +384,33 @@ const observationScreen = (() => {
     const body = el('div', 'obs-facts');
     body.tabIndex = 0;
     const checksum = process?.executable?.package_checksum;
-    body.append(heading, facts([...row.fields, ['Package', pkg ? text(pkg) : 'Not reported'],
+    const technical = el('details', 'shell-details');
+    technical.append(el('summary', '', 'Technical details'), facts([...row.fields, ['Package', pkg ? text(pkg) : 'Not reported'],
       ['dpkg checksum', checksum === true ? 'Matches' : checksum === false ? 'Differs' : 'Unknown']]));
-    if (pkg) body.append(el('p', 'muted', 'Package: host dpkg path owner, not proof of integrity or trust. ' +
+    if (pkg) technical.append(el('p', 'muted', 'Package: host dpkg path owner, not proof of integrity or trust. ' +
       'This path match does not establish ownership of the running executable or files inside a container. ' +
       'The comparison uses the checksum recorded by dpkg. A match does not establish trust, and a difference alone does not show malware.'));
-    body.append(el('p', 'muted', screen.note), owner);
+    technical.append(el('p', 'muted', screen.note), owner);
+    body.append(heading, el('p', 'muted', row.description),
+      facts([...row.overview, ['Service', row.service || 'Not reported']]), technical);
     panel.replaceChildren(head, body, actions);
     return heading;
   }
 
-  function record(row, grouped, choose) {
+  function record(row, { group, order }, choose) {
     const cell = button('', choose, 'obs-grid obs-record');
     const main = el('span', 'obs-main');
-    main.append(el('strong', row.file ? '' : 'mono', row.title));
-    if (row.file) main.append(el('small', 'mono', row.subtitle));
-    const owner = el('span', 'obs-owner');
-    const pid = el('span', '', `PID ${row.key.pid}`);
-    const service = el('span', grouped ? 'obs-group' : '', row.service || 'No service reported');
-    if (grouped) owner.append(service, pid);
-    else owner.append(pid, service);
-    const extra = el('span', 'obs-extra', row.size || row.subtitle);
-    if (row.peer) extra.append(el('small', 'mono', ` Peer ${row.peer}`));
-    cell.append(main, el('span', 'obs-tag mono', row.tag), extra, owner, icon('right', 14));
+    const service = row.service || 'No service reported';
+    const primary = group ? service : row.title;
+    const secondary = group ? row.title : row.file ? row.subtitle : row.service;
+    main.append(el('strong', '', primary));
+    if (secondary && secondary !== primary) main.append(el('small', '', secondary));
+    const extra = el('span', 'obs-extra', row.file ? (group ? row.subtitle : service) : row.subtitle);
+    if (row.peer) extra.append(el('small', '', ` ${row.peer}`));
+    const tag = el('span', 'obs-tag', row.size || `${row.tag} · ${row.port}`);
+    if (order === 'PID') tag.append(el('small', '', `PID ${row.key.pid}`));
+    else if (row.usage) tag.append(el('small', '', row.usage));
+    cell.append(main, extra, tag);
     cell.tabIndex = -1;
     cell.setAttribute('aria-pressed', 'false');
     return cell;
@@ -426,9 +439,8 @@ const observationScreen = (() => {
     chips.setAttribute('aria-label', `Filter ${screen.title.toLowerCase()}`);
     const tests = { All: () => true, ...screen.tests };
     for (const name of Object.keys(tests)) chips.append(button(name, () => { filters.test = name; draw(); }));
-    const count = el('span', 'obs-count muted');
     const status = el('div', 'obs-status');
-    status.append(count, disclosure);
+    status.append(disclosure);
     const options = el('div', 'obs-options');
     const toggle = button('Filters', () => expand(toggle.getAttribute('aria-expanded') !== 'true'), 'obs-toggle');
     function expand(open) {
@@ -439,16 +451,17 @@ const observationScreen = (() => {
       expand(false);
       (selected || list.querySelector('button')).focus();
     }, 'obs-show shell-link'));
-    bar.append(field, toggle, options, status);
+    bar.append(field, toggle, options);
     if (destination) bar.append(destination);
+    bar.append(status);
 
     const browser = el('div', 'obs-browser');
     const table = el('div', 'panel obs-table');
     const columns = el('div', 'obs-grid obs-columns');
     columns.setAttribute('aria-hidden', 'true');
-    const owner = el('span', 'obs-owner');
-    columns.append(el('span', 'obs-main', screen.columns[0]), el('span', 'obs-tag', screen.columns[1]),
-      el('span', 'obs-extra', screen.columns[2]), owner);
+    const primary = el('span', 'obs-main');
+    const extra = el('span', 'obs-extra');
+    columns.append(primary, extra, el('span', 'obs-tag', screen.columns[2]));
     const list = el('div', 'obs-list');
     list.setAttribute('role', 'group');
     list.setAttribute('aria-label', `${screen.title}. Use Up and Down to browse, Enter for details, Escape to return.`);
@@ -523,20 +536,19 @@ const observationScreen = (() => {
       for (const chip of chips.querySelectorAll('button')) chip.setAttribute('aria-pressed', String(chip.textContent === filters.test));
       const active = Number(filters.test !== 'All') + Number(filters.group) + Number(sort.selectedIndex !== 0);
       toggle.textContent = active ? `Filters (${active})` : 'Filters';
-      count.textContent = `${hits.length} of ${rows.length} ${screen.title.toLowerCase()}`;
-      announce(`${state} ${count.textContent}`);
-      owner.textContent = filters.group ? 'Service' : 'Process';
-      table.classList.toggle('obs-grouped', filters.group);
+      announce(`${state} ${hits.length} of ${rows.length} ${screen.title.toLowerCase()}`);
+      primary.textContent = filters.group ? 'Service' : screen.columns[0];
+      extra.textContent = filters.group && screen.route === 'files' ? 'Path' : screen.columns[1];
       columns.hidden = !hits.length;
       const index = hits.findIndex(row => row.id === filters.id);
       if (index < 0) filters.open = false;
       selected = null;
-      list.replaceChildren(...hits.map((row, i) => record(row, filters.group, () => select(i, true))));
+      list.replaceChildren(...hits.map((row, i) => record(row, filters, () => select(i, true))));
       pages.reset(hits.length, Math.max(0, index));
       if (!hits.length) {
         detail.hidden = true;
         detail.replaceChildren();
-        list.append(el('p', 'muted', 'No matches in this sample.'), button('Clear filters', () => {
+        list.append(el('p', 'muted', `No ${screen.title.toLowerCase()} match these filters in this sample.`), button('Clear filters', () => {
           filters.query = search.value = '';
           filters.test = 'All';
           draw();
@@ -557,7 +569,7 @@ const observationScreen = (() => {
       const network = screen.route === 'network';
       if (network) {
         const evidence = ctx.selected === 'evidence';
-        ctx.tools.append(button(evidence ? 'Socket holders' : 'Traffic & history', () => {
+        ctx.tools.append(button(evidence ? 'Network sample' : 'Traffic & history', () => {
           if (!ctx.signal.aborted) Desktop.go('network', evidence ? null : 'evidence');
         }, 'net-switch'));
         if (evidence) return networkEvidence.render(root, ctx, { key, byteSize, elapsed });
@@ -631,7 +643,7 @@ const observationScreen = (() => {
         const resource = socket ? [socket.inode, socket.connection.protocol, socket.connection.local, socket.connection.remote] : row.file.id;
         row.id = JSON.stringify([ctx.status.host_id, sample.boot_id, row.identity, resource]);
         row.search = [row.identity, row.service, row.tag, row.title, row.subtitle, socket?.tcp_state,
-          ...row.fields.map(pair => pair[1])].join(' ').toLowerCase();
+          ...row.overview.map(pair => pair[1]), ...row.fields.map(pair => pair[1])].join(' ').toLowerCase();
       }
       const origin = {
         boot_id: sample.boot_id, signal: ctx.signal,
@@ -643,8 +655,8 @@ const observationScreen = (() => {
       const destination = network ? networkControls(ctx, sample, datagrams) : null;
       if (!rows.length) {
         const message = state ? 'No records returned. Coverage is uncertain; refresh for another sample.' : screen.empty;
+        page.append(el('p', '', message), disclosure, button('Refresh', Desktop.refresh));
         if (destination) page.append(destination);
-        page.append(disclosure, el('p', 'muted', message), button('Refresh', Desktop.refresh));
         announce(`${state} ${screen.title}. ${message}`);
         return;
       }
@@ -667,14 +679,14 @@ const observationScreen = (() => {
     bound_inactive: 'Bound inactive'
   };
   observationScreen({
-    route: 'network', title: 'Socket holders', detail: 'Local endpoint',
-    columns: ['Local endpoint', 'Protocol', 'State / peer'],
-    source: 'Local TCP and UDP sample · One record per socket holder',
+    route: 'network', title: 'Network sockets', detail: 'Network details',
+    columns: ['Application', 'Status and remote address', 'Local port'],
+    source: 'A snapshot of TCP and UDP sockets. Each row shows one process holding a socket, not a history of connections.',
     scope: 'A shared socket can appear more than once. Short-lived sockets and sockets in unreadable or unsampled network namespaces can be missed.',
     note: 'The network namespace belongs to the holder and does not prove where the socket was created. A sampled socket cannot tell you traffic direction, bytes transferred, connection history or whether an attempt succeeded.',
-    empty: 'No socket holders in this sample. Refresh to check another sample.',
-    placeholder: 'State, address or PID',
-    search: 'State, address, port, PID, service or path',
+    empty: 'No programs with network sockets were reported. Refresh to check another sample.',
+    placeholder: 'Search apps or addresses',
+    search: 'Application, state, address, port, PID, service or path',
     orders: {
       'Local port': (a, b) => portOf(a.socket.connection.local) - portOf(b.socket.connection.local),
       'Peer port': (a, b) => remotePort(a.socket.connection.remote) - remotePort(b.socket.connection.remote)
@@ -693,11 +705,18 @@ const observationScreen = (() => {
       const peer = c.remote === undefined ? null : endpoint(c.remote);
       const tag = c.protocol.toUpperCase();
       const status = tag === 'UDP' ? 'Not applicable (UDP)' : socket.listening ? 'Listening' : states[socket.tcp_state] ?? 'Unknown';
+      const path = process?.executable?.path;
+      const name = typeof path === 'string' && Desktop.text(path).split('/').pop();
+      const title = name || (process?.service && Desktop.text(process.service)) || 'Unnamed application';
+      const port = portOf(local);
+      const subtitle = tag === 'UDP' ? (peer ? 'Remote address' : 'No remote address') : status === 'Unknown' ? 'Unknown status' : status;
+      const description = socket.listening && tag === 'TCP' ? `Listening for TCP connections on port ${port}.` :
+        tag === 'UDP' ? `UDP on port ${port}. This sample does not show whether data was sent or received.` :
+          `TCP on port ${port} · ${subtitle}`;
       return {
-        socket, process, tag, peer, key: socket.owner, title: local,
-        subtitle: tag === 'UDP' ? (peer ? '' : 'No peer') : status,
-        fields: [['Protocol', tag], ['State', status], ['Local', local], ['Peer', peer || 'None reported'],
-          ['Inode', socket.inode], ['Executable', Desktop.text(process?.executable?.path)]]
+        socket, process, tag, peer, port, title, subtitle, description, key: socket.owner,
+        overview: [['Local', local], ['Peer', peer || 'None reported'], ['Executable', Desktop.text(path)]],
+        fields: [['Protocol', tag], ['State', status], ['Inode', socket.inode]]
       };
     })
   });

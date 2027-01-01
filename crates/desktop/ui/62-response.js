@@ -6,11 +6,28 @@ const RecordViews = (() => {
   const wall = ns => new Date(Number(BigInt(ns) / 1000000n)).toISOString().slice(0, 23).replace('T', ' ') + ' UTC';
   const filters = { query: '', choice: '' };
 
+  const actions = {
+    'alert.acknowledge': 'Acknowledge alert', 'alert.reopen': 'Reopen alert',
+    'allowlist.add': 'Add exception', 'allowlist.remove': 'Remove exception', 'allowlist.expire': 'Expire exception',
+    kill: 'Stop process', kill_tree: 'Stop process and children', suspend: 'Pause process',
+    suspend_tree: 'Pause process and children', resume: 'Resume process', quarantine: 'Quarantine file',
+    restore: 'Restore file', block_ip: 'Block IP address', unblock: 'Remove block', block_exec: 'Prevent program launch'
+  };
+  const labels = {
+    ok: 'Successful', pending: 'Pending', done: 'Completed', simulated: 'Simulated', refused: 'Refused', failed: 'Failed',
+    path: 'File path', hash: 'File hash', lineage: 'Process chain', user: 'User', rule: 'Rule'
+  };
+  const actors = { agent: 'Syte', operator: 'Operator', rule: 'Rule' };
+  const date = new Intl.DateTimeFormat(undefined, {
+    month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC'
+  });
+  const timestamp = ns => date.format(Number(BigInt(ns) / 1000000n));
+
   function action(row) {
     const { seq, at, action, actor, dry_run, outcome, alert, allowlist } = row;
     const recorded = wall(at);
-    const facts = [['Sequence', seq], ['Recorded', recorded], ['Actor', actor],
-      ['Outcome', outcome], ['Dry run', dry_run ? 'Yes' : 'No']];
+    const title = actions[action.replace(/^manual\./, '')] ?? action;
+    const facts = [['Recorded', recorded], ['Requested by', actors[actor]], ['Dry run', dry_run ? 'Yes' : 'No']];
     if (outcome === 'pending') facts.push(['Intent', action === 'block_exec' ?
       'Experimental pre-exec denial requested. No final result recorded. Execution may have been allowed.' :
       'No final result recorded. The effect is unknown.']);
@@ -22,7 +39,8 @@ const RecordViews = (() => {
     if (allowlist != null) {
       facts.push(['Entry ID', allowlist.id], ['Scope', allowlist.scope]);
     }
-    return { choice: outcome, title: action, alertId, facts, actor, recorded, badge: dry_run ? 'Dry run' : '' };
+    const technical = [['Action', action], ['Sequence', seq], ['Actor', actor], ['Outcome', outcome]];
+    return { choice: outcome, title, alertId, facts, technical, actor: actors[actor], recorded: timestamp(at), badge: dry_run ? 'Dry run' : '' };
   }
 
   function audit(root, ctx, state, quarantine) {
@@ -30,9 +48,9 @@ const RecordViews = (() => {
       name: quarantine ? 'quarantine' : 'response', read: Desktop.actions, collection: 'actions',
       source: quarantine ? 'Quarantine actions' : 'Action history', project: action,
       filter: 'outcomes', choices: quarantine ? outcomes.slice(1) : outcomes,
-      columns: [quarantine ? 'Request' : 'Action', 'Actor', 'Outcome', 'Recorded (UTC)'],
-      context: quarantine || el('small', '', 'Action history, not current state. Pending means intent only.'),
-      note: 'The local action log shows requests and recorded results, not current state. Names, raw targets and reasons are not included.'
+      columns: [quarantine ? 'Request' : 'Action', 'Requested by', 'Result', 'Recorded (UTC)'],
+      context: quarantine || el('small', '', 'Past requests and their results. Pending requests have no confirmed result.'),
+      note: 'This record describes a past request, not the current state. The log omits names, targets and reasons.'
     });
   }
 
@@ -64,7 +82,7 @@ const RecordViews = (() => {
     const field = el('label', 'records-search');
     const search = el('input');
     search.type = 'search';
-    search.placeholder = 'Search batch';
+    search.placeholder = spec.name === 'allowlist' ? 'Search exceptions' : 'Search actions';
     search.setAttribute('aria-label', `Search ${source.toLowerCase()} in this batch`);
     search.maxLength = 128;
     search.value = state.query;
@@ -72,7 +90,7 @@ const RecordViews = (() => {
     const select = el('select');
     select.setAttribute('aria-label', `Filter by ${spec.filter} in this batch`);
     for (const choice of ['', ...spec.choices]) {
-      const option = el('option', '', choice || `All ${spec.filter}`);
+      const option = el('option', '', labels[choice] || `All ${spec.filter}`);
       option.value = choice;
       select.append(option);
     }
@@ -119,9 +137,7 @@ const RecordViews = (() => {
         .map(row => ({ id: row.seq ?? row.id, ...spec.project(row, now) }));
       if (before !== state.before) state.selected = undefined;
       state.before = before;
-      const n = data[spec.collection].length;
-      const unit = spec.collection === 'actions' ? 'action' : 'entry';
-      coverage.textContent = `${before ? 'Older' : 'Newest'} batch · ${n} ${n === 1 ? unit : spec.collection}`;
+      coverage.textContent = before ? 'Older records' : data.next_before ? 'Latest records' : '';
       paging.replaceChildren();
       if (before) paging.append(button('Newest', () => load()));
       if (data.next_before) paging.append(button('Older', () => load(data.next_before)));
@@ -166,7 +182,6 @@ const RecordViews = (() => {
       if (!state.open) return;
       const header = el('header');
       const back = button('Back to list', backToList, 'records-back');
-      back.prepend(icon('right', 16));
       header.append(back, tag(record));
       if (record.badge) header.append(el('span', 'records-tag warm', record.badge));
       const body = el('section', 'records-scroll');
@@ -174,10 +189,16 @@ const RecordViews = (() => {
       body.tabIndex = 0;
       const heading = el('h2', '', record.title);
       heading.tabIndex = -1;
-      const facts = el('dl');
-      for (const [name, value] of record.facts) facts.append(el('dt', '', name), el('dd', 'mono', value));
-      body.append(heading, facts);
-      if (record.alertId) body.append(button('Open alert', () => go('alerts', record.alertId)));
+      function fields(pairs, style = '') {
+        const facts = el('dl');
+        for (const [name, value] of pairs) facts.append(el('dt', '', name), el('dd', style, value));
+        return facts;
+      }
+      body.append(heading, fields(record.facts));
+      if (record.alertId) body.append(button('Open alert', () => go('alerts', record.alertId), 'shell-link'));
+      const details = el('details');
+      details.append(el('summary', '', 'Record details'), fields(record.technical, 'mono'));
+      body.append(details);
       body.append(el('p', 'muted', spec.note));
       detail.append(header, body);
       if (focus) heading.focus({ preventScroll: true });
@@ -188,12 +209,13 @@ const RecordViews = (() => {
       state.choice = select.value;
       const query = state.query.trim().toLowerCase();
       matches = rows.filter(r => (!state.choice || r.choice === state.choice) && (!query ||
-        [r.title, r.badge, ...r.facts.map(pair => pair[1])].some(s => s.toLowerCase().includes(query))));
+        [r.title, r.badge, labels[r.choice], ...r.facts.concat(r.technical).map(pair => pair[1])].some(s => s.toLowerCase().includes(query))));
       list.replaceChildren();
       columns.hidden = !matches.length;
       if (!matches.length) {
-        const empty = el('p', 'records-empty muted', rows.length ? 'No matches in this batch. Clear the search or filter.' :
-          `No ${source.toLowerCase()} in this batch.`);
+        const empty = el('div', 'records-empty muted');
+        empty.append(icon(spec.name, 28), el('strong', '', rows.length ? 'No matching records' : `No ${source.toLowerCase()} here`),
+          el('span', '', rows.length ? 'Try a different search or filter.' : paging.childElementCount ? 'Check another set of records.' : 'There’s nothing to show yet.'));
         empty.setAttribute('role', 'status');
         list.append(empty);
       }
@@ -202,18 +224,16 @@ const RecordViews = (() => {
         item.tabIndex = -1;
         if (spec.collection === 'actions') {
           const main = el('span', 'records-main');
-          main.append(el('strong', '', record.title), el('small', '', `#${record.id}`));
+          main.append(el('strong', '', record.title), el('small', 'records-compact', `${record.recorded} UTC`));
           const outcome = el('span', 'records-outcome');
           outcome.append(tag(record));
           if (record.badge) outcome.append(el('small', '', record.badge));
           item.append(main, el('span', 'records-actor', record.actor), outcome,
-            el('span', 'records-time', record.recorded.slice(0, 19)));
+            el('span', 'records-time', record.recorded));
         } else {
-          item.append(el('strong', 'records-value mono', record.value), tag(record),
-            el('span', `records-expiry${record.badge ? ' warm' : ''}`, record.badge ? 'Expired' : record.expiry.slice(0, 19)),
-            el('small', 'records-id', `#${record.id}`));
+          item.append(el('strong', 'records-value', record.value), tag(record),
+            el('span', `records-expiry${record.badge ? ' warm' : ''}`, record.badge ? 'Expired' : record.expiry));
         }
-        item.append(icon('right'));
         list.append(item);
       });
       const previous = matches.findIndex(r => r.id === state.selected);
@@ -246,9 +266,9 @@ const RecordViews = (() => {
 
   function tag(record) {
     const tone = record.choice === 'failed' ? 'hot' : ['pending', 'simulated', 'refused'].includes(record.choice) ? 'warm' : '';
-    return el('span', `records-tag ${tone}`, record.choice);
+    return el('span', `records-tag ${tone}`, labels[record.choice]);
   }
 
   register('response', (root, ctx) => audit(root, ctx, filters));
-  return { audit, browse, wall };
+  return { audit, browse, wall, timestamp, labels };
 })();

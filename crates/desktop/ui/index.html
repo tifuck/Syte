@@ -21,7 +21,7 @@
     </div>
     <button id="host" aria-haspopup="dialog">
       <span class="host-dot"></span>
-      <span><strong>Local host</strong><small id="connection">Connecting…</small></span>
+      <span><strong>This device</strong><small id="connection">Connecting…</small></span>
     </button>
     <nav id="sections" aria-label="Sections"></nav>
     <button id="modes" aria-haspopup="dialog">
@@ -48,7 +48,11 @@
       <button id="bell" class="icon-button" aria-label="Notifications" title="Notifications" aria-haspopup="dialog"></button>
     </header>
     <main id="main" tabindex="0" aria-labelledby="screen-title">
-      <div id="notice" hidden><span id="notice-text"></span><button id="newer" hidden>Load newer alerts</button></div>
+      <div id="notice" hidden>
+        <details id="history-info"><summary>Limited alert history</summary></details>
+        <span id="notice-text"></span>
+        <button id="newer" hidden>Load newer alerts</button>
+      </div>
       <div id="screen"></div>
     </main>
   </div>

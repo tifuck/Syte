@@ -1,23 +1,53 @@
 .overview {
   --cloud: clamp(78px, 13vh, 144px);
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   align-content: start;
   gap: var(--gap);
-  padding: 22px var(--gutter);
+  padding: clamp(14px, 3vh, 32px) var(--gutter);
   min-width: 0;
+  max-width: 1360px;
+  margin: auto;
+  --inset: clamp(16px, 1.8vw, 26px);
 }
+.overview > :not(.ov-section), .overview:has(.ov-section[open]) > .ov-section { grid-column: 1 / -1; }
 .overview header, .overview .ov-browse, .overview .ov-more, .overview .ov-inspect {
   display: flex;
   align-items: center;
   gap: 8px;
 }
 .overview header { flex-wrap: wrap; gap: 6px 14px; min-height: var(--control); }
-.overview header h2 { margin-right: auto; }
-.overview .ov-intro { justify-content: space-between; flex-wrap: nowrap; }
-.overview .ov-read h2 { font-size: clamp(22px, 2.2vw, 30px); letter-spacing: -.035em; margin-bottom: 4px; }
-.overview .ov-read small { display: flex; align-items: center; gap: 8px; }
-.overview .ov-read small::before, .overview .ov-dot, .overview .ov-legend::before, .overview .ov-marker::after {
+.overview header h2 { margin-right: auto; font-size: 17px; }
+.overview .ov-intro {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  background: radial-gradient(ellipse 38% 140% at 82% 50%, #303963, transparent), #1b2032;
+  border: 1px solid #353d5c;
+  border-radius: 18px;
+  padding: clamp(20px, 3.6vh, 38px) clamp(24px, 3vw, 44px);
+}
+.overview .ov-summary { width: 68%; }
+.overview .ov-emblem {
+  position: absolute;
+  z-index: -1;
+  width: 36%;
+  top: 50%;
+  right: 0;
+  transform: translateY(-50%);
+  fill: none;
+  stroke: currentColor;
+  color: var(--accent);
+}
+.overview .ov-status, .overview .ov-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.overview .ov-status { font-size: 13px; font-weight: 550; color: var(--muted); }
+.overview .ov-status small { font-weight: 400; border-left: 1px solid var(--edge); padding-left: 12px; margin-left: 2px; }
+.overview .ov-active { color: var(--ok); }
+.overview .ov-intro h2 { font-size: clamp(25px, 2.6vw, 36px); letter-spacing: -.04em; margin: 10px 0 4px; }
+.overview .ov-intro p { color: #c3cce0; text-wrap: pretty; }
+.overview .ov-actions { margin-top: 22px; }
+.overview .ov-actions button { padding-inline: 18px; }
+.overview .ov-status::before, .overview .ov-dot, .overview .ov-legend::before {
   display: block;
   content: '';
   flex: none;
@@ -26,11 +56,10 @@
   border-radius: 50%;
   background: var(--muted);
 }
-#console:has(#host.connected) .overview .ov-read small::before { background: var(--ok); }
-.overview .ov-browse { flex: none; }
-.overview .ov-more { background: transparent; border: 0; padding: 4px 6px; gap: 4px; font-weight: 550; }
-.overview .ov-more .icon { color: var(--muted); }
-.overview .ov-more[aria-expanded="true"] .icon { transform: rotate(180deg); }
+.overview .ov-status::before { background: currentColor; }
+.overview .ov-more { background: transparent; color: var(--accent); border: 0; padding: 4px 6px; font-weight: 550; }
+.overview .ov-more[aria-expanded]::before { content: '+'; font-size: 18px; }
+.overview .ov-more[aria-expanded="true"]::before { content: '−'; }
 .overview .ov-threat { color: var(--hi); }
 .overview .ov-warn { color: var(--mid); }
 .overview .ov-note { display: block; margin: 8px 0; color: var(--muted); }
@@ -41,17 +70,30 @@
 
 .overview .ov-atlas {
   display: grid;
-  grid-template-columns: minmax(0, 1.65fr) minmax(285px, 1fr);
-  gap: 24px;
-  align-items: start;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  gap: var(--gap);
 }
-.overview .ov-atlas, .overview .ov-strip, .overview .ov-activity {
-  border-top: 1px solid var(--line);
-  padding-top: 12px;
+.overview .ov-atlas > :only-child { grid-column: 1 / -1; }
+.overview .ov-atlas > section { padding: calc(var(--inset) - 6px) var(--inset); }
+.overview .ov-section > summary {
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 14px var(--inset);
+  min-height: 62px;
+  scroll-margin: var(--gap);
+  border-radius: 14px;
 }
+.overview .ov-section > summary:hover { background: var(--raise); }
+.overview .ov-section > summary::before { order: 1; margin-left: auto; }
+.overview .ov-section > summary .icon { color: var(--accent); }
+.overview .ov-section > summary strong { font-size: 15px; }
+.overview .ov-map, .overview .ov-read { padding: var(--inset); border-top: 1px solid var(--line); }
+.overview .ov-read { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap); }
+.overview .ov-read .shell-health { margin: 0; }
+.overview .ov-read details { border-top: 1px solid var(--line); }
 .overview .ov-map { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .overview .ov-legend { display: inline-flex; align-items: center; gap: 6px; }
-.overview .ov-legend::before, .overview .ov-marker::after { background: var(--hi); }
+.overview .ov-legend::before { background: var(--hi); }
 .overview .ov-map .ov-legend::before {
   width: 10px;
   height: 11px;
@@ -92,12 +134,11 @@
 .overview .ov-inspect { padding-top: 10px; border-top: 1px solid var(--line2); }
 .overview .ov-inspect select { flex: 1; min-width: 0; width: 0; text-overflow: ellipsis; }
 
-.overview .ov-review { min-width: 0; }
-.overview .ov-review .ov-more { margin: 6px 0 0 -6px; }
+.overview .ov-review > details, .overview .ov-review #notice { border-top: 1px solid var(--line); }
 .overview .ov-review header { margin-bottom: 4px; }
 .overview .ov-finding, .overview .ov-link {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   width: 100%;
   align-items: center;
   justify-content: stretch;
@@ -113,7 +154,7 @@
   gap: 4px 10px;
   padding-block: 14px;
 }
-.overview .ov-finding + .ov-finding, .overview .ov-sub, .overview details { border-top: 1px solid var(--line2); }
+.overview .ov-finding + .ov-finding { border-top: 1px solid var(--line2); }
 .overview .ov-dot { background: currentColor; }
 .overview .ov-finding strong, .overview .ov-link span {
   display: -webkit-box;
@@ -122,8 +163,8 @@
   overflow: hidden;
 }
 .overview .ov-meta { grid-column: 2 / -1; }
+.overview .ov-finding:hover:not(:disabled), .overview .ov-link:hover:not(:disabled) { background: transparent; color: var(--accent); }
 .overview .ov-link small { max-width: 10em; }
-.overview .ov-sub { margin-top: 16px; padding-top: 12px; }
 .overview .shell-probes { margin-top: 6px; }
 
 .overview .ov-strip { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
@@ -152,7 +193,6 @@
 .overview .ov-investigate { display: grid; justify-items: end; font-size: 13px; }
 .overview summary { padding: 9px 0; min-height: var(--control); cursor: pointer; }
 .overview summary:hover { background-color: var(--raise); }
-.overview summary::marker { color: var(--muted); }
 .overview .ov-review summary { font-size: 13px; color: var(--muted); }
 .overview .ov-gauge {
   display: grid;
@@ -160,32 +200,22 @@
   gap: 12px;
   align-items: center;
 }
-.overview .ov-gauge::-webkit-details-marker { display: none; }
-.overview .ov-gauge::before {
-  content: '';
-  width: 5px;
-  height: 5px;
-  border: solid var(--muted);
-  border-width: 1px 1px 0 0;
-  transform: rotate(45deg);
-}
-.overview details[open] .ov-gauge::before { transform: rotate(135deg); }
 .overview .ov-gauge svg { width: 100%; height: 4px; background: var(--line); border-radius: 2px; fill: var(--muted); }
 .overview .ov-gauge small { text-align: right; }
-.overview details dl {
+.overview .ov-sensors dl {
   display: grid;
   grid-template-columns: minmax(0, 1fr) fit-content(48%);
   gap: 6px 12px;
   padding: 2px 0 12px 18px;
   font-size: 13px;
 }
-.overview details dd { text-align: right; }
+.overview .ov-sensors dd { text-align: right; }
 
 .overview .ov-plot { display: grid; gap: 8px; padding-top: 12px; }
 .overview .ov-bars {
   display: flex;
   justify-content: center;
-  height: clamp(144px, 20vh, 220px);
+  height: clamp(104px, 16vh, 168px);
   gap: 4px;
   border-bottom: 1px solid var(--line);
   background: repeating-linear-gradient(to top, transparent 0, transparent calc(25% - 1px), var(--line2) calc(25% - 1px), var(--line2) 25%);
@@ -204,8 +234,9 @@
 }
 .overview .ov-bars button:hover { background: var(--raise); }
 .overview .ov-bars button span { min-height: 32px; white-space: nowrap; }
-.overview .ov-marker::after { margin: 2px auto; }
-.overview .ov-bars svg { flex: 1; width: 100%; min-height: 0; fill: var(--muted); }
+.overview .ov-bars button:not(:hover, :focus-visible) span { visibility: hidden; }
+.overview .ov-bars svg { flex: 1; width: 80%; min-height: 0; fill: var(--accent); }
+.overview .ov-bars .ov-marker + svg { fill: var(--hi); }
 .overview .ov-bars button:hover svg { fill: var(--text); }
 .overview .ov-axis { display: flex; justify-content: space-between; }
 .overview .ov-plot .ov-legend { justify-self: end; }
@@ -214,17 +245,25 @@
 @media (max-width: 1059px) {
   .overview .ov-inspect small { display: none; }
   .overview { --cloud: clamp(72px, 12vh, 94px); }
-  .overview .ov-atlas { grid-template-columns: minmax(0, 1.24fr) minmax(282px, 1fr); gap: 18px; }
+  .overview .ov-summary { width: 76%; }
+  .overview .ov-emblem { width: 26%; }
   .overview .ov-hive { column-gap: 4px; }
   .overview .ov-caption { font-size: 13px; gap: 5px; }
   .overview .ov-finding { column-gap: 8px; padding-block: 10px; }
   .overview .ov-bars { gap: 2px; }
-  .overview .ov-bars button span { min-height: 42px; }
-  .overview .ov-bars button .ov-wide { writing-mode: vertical-rl; }
+  .overview .ov-section > summary { display: grid; grid-template-columns: auto 1fr auto; gap: 2px 12px; padding-block: 10px; }
+  .overview .ov-section > summary small { grid-area: 2 / 2; }
+  .overview .ov-section > summary .icon { grid-area: 1 / 1 / 3; }
+  .overview .ov-section > summary::before { grid-area: 1 / 3 / 3; }
 }
 @media (max-height: 700px) {
   .overview { padding-block: 12px; gap: 8px; }
-  .overview .ov-atlas, .overview .ov-strip, .overview .ov-activity { padding-top: 8px; }
+  .overview .ov-intro { padding: 15px var(--inset); }
+  .overview .ov-intro h2 { margin-top: 5px; }
+  .overview .ov-actions { margin-top: 12px; }
+  .overview .ov-section > summary { padding-block: 10px; min-height: 48px; }
+  .overview .ov-atlas > section { padding-block: 8px; }
+  .overview .ov-plot { padding-top: 4px; gap: 4px; }
   .overview .ov-map { gap: 6px; }
   .overview .ov-hive { row-gap: 4px; }
   .overview .ov-family { padding-block: 0; }
@@ -232,10 +271,11 @@
   .overview .ov-finding { padding-block: 9px; }
   .overview .ov-inspect { padding-top: 6px; }
 }
-@media (min-width: 860px) and (max-height: 700px) {
-  .overview .ov-strip { grid-template-columns: 146px minmax(0, 1fr); align-items: center; }
-  .overview .ov-strip header { flex-direction: column; align-items: start; gap: 0; }
-  .overview .ov-strip header .ov-more { margin-left: -6px; }
+@media (max-width: 650px) {
+  .overview .ov-summary { width: 100%; }
+  .overview .ov-emblem { display: none; }
+  .overview .ov-intro { padding: 18px; background: #1b2032; }
+  .overview { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 859px) {
   .overview { padding-block: 14px; }
@@ -255,8 +295,4 @@
   .overview .ov-bars { gap: 1px; }
   .overview .ov-bars button { font-size: 12px; }
 }
-@media (max-width: 409px) {
-  .overview { --cloud: 58px; }
-  .overview .ov-browse { width: var(--control); padding: 0; justify-content: center; }
-  .overview .ov-browse span { display: none; }
-}
+@media (max-width: 409px) { .overview { --cloud: 58px; } }

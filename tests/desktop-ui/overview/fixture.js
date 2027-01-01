@@ -43,7 +43,7 @@ window.addEventListener('DOMContentLoaded', () => {
       const main = document.getElementById('main');
       const menu = document.getElementById('menu');
       const toolbar = document.getElementById('topbar');
-      const last = document.querySelector('.ov-activity');
+      const last = document.querySelector('.overview > :last-child');
       const key = (target, key) => target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
       function frame() {
         const doc = document.scrollingElement;
@@ -342,7 +342,11 @@ window.addEventListener('DOMContentLoaded', () => {
           });
           assert(terms[0].nextElementSibling.matches('.settings-mode'), 'Effective mode lost its pill');
         }
-        assert(box?.offsetHeight && box.scrollWidth <= box.clientWidth + 1, 'Missing or clipped status');
+        const details = box?.closest('details');
+        const toggle = details?.querySelector(':scope > summary');
+        assert(toggle?.offsetHeight && !details.open, 'Missing monitoring details or diagnostics open by default');
+        toggle.click();
+        assert(details.open && box.offsetHeight && box.scrollWidth <= box.clientWidth + 1, 'Missing or clipped status');
         const has = phrase => box.textContent.includes(phrase);
         const health = page.querySelector('.shell-health').textContent;
         const writes = box.querySelector('.shell-delivery');
@@ -500,6 +504,19 @@ window.addEventListener('DOMContentLoaded', () => {
         }
       }
       check(retention ? '1 open in loaded records' : '100 open in loaded records', 'Newer alerts may be missing.');
+      const notice = document.querySelector('.ov-review #notice');
+      if (!notice?.offsetHeight || !notice.querySelector('#newer').offsetHeight || !notice.querySelector('#history-info > summary').offsetHeight) {
+        throw new Error('Limited history and the next read must stay accessible beside the alert count');
+      }
+      Desktop.go('processes');
+      if (notice.offsetHeight || document.querySelector('#main > #notice:not([hidden])')) throw new Error('Routine alert limits became a global warning');
+      document.querySelector('#bell').click();
+      const dialog = document.querySelector('#overlay[open]');
+      if (!dialog?.innerText.includes('Newer alerts may be missing.') || !dialog.innerText.includes('Load newer alerts')) {
+        throw new Error('Partial history is missing from notifications');
+      }
+      dialog.close();
+      Desktop.go('overview');
       await Desktop.refresh();
       if (retention) {
         check('1 open in loaded records', 'History truncated');
@@ -577,7 +594,10 @@ window.addEventListener('DOMContentLoaded', () => {
     window.checkOverviewCoverage = () => {
       const assert = (ok, message) => { if (!ok) throw new Error(message); };
       const box = document.querySelector('.ov-pipeline');
-      assert(box?.offsetHeight && box.scrollWidth <= box.clientWidth && document.querySelector('#ov-sensors').hidden,
+      const summary = box?.closest('details')?.querySelector(':scope > summary');
+      assert(summary?.offsetHeight && !box.closest('details').open, 'Diagnostics should start collapsed');
+      summary.click();
+      assert(box.closest('details').open && box.offsetHeight && box.scrollWidth <= box.clientWidth && document.querySelector('#ov-sensors').hidden,
         'Coverage must fit outside the collapsed sensor details');
       const health = document.querySelector('.ov-read .shell-health');
       assert((interrupted ? healthBefore : health?.textContent) === 'Agent health: ok', 'Core health changed');

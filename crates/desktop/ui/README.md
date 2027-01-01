@@ -33,7 +33,9 @@ basic Overview, Alerts and Processes reads and missing-view explanations.
 Never register a dummy render function.
 
 `render(root, ctx)` may return a promise. The shell owns loading, failed status,
-retry, stale and partial notices. Each successful refresh, route change and range
+retry, stale and partial notices. Normal alert history limits belong with
+Overview, Alerts and notifications. Read failures stay visible across routes.
+Each successful refresh, route change and range
 change **replaces** the contents of `root` and `ctx.tools` (top bar slot) and
 aborts the previous `ctx.signal`. Treat inputs as read-only. Check
 `ctx.signal.aborted` after every await **before** touching the shared nodes;

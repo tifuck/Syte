@@ -38,7 +38,7 @@ visible Fixture label, use UTC and capture the same states at 1280×800,
   menu button must stay visible throughout. Use real wheel input or browser
   automation that sends trusted wheel events, not `dispatchEvent` or stills.
   Repeat separately in the installed GTK/WebKit window.
-- Select PID 580 and inspect it; expect `{pid: 580, start_ns: '80'}`.
+- Open **Process map**, select PID 580 and inspect it; expect `{pid: 580, start_ns: '80'}`.
   Click the PID 501 cell; expect `{pid: 501, start_ns: '1'}`. Open both
   review cards and verify the full boot ID plus `/5` and `/4` respectively.
   Activate a bucket in **Alerts over time**, inspect a reviewed record, then
@@ -60,6 +60,7 @@ visible Fixture label, use UTC and capture the same states at 1280×800,
      key, show a different-boot notice and disable Inspect. Choose another
      row; the notice clears and Inspect opens that exact process.
 - `quiet`: loaded alerts empty; process map and sensor totals unchanged.
+  Open **Monitoring details** and **Startup capabilities**.
   Check `kernel.btf` is marked required and `bpf.lsm` shows its reason
   without degrading health. Check Explore processes. Compare shared `empty`,
   `alerts-denied`, `processes-timeout`, `partial`, `seeding`, `truncated`,

@@ -30,26 +30,29 @@ and [coverage](../status/README.md#install-and-use-the-desktop).
   [tray states](../../crates/ctl/README.md#status-indicator).
 - Minimum size: 16 px. Below 24 px use the mark without the app icon tile.
 
-## Tokens (Monochrome)
+## Tokens (Slate)
 
-Greys and white carry the interface. Color only marks state.
+Slate surfaces separate navigation from content. Periwinkle marks actions
+and selected controls. Reserve red, amber and mint for status.
 
 | Token | Value | Use |
 | --- | --- | --- |
-| `bg` | `#111214` | window background |
-| `side` | `#0C0D0F` | sidebar |
-| `panel` | `#181A1D` | surfaces |
-| `raise` | `#292C30` | hover, current route, chips |
-| `picked` | `#363B43` | selected records |
-| `line` | `#30353C` | surface borders |
-| `line2` | `#272B31` | dividers |
-| `edge` | `#424952` | fields and dialogs |
-| `text` | `#F3F5F8` | primary text and actions |
-| `muted` | `#AEB7C3` | secondary text |
-| `dim` | `#727B87` | decoration only |
-| `hi` | `#FF8888` | high severity, attention |
-| `mid` | `#F1C078` | medium severity, warnings |
-| `ok` | `#7CDBB8` | connected, not a protection guarantee |
+| `bg` | `#10131B` | window background |
+| `side` | `#0C0F16` | sidebar |
+| `panel` | `#181C27` | surfaces |
+| `raise` | `#222837` | hover, current route, chips |
+| `picked` | `#313954` | selected records |
+| `line` | `#2E3545` | surface borders |
+| `line2` | `#252C3B` | dividers |
+| `edge` | `#40495C` | fields and dialogs |
+| `text` | `#F3F5FC` | primary text and actions |
+| `muted` | `#AAB4C9` | secondary text |
+| `dim` | `#77849E` | decoration only |
+| `accent` | `#B2BAFF` | links, active controls and focus |
+| `tint` | `#272E4C` | selected navigation and filters |
+| `hi` | `#FF979B` | high severity, attention |
+| `mid` | `#F4C080` | medium severity, warnings |
+| `ok` | `#75DBBB` | connected, not a protection guarantee |
 
 Soft fills for chips and tags mix the state color at 10 to 16% into the
 background. A light theme can be added later from the same token names.
@@ -59,28 +62,32 @@ background. A light theme can be added later from the same token names.
 - Geist for text; Geist Mono for paths, hashes, addresses, process IDs and
   command lines. Both SIL Open Font License 1.1. Use local fonts only,
   with system sans-serif and monospace fallbacks. No Google Fonts requests.
-- Sizes: 14 px body, 13 px secondary, 16 px section headings, 20 px route
-  title, 22 to 30 px Overview heading. Use tabular figures for numbers.
-- Match field, select and button heights (36 px, 44 px for coarse pointers).
+- Sizes: 14 px body, 13 px secondary, 16 px section headings, 22 px route
+  title, 25 to 36 px Overview heading. Use tabular figures for numbers.
+- Match field, select and button heights (38 px, 44 px for coarse pointers).
   Keep native select behavior but draw the same box and chevron across engines.
-- Spacing: 12 to 32 px gutters, 12 to 18 px between panels, 12 px panel
-  radius, 8 px control radius. Select with neutral fill, not an edge stripe.
+- Spacing: 12 to 32 px gutters, 12 to 18 px between panels, 14 px panel
+  radius, 9 px control radius. Select with neutral fill, not an edge stripe.
 - Use short transitions for navigation, disclosures and dialogs; no transition
   delays input. Respect `prefers-reduced-motion` including while refreshing.
 
 ## Layout
 
-**Groups + Atlas.** Keep the local host, Monitor (Overview, Alerts, Processes,
+**Sidebar and workspace.** Keep the device status, Monitor (Overview, Alerts, Processes,
 Network, Files), Respond (Quarantine, Allowlist, Response log), Configure
 (Rules, Settings) and response mode together. Mode explanations are not
-switches (ADR-0006). The 212 px sidebar becomes 188 px below 1060 px, and a
+switches (ADR-0006). The 216 px sidebar becomes 188 px below 1060 px, and a
 drawer at 760 px or less or below 500 px tall. The toolbar holds the title,
 command search (Ctrl K), applicable alert range, refresh and notifications.
 
-Overview leads with the observed process count and a hex map grouped by
-parent. Place the review queue beside the map, then sensor totals and
-last-seen alert activity. Stack map and queue at compact widths. Process
-identity, coverage and missing-data warnings take precedence over decoration.
+Overview leads with monitoring status and alerts to review. Place recent
+alerts beside the last-seen chart and stack them on narrow windows. Keep
+the parent map and monitoring details one expansion away. Show routine
+history limits beside alerts, not as device-wide errors.
+
+Lead with the program, finding, file or requested action. Keep exact IDs
+and diagnostics available in details. Use plus and minus marks for
+expandable sections, with visible labels and native keyboard behavior.
 
 Alerts, Processes (List), Network, Files, Quarantine, Allowlist, Response log
 and Rules reserve space for page controls outside the list. Fit complete rows

@@ -1,9 +1,6 @@
-.obs-files .obs-detail h2, .obs-files .obs-detail dd { white-space: pre-wrap; }
-@container (min-width: 600px) {
-  .obs-files .obs-grid { grid-template-columns: minmax(0, 2fr) 64px 100px minmax(0, 1fr) 14px; }
-  .obs-files .obs-grouped .obs-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) 64px 100px 14px; }
-}
-@container (max-width: 599px) {
-  .obs-files .obs-record .obs-main { grid-row: 1 / span 2; align-self: center; }
+.obs-files .obs-grid { grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr) minmax(80px, .4fr); }
+.obs-files .obs-record .obs-extra { color: var(--muted); }
+@container (max-width: 480px) {
+  .obs-files .obs-grid { grid-template-columns: minmax(0, 1fr) auto; }
   .obs-files .obs-record .obs-extra { display: none; }
 }

@@ -135,10 +135,11 @@ const agentCoverage = (() => {
       d?.degraded || d?.over_budget || observed === 'degraded' ? 'degraded' :
         wrote && observed === 'live' ? 'write verified' : 'unknown';
     const summary = el('summary', state === 'degraded' || state === 'unavailable' ? 'shell-warning' : '', `Alert delivery: ${state}`);
-    if (d) summary.append(` · losses: ${d.losses} · retries: ${d.retries} · episodes: ${d.episodes}`,
-      d.over_budget ? ' · over budget' : '', ` · Last verified write: ${wrote ? `${d.last_write_age_s} s ago` : 'unknown'}`);
+    details.append(summary);
+    if (d) details.append(el('p', '', `Delivery losses: ${d.losses} · retries: ${d.retries} · episodes: ${d.episodes}` +
+      (d.over_budget ? ' · over budget' : '') + ` · Last verified write: ${wrote ? `${d.last_write_age_s} s ago` : 'unknown'}`));
     const count = key => values.get(`alerts.${key}`) ?? 'unknown';
-    details.append(summary, el('p', '', `Committed alerts: ${count('stored')} · updates: ${count('updated')}`),
+    details.append(el('p', '', `Committed alerts: ${count('stored')} · updates: ${count('updated')}`),
       el('p', '', `Writes refused: ${count('store_refused')} · failed: ${count('store_failed')}`),
       el('p', '', `Updates refused: ${count('update_refused')} · failed: ${count('update_failed')}`),
       el('p', '', `Lost feedback: ${count('forget_lost')} · Incident writes failed: ${count('incidents_record_failed')} · lost: ${count('incidents_record_lost')}`),
@@ -217,32 +218,82 @@ const agentCoverage = (() => {
   const sensorFields = [['seen', 'Records seen'], ['sent', 'Accepted'], ['filtered', 'Filtered'], ['dropped', 'Dropped']];
   const totalOf = (sensors, key) => sensors.reduce((sum, s) => sum + BigInt(s[key]), 0n);
 
-  function intro(ctx, title) {
+  function emblem() {
+    const image = svg('svg', { class: 'ov-emblem', viewBox: '-150 -105 300 210', 'aria-hidden': true });
+    for (const r of [58, 83, 111, 140]) image.append(svg('circle', { r, opacity: 28 / r }));
+    image.append(svg('circle', { r: 71, 'stroke-dasharray': '1 7', 'stroke-width': 2, opacity: 0.5 }));
+    for (let i = 0; i < 6; i++) {
+      const orbit = svg('g', { transform: `rotate(${60 * i - 15}) translate(83 0)` });
+      orbit.append(svg('circle', { r: 8, fill: 'var(--tint)', 'stroke-opacity': 0.45 }),
+        svg('circle', { r: 3, fill: 'currentColor' }));
+      image.append(orbit);
+    }
+    image.append(svg('path', { d: 'M0 -39Q16 -28 33 -26V-5Q33 25 0 41Q-33 25 -33 -5V-26Q-16 -28 0 -39Z',
+      fill: 'var(--tint)', 'stroke-width': 2.5 }), svg('circle', { r: 13, 'stroke-width': 3 }),
+      svg('circle', { r: 5, fill: 'currentColor' }));
+    return image;
+  }
+
+  function intro(ctx, open, status, diagnostics) {
     const head = el('header', 'ov-intro');
-    const read = el('div', 'ov-read');
-    const health = Desktop.health(ctx.status);
-    read.append(title, el('small', '', `Local host · ${clock.format(ctx.now)} · Up ${uptime(ctx.status.uptime_ns)}`), health);
-    const browse = button('', () => go('processes'), 'ov-browse');
-    browse.append(el('span', '', 'Process list'), icon('processes', 18));
-    browse.title = 'Process list';
-    browse.setAttribute('aria-label', browse.title);
-    head.append(read, browse);
-    return { head, health };
+    const count = open.length;
+    const limited = ctx.partial || ctx.truncated;
+    const unknown = ctx.findings.some(a => a.state === 'unknown');
+    const title = ctx.alertError ? 'Alerts unavailable' : count ? `${count} alert${count === 1 ? '' : 's'} to review` :
+      unknown ? 'Some alerts have no status' : limited ? 'No open alerts in this view' : 'No open alerts in this range';
+    const description = ctx.alertError ? 'Syte couldn’t read your alerts. Try refreshing.' : limited ?
+      'Only loaded records are shown. There may be more alerts.' : unknown ?
+        'Alerts with an unknown status aren’t counted as open.' : count ?
+          'Open an alert to see what happened and which programs were involved.' :
+          'You can still review past alerts and routine activity.';
+    const action = ctx.alertError ? button('Retry', refresh, 'shell-link') :
+      button(count ? 'Review alerts' : 'View alerts', () => go('alerts'), 'shell-link');
+    const actions = el('div', 'ov-actions');
+    actions.append(action);
+    const read = el('div', 'ov-summary');
+    read.append(status, el('h2', '', title), el('p', '', description), actions);
+    if (ctx.status.health_problems?.length !== 0) {
+      actions.append(button('Check monitoring', () => {
+        diagnostics.open = true;
+        diagnostics.firstElementChild.focus();
+      }));
+    }
+    head.append(read, emblem());
+    return head;
+  }
+
+  const expandedSections = new Set();
+
+  function section(label, symbol, note) {
+    const details = el('details', 'ov-section panel');
+    const summary = el('summary');
+    summary.append(icon(symbol, 20), el('strong', '', label), note);
+    details.append(summary);
+    details.open = expandedSections.has(label);
+    details.addEventListener('toggle', () => {
+      if (!details.isConnected) return;
+      if (details.open) {
+        if (!expandedSections.has(label)) summary.scrollIntoView({ block: 'start' });
+        expandedSections.add(label);
+      } else expandedSections.delete(label);
+    });
+    return details;
   }
 
   let showSensors = false;
 
-  function coverage(ctx, health) {
+  function coverage(ctx, health, status) {
     const box = el('div', 'ov-pipeline');
     const report = el('div');
     const links = el('div', 'ov-investigate');
     const network = button('Network', () => go('network'), 'ov-more');
     const host = button('Host details', () => document.getElementById('host').click(), 'ov-more');
-    for (const link of [network, host]) link.append(icon('right', 14));
     links.append(network, host);
     box.append(report, links);
     function stale() {
       health.remove();
+      status.className = 'ov-status';
+      status.textContent = 'Monitoring status unavailable';
       if (report.contains(document.activeElement)) network.focus();
       report.replaceChildren(el('small', '', 'Coverage and loss totals unknown. Refresh the stale snapshot.'));
     }
@@ -309,7 +360,7 @@ const agentCoverage = (() => {
     return { box, stale };
   }
 
-  function strip(ctx, health) {
+  function strip(ctx, health, monitoring) {
     const { status } = ctx;
     const sensors = items(status.sensors);
     const details = sensorPanel(status, sensors);
@@ -318,7 +369,6 @@ const agentCoverage = (() => {
       details.hidden = !showSensors;
       toggle.setAttribute('aria-expanded', String(showSensors));
     }, 'ov-more');
-    toggle.append(icon('down'));
     toggle.setAttribute('aria-controls', details.id);
     toggle.setAttribute('aria-expanded', String(showSensors));
     details.hidden = !showSensors;
@@ -337,7 +387,7 @@ const agentCoverage = (() => {
     }
     bar.append(stats);
     if (status.sensors?.truncated) bar.append(el('p', 'ov-note ov-warn', 'Sensor list truncated. Totals cover reported sensors only.'));
-    const { box, stale } = coverage(ctx, health);
+    const { box, stale } = coverage(ctx, health, monitoring);
     bar.append(box, details);
     return { bar, stale };
   }
@@ -345,9 +395,9 @@ const agentCoverage = (() => {
   function age(now, lastSeen) {
     const m = Math.floor((now - lastSeen) / 60000);
     if (m < 0) return 'Future';
-    if (m < 1) return '<1m';
-    if (m < 60) return `${m}m`;
-    return m < 1440 ? `${Math.floor(m / 60)}h` : `${Math.floor(m / 1440)}d`;
+    if (m < 1) return 'Just now';
+    if (m < 60) return `${m} min ago`;
+    return m < 1440 ? `${Math.floor(m / 60)} hr ago` : `${Math.floor(m / 1440)}d ago`;
   }
 
   function finding(a, now) {
@@ -356,10 +406,12 @@ const agentCoverage = (() => {
     const when = el('small', '', age(now, a.lastSeen));
     when.title = new Date(a.lastSeen).toLocaleString();
     const meta = el('small', 'ov-meta');
-    const pid = a.body.alert.proc?.key?.pid;
-    meta.append(el('span', tone, a.severity), ` · ${a.state}`);
-    if (Number.isSafeInteger(pid)) meta.append(` · PID ${pid}`);
-    meta.append(` · ${a.rule}`);
+    const process = a.body.alert.proc?.snapshot;
+    const severity = a.severity.charAt(0).toUpperCase() + a.severity.slice(1);
+    meta.append(el('span', tone, `${severity} priority`));
+    if (process?.name || process?.exe) meta.append(` · ${processName(process)}`);
+    if (a.state === 'reopened') meta.append(' · Reopened');
+    meta.append(el('span', 'sr-only', ` · ${a.rule}`));
     row.title = `${a.title}\n${meta.textContent}`;
     row.append(el('span', `ov-dot ${tone}`), el('strong', '', a.title), when, meta);
     return row;
@@ -367,7 +419,7 @@ const agentCoverage = (() => {
 
   function alertLink(a) {
     const row = button('', () => focusAlert(a), 'ov-link');
-    row.append(el('span', '', a.title), el('small', '', `${a.severity} · ${a.state}`), icon('right', 14));
+    row.append(el('span', '', a.title), el('small', '', `${a.severity} · ${a.state}`));
     return row;
   }
 
@@ -376,24 +428,15 @@ const agentCoverage = (() => {
   function review(ctx, open) {
     const incomplete = ctx.partial || ctx.truncated;
     const count = `${open.length} open${incomplete ? ' in loaded records' : ''}`;
-    const box = panel('Review', 'ov-review', el('small', '', ctx.alertError ? 'Unavailable' : count));
+    const box = panel('Recent alerts', 'ov-review panel', el('small', '', ctx.alertError ? 'Unavailable' : count));
     if (ctx.alertError) {
-      box.append(el('p', 'ov-note', `${ctx.alertError.title}. ${ctx.alertError.message}`), button('Retry', refresh, 'ov-retry'));
-    } else if (incomplete) {
-      box.append(el('small', 'ov-note', ctx.partial ? 'Newer alerts may be missing.' : 'History truncated. Some alerts may be missing.'));
-    } else if (!open.length) {
-      const message = !ctx.allAlerts.length ? 'The agent returned no alerts.' : !ctx.alerts.length ?
-        'No loaded alerts in this range. Change the time range to see other records.' : !ctx.findings.length ?
-          'Only activity loaded in this range.' : 'No known open alerts in this range.';
-      box.append(el('p', 'ov-note', message));
-    }
-    if (ctx.alertError || !ctx.alerts.length) {
-      if (!ctx.alertError) box.append(button('Explore processes', () => go('processes'), 'ov-retry'));
-      const probes = Desktop.capabilityRows(ctx.status.capabilities);
-      probes.classList.add('ov-scroll');
-      probes.tabIndex = 0;
-      box.append(el('h3', 'ov-sub', 'Startup capabilities'), probes);
+      box.append(el('p', 'ov-note', 'You can still explore the processes observed on this device.'),
+        button('Explore processes', () => go('processes'), 'ov-retry'));
       return box;
+    }
+    if (!ctx.alerts.length && !incomplete) {
+      const message = ctx.allAlerts.length ? 'Try a longer time range to see earlier alerts.' : 'Syte hasn’t received any alerts yet.';
+      box.append(el('p', 'ov-note', message), button('Explore processes', () => go('processes'), 'ov-retry'));
     }
     for (const a of open.slice(0, 3)) box.append(finding(a, ctx.now));
     const others = ctx.findings.filter(a => !isOpen(a));
@@ -401,16 +444,19 @@ const agentCoverage = (() => {
       const other = el('details');
       other.open = showOther ?? !open.length;
       other.addEventListener('toggle', () => { showOther = other.open; });
-      other.append(el('summary', '', 'Other loaded alerts'), ...others.slice(0, 3).map(alertLink));
+      other.append(el('summary', '', 'Other alerts'), ...others.slice(0, 3).map(alertLink));
       box.append(other);
     }
     if (ctx.alerts.length > ctx.findings.length) {
-      box.append(el('small', 'ov-note', 'See the Activity filter in Alerts for first-seen paths and informational file content changes.'));
+      box.append(el('small', 'ov-note', 'First-seen program paths and routine file changes appear under Activity in Alerts.'));
     }
-    const all = button('All alerts', () => go('alerts'), 'ov-more');
-    all.append(icon('right'));
-    box.append(all);
     return box;
+  }
+
+  function processName(p) {
+    if (p?.name) return text(p.name);
+    if (p?.exe) return text(p.exe).split('/').pop() || text(p.exe);
+    return p?.unit ? text(p.unit) : 'Unnamed process';
   }
 
   // A parent or finding only identifies a process within the same boot, by both fields.
@@ -426,7 +472,7 @@ const agentCoverage = (() => {
       const id = keyOf(p.parent);
       if (!byParent.has(id)) {
         const parent = byKey.get(id);
-        const name = parent?.name ? `${text(parent.name)} · ${p.parent.pid}` : id ? `PID ${p.parent.pid}` : 'Parent unknown';
+        const name = parent ? processName(parent) : id ? `Unknown parent (${p.parent.pid})` : 'Parent unknown';
         byParent.set(id, { name, rows: [] });
       }
       byParent.get(id).rows.push(p);
@@ -486,7 +532,7 @@ const agentCoverage = (() => {
         const { x, y } = points[i];
         const linked = links.has(keyOf(p.key));
         const parent = parents.has(keyOf(p.key));
-        const name = `${text(p.name)} · PID ${p.key.pid}${linked ? ' · Open alert' : ''}${parent ? ' · Parent' : ''}`;
+        const name = `${processName(p)} · PID ${p.key.pid}${linked ? ' · Open alert' : ''}${parent ? ' · Parent' : ''}`;
         const cell = svg('g', { transform: `translate(${x} ${y})`, class: linked ? 'ov-linked' : parent ? 'ov-parent' : 'ov-cell' });
         const title = svg('title', {});
         title.textContent = name;
@@ -494,7 +540,8 @@ const agentCoverage = (() => {
         if (linked) cell.append(svg('circle', { r: 2.5 }));
         cell.addEventListener('click', () => inspect(p));
         image.append(cell);
-        const option = el('option', '', `${name} · start ${p.key.start_ns} ns`);
+        const option = el('option', '', name);
+        option.title = `${name} · start ${p.key.start_ns} ns`;
         options.append(option);
         cells.push({ cell, p, linked });
       });
@@ -520,7 +567,7 @@ const agentCoverage = (() => {
       missing?.remove();
       remember(selected.p);
       selected.cell.classList.add('ov-selected');
-      picker.title = picker.selectedOptions[0].textContent;
+      picker.title = picker.selectedOptions[0].title;
     }
     picker.addEventListener('change', updateSelection);
     updateSelection();
@@ -555,7 +602,10 @@ const agentCoverage = (() => {
     if (snapshot.seeding) flags.push('Startup pending');
     if (snapshot.incomplete) flags.push('Incomplete coverage');
     if (snapshot.truncated) flags.push('Snapshot truncated');
-    if (flags.length) box.append(el('small', 'ov-coverage ov-warn', flags.join(' · ')));
+    if (flags.length) {
+      title.append(' (partial)');
+      box.append(el('small', 'ov-coverage ov-warn', flags.join(' · ')));
+    }
     const sameBoot = selection && selection.host === ctx.status.host_id && selection.boot === snapshot.boot_id;
     const previous = sameBoot && rows.find(p => p.key.pid === selection.pid && p.key.start_ns === selection.start_ns);
     let missing;
@@ -583,8 +633,8 @@ const agentCoverage = (() => {
   }
 
   function activity(ctx) {
-    const title = el('small', '', `${ctx.findings.length} loaded by last seen`);
-    const box = panel('Alerts over time', 'ov-activity', title);
+    const title = el('small', '', `${ctx.findings.length} loaded`);
+    const box = panel('Alerts over time', 'ov-activity panel', title);
     const heading = box.querySelector('h2');
     heading.id = 'ov-activity-title';
     box.setAttribute('aria-labelledby', heading.id);
@@ -629,7 +679,7 @@ const agentCoverage = (() => {
       const art = svg('svg', { viewBox: '0 0 20 100', preserveAspectRatio: 'none', 'aria-hidden': true });
       art.append(svg('rect', { x: 0, y: 100 - height, width: 20, height, rx: 1.5 }));
       const marker = el('span', open ? 'ov-marker' : '', bin.length);
-      if (bin.length >= 10) marker.classList.add('ov-wide');
+      if (open) art.append(svg('circle', { cx: 10, cy: 100 - height + 5, r: 3, fill: 'var(--bg)' }));
       bar.append(marker, art);
       bars.append(bar);
     });
@@ -708,16 +758,29 @@ const agentCoverage = (() => {
   Desktop.register('overview', async (root, ctx) => {
     const open = ctx.findings.filter(isOpen);
     const page = el('div', 'overview');
-    const title = el('h2', '', 'Observed processes');
+    const title = el('small', '', 'Reading processes…');
     title.setAttribute('aria-live', 'polite');
-    const atlas = el('div', 'ov-atlas');
-    const map = panel('By parent', 'ov-map');
+    const map = panel('Grouped by parent', 'ov-map', button('Process list', () => go('processes'), 'ov-browse'));
     map.append(el('p', 'ov-note', 'Reading observed processes…'));
-    atlas.append(map, review(ctx, open));
-    const { head, health } = intro(ctx, title);
-    const { bar, stale } = strip(ctx, health);
-    page.append(head, atlas, bar);
-    if (!ctx.alertError && ctx.findings.length) page.append(activity(ctx));
+    const programs = section('Process map', 'processes', title);
+    programs.append(map);
+    const problems = ctx.status.health_problems;
+    const state = !problems ? 'Status unavailable' : problems.length ? 'Monitoring limited' : 'Monitoring active';
+    const status = el('div', `ov-status${problems?.length ? ' ov-warn' : problems ? ' ov-active' : ''}`, state);
+    status.append(el('small', '', `Updated ${clock.format(ctx.now)}`));
+    const diagnostic = section('Monitoring details', 'settings', el('small', '', `Running for ${uptime(ctx.status.uptime_ns)}`));
+    const health = Desktop.health(ctx.status);
+    const read = el('div', 'ov-read');
+    read.append(health);
+    const { bar, stale } = strip(ctx, health, status);
+    const probes = el('details');
+    probes.append(el('summary', '', 'Startup capabilities'), Desktop.capabilityRows(ctx.status.capabilities));
+    read.append(bar, probes);
+    diagnostic.append(read);
+    const atlas = el('div', 'ov-atlas');
+    atlas.append(review(ctx, open));
+    if (!ctx.alertError && ctx.findings.length) atlas.append(activity(ctx));
+    page.append(intro(ctx, open, status, diagnostic), atlas, programs, diagnostic);
     root.append(page);
     // Wheeling over the toolbar does not give the scroll region keyboard focus.
     const main = document.getElementById('main');

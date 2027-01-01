@@ -12,10 +12,10 @@
   flex: 1;
   min-width: 0;
   min-height: 0;
-  padding: clamp(8px, 2vh, 20px) var(--gutter);
+  padding: clamp(10px, 3vh, 28px) var(--gutter);
 }
 .page-list {
-  --page-row: 56px;
+  --page-row: 64px;
   flex: 1 1 0;
   min-height: 0;
   padding: 0;
@@ -29,6 +29,8 @@
   margin: 0;
   flex: none;
 }
+.page-list > button:hover:not(:disabled) { background-color: var(--raise); }
+@media (max-height: 700px) { .page-list { --page-row: 56px; } }
 .page-list > button:focus-visible { outline-offset: -3px; }
 .page-footer {
   flex: none;
@@ -36,7 +38,7 @@
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
-  padding: 5px 12px;
+  padding: 7px 16px;
   min-height: 48px;
   border-top: 1px solid var(--line);
   color: var(--muted);

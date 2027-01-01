@@ -656,7 +656,9 @@ and restore, kills and firewall actions [remain unverified live](REMAINING.md#3-
   log, rules and settings. Overview and Settings share the CLI's health
   assessment and show coverage, delivery and the last manual scan summary.
   Startup probes mark required capabilities and show reported details.
-  Groups navigation and the Atlas overview lead to
+  Overview puts alerts before the expandable process map and monitoring
+  details. Processes and Network lead with names when available; exact
+  keys remain in details. The sidebar links to
   [eight adaptive lists](../../crates/desktop/ui/README.md#list-pages). Page
   controls stay visible as the list resizes, independently of agent batches.
   Settings pairs each configured and effective mode label with its value.

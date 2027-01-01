@@ -19,7 +19,7 @@ sh "$out/tests/desktop-ui/assemble.sh" --fixture > "$out/rules.html"
 Open `rules.html` locally. Capture both routes at 1280×800, 900×600 and 450 CSS
 pixels wide. Append `?case=NAME` to exercise the following cases:
 
-- Default: expand Pack & counters; check missing status counters, exact generation,
+- Default: expand Rule sources; check missing status counters, exact generation,
   matching override, policy `protect` but effective `audit`, and disabled and
   deprecated rules. Use Next/Previous. Search `TEST-65` before and after Load more;
   only the second read returns this local rule. Check title, source and technique
@@ -75,7 +75,7 @@ rules remain in audit. No response controls should appear.
 
 Open Rules in a fresh `rules.html?case=NAME` for each case below. Once the
 rows appear, run `window.checkRuleIpQuality()` in the console. It opens
-**Pack & counters** and returns `true` or throws. Verify all text fits by
+**Rule sources** and returns `true` or throws. Verify all text fits by
 scrolling the dialog at 450×300. Each case has 42 IP indicators and four
 local IOC skips across all types, independent of the loaded IP list count.
 
