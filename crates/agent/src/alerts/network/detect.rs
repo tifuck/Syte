@@ -274,6 +274,14 @@ fn active<'a, T>(hit: &Hit<'a, T>, value: IndicatorValue<'a>) -> ActiveIndicator
     }
 }
 
+impl Drop for Detection {
+    fn drop(&mut self) {
+        if let Some(net) = self.link.net.get() {
+            net.disconnect_detection();
+        }
+    }
+}
+
 impl Detection {
     pub(super) fn new(link: Arc<Link>, live: Receiver<Live>, boot: BootId) -> Self {
         Self {
@@ -454,7 +462,14 @@ impl Detection {
         let findings = self
             .detector
             .observe_with(fact, now.unwrap_or(fact.wall), listed);
-        self.raise(findings, trigger, "live socket record", path, stamper);
+        self.raise(
+            findings,
+            record.executable,
+            trigger,
+            "live socket record",
+            path,
+            stamper,
+        );
     }
 
     fn dns(&mut self, dns: &DnsEvidence, path: &mut AlertPath, stamper: &mut EventStamper) {
@@ -471,12 +486,13 @@ impl Detection {
         let findings = self
             .detector
             .observe_dns(dns, mono, now.unwrap_or(wall), listed);
-        self.raise(findings, None, "live DNS question", path, stamper);
+        self.raise(findings, None, None, "live DNS question", path, stamper);
     }
 
     fn raise(
         &mut self,
         findings: Vec<NetworkFinding>,
+        image: Option<FileId>,
         trigger: Option<EventKey>,
         basis: &str,
         path: &mut AlertPath,
@@ -484,17 +500,16 @@ impl Detection {
     ) {
         bump(&self.link.stats.observed);
         self.link.publish(self.detector.losses());
+        let Some(net) = self.link.net.get() else {
+            return;
+        };
         for finding in findings {
-            let informational = finding.severity() == syte_common::Severity::Info;
-            // A pause or an opt-out in between withdraws the finding.
-            if self.link.net.get().map(Network::generation) != self.generation {
-                return;
+            if net.activity(self.generation, &finding, image) {
+                continue;
             }
             let (mono, wall) = health_clock();
             let Some(mut outcome) = path.alerter().network(finding, mono, wall) else {
-                if !informational {
-                    self.link.missed(1);
-                }
+                self.link.missed(1);
                 continue;
             };
             let mut cited = Vec::new();

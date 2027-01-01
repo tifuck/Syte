@@ -250,6 +250,7 @@ impl Journal {
             traffic: self.windows.snapshot(at),
             dns,
             context: None,
+            activity: None,
             coverage: scope.coverage(&shared.hooks),
             gaps,
         };

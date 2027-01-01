@@ -1111,8 +1111,26 @@ fn new_peers_are_counted_and_never_alert() {
         assert!(rig.net.try_send(fact(id, &format!("198.51.100.{id}:443"))));
     }
     rig.observe(20);
+    let page = rig.net.page(NetworkParams::default()).unwrap();
+    let activity = page.activity.unwrap();
+    assert_eq!(activity.items().len(), 8);
+    assert!(activity.items().iter().all(|row| row.omitted == 12));
+    assert_eq!(page.gaps.activity, Some(0));
     assert_eq!(rig.counter("alerts.network_lost"), 0);
     assert_eq!(rig.counter("alerts.raised"), 0);
+    assert!(rig.finish().is_empty());
+}
+
+#[test]
+fn losing_the_detector_withdraws_activity_even_with_the_sender_alive() {
+    let mut rig = Rig::new("network-disconnected", DETECT, "", no_lists);
+    assert!(rig.net.try_send(fact(1, LISTED)));
+    rig.observe(1);
+    let page = rig.net.page(NetworkParams::default()).unwrap();
+    assert_eq!(page.activity.unwrap().items().len(), 1);
+    drop(rig.live.network.take());
+    let page = rig.net.page(NetworkParams::default()).unwrap();
+    assert!(page.activity.is_none() && page.gaps.activity.is_none());
     assert!(rig.finish().is_empty());
 }
 

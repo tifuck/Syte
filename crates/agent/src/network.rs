@@ -23,10 +23,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use syte_common::{
-    BootId, Config, CoverageCheck, DnsEvidence, EventKey, FileId, Ident, List, MonoTime, NetPhase,
-    NetworkCoverage, NetworkFact, NetworkGaps, NetworkPage, NetworkParams, NetworkRecord, Protocol,
-    WallTime,
+    BootId, Config, CoverageCheck, DnsEvidence, EventKey, FileId, Ident, List, MonoTime,
+    NETWORK_ACTIVITY_NS, NetPhase, NetworkCoverage, NetworkFact, NetworkGaps, NetworkPage,
+    NetworkParams, NetworkRecord, Protocol, WallTime,
 };
+use syte_engine::network::{ActivityLog, NetworkFinding};
 
 use self::context::Context;
 use self::health::{Health, Source};
@@ -262,6 +263,7 @@ struct Shared {
     // Unset for a caller that supplies its own names through `try_dns`.
     packets: OnceLock<Option<Arc<Datagrams>>>,
     context: Mutex<Context>,
+    activity: Mutex<Option<ActivityLog>>,
     health: Mutex<Vec<Health>>,
     control: Mutex<Weak<crate::control::tap::Hub>>,
 }
@@ -322,6 +324,7 @@ impl Network {
     }
 
     fn new(boot: BootId, config: &Config, hooks: Hooks, since: MonoTime) -> Self {
+        let activity = hooks.detection.as_ref().map(|_| ActivityLog::default());
         Self(Arc::new(Shared {
             boot,
             hooks,
@@ -345,6 +348,7 @@ impl Network {
             }),
             packets: OnceLock::new(),
             context: Mutex::default(),
+            activity: Mutex::new(activity),
             health: Mutex::default(),
             control: Mutex::default(),
         }))
@@ -461,6 +465,9 @@ impl Network {
             .clear();
         lock(&self.0.names).journal.clear();
         lock(&self.0.context).revoke();
+        if let Some(log) = lock(&self.0.activity).as_mut() {
+            log.clear();
+        }
         self.0.wake.notify_one();
         // Even clients stalled on an earlier response must promptly discard
         // any unsent pages. Do not wait for the socket to become writable.
@@ -474,6 +481,31 @@ impl Network {
             hub.waker().wake();
         }
         true
+    }
+
+    /// The detector owns the receiving end; its sender can outlive it.
+    pub(crate) fn disconnect_detection(&self) {
+        *lock(&self.0.activity) = None;
+    }
+
+    /// Withdraw findings from earlier scopes. For the current generation,
+    /// let the log decide which findings remain for the alert path (`false`).
+    pub(crate) fn activity(
+        &self,
+        generation: Option<u64>,
+        finding: &NetworkFinding,
+        image: Option<FileId>,
+    ) -> bool {
+        let scope = self.0.scope.read().unwrap_or_else(PoisonError::into_inner);
+        if generation != Some(scope.generation) || !scope.active() || !scope.settings.detection {
+            return true;
+        }
+        let mut activity = lock(&self.0.activity);
+        let Some(log) = activity.as_mut() else {
+            return true;
+        };
+        let (at, wall) = health_clock();
+        log.push(finding, image, at, wall)
     }
 
     /// Submit one fresh sensor observation without waiting for queue space.
@@ -696,6 +728,18 @@ impl Network {
             let mut context = lock(&self.0.context);
             context.attach(scope.generation, &mut page, &mut permit);
             health.push(context.health(scope.generation));
+            drop(context);
+            if scope.settings.detection
+                && let Some(log) = lock(&self.0.activity).as_ref()
+            {
+                let rows = log.snapshot(now.0);
+                if let Some(oldest) = rows.items().last() {
+                    let end = oldest.at.as_nanos().saturating_add(NETWORK_ACTIVITY_NS);
+                    permit.expires = permit.expires.min(end);
+                }
+                page.activity = Some(rows);
+                page.gaps.activity = Some(log.losses());
+            }
         }
         page.coverage.checks = health::overlay(
             &page.coverage,

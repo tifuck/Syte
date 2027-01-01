@@ -557,3 +557,38 @@ fn pause_and_file_revocation_invalidate_queued_live_and_store_tickets() {
     assert!(net.restrict(&Config::default()));
     assert!(!net.try_send(attempt()));
 }
+
+#[test]
+fn activity_needs_detection_and_is_revoked_with_its_scope() {
+    use syte_engine::network::NetworkDetector;
+    let (tx, _rx) = mpsc::sync_channel(4);
+    let hooks = Hooks {
+        detection: Some(tx),
+        ..Hooks::default()
+    };
+    let net = Network::new(BOOT, &config(ALL), hooks, MonoTime::from_nanos(1));
+    assert!(page(&net).activity.unwrap().items().is_empty());
+    let mut f = attempt();
+    f.connection.remote = Some("198.51.100.4:443".parse().unwrap());
+    let mut detector = NetworkDetector::new(BOOT);
+    let finding = detector.observe(&f).pop().unwrap();
+    let image = Some(FileId::new(3, 4));
+    assert!(net.activity(Some(net.generation()), &finding, image));
+    let (shown, permit) = net.snapshot(Default::default(), None).unwrap();
+    assert_eq!(permit.expires, f.at.as_nanos() + NETWORK_ACTIVITY_NS);
+    assert_eq!(shown.activity.unwrap().items()[0].executable, image);
+    assert_eq!(shown.gaps.activity, Some(0));
+    let old = net.generation();
+    assert!(net.pause(true));
+    assert!(permit.while_current(|| ()).is_none());
+    assert!(page(&net).activity.is_none());
+    assert!(page(&net).gaps.activity.is_none());
+    assert!(net.pause(false));
+    assert!(net.activity(Some(old), &finding, image));
+    assert!(page(&net).activity.unwrap().items().is_empty());
+    assert!(net.activity(Some(net.generation()), &finding, image));
+    assert!(net.restrict(&config(ON)));
+    assert!(page(&net).activity.is_none());
+    let missing = page(&make(ALL));
+    assert!(missing.activity.is_none() && missing.gaps.activity.is_none());
+}
