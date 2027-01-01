@@ -1534,6 +1534,59 @@ fn network_list_reports_durable_reads_and_status_reports_disconnection() {
 }
 
 #[test]
+fn network_list_failed_reads_interrupt_health_until_a_valid_read() {
+    use crate::network::{Hooks, Retained};
+
+    let mut fx = Fixture::new();
+    let config = syte_common::Config::from_toml_str(
+        "agent.network_monitor = true\nstore.network_history_ms = 60000",
+    )
+    .unwrap();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (store, _writes) = mpsc::sync_channel(1);
+    let hooks = Hooks {
+        store: Some(store),
+        history: Some(tx),
+        detection: None,
+    };
+    let (net, worker) = Network::start(fx.status.boot_id, &config, hooks).unwrap();
+    fx.network = Some(net.clone());
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    let input = request(1, "network.list", "{}");
+    // Empty pages are valid, but they cannot promise a next record.
+    for answer in [Some(None), Some(Some(7)), None, Some(None)] {
+        serve_input(&mut c, &w, &fx, input.as_bytes());
+        let read = rx.try_recv().unwrap();
+        if let Some(next_before) = answer {
+            read.finish(Retained {
+                records: List::new(),
+                next_before,
+                cursor_lost: false,
+            });
+        } else {
+            drop(read);
+        }
+        c.service(PollFlags::empty(), &fx.ctx(), Instant::now());
+        let reply = read_line(&mut r);
+        let checks = net.output_checks();
+        let row = check(&checks, "network_history");
+        let health = (row.state.as_str(), row.reason.as_str());
+        assert!(row.last_success_age_s.is_some());
+        if answer == Some(None) {
+            let Response::Network(page) = reply.response else {
+                panic!("expected a validated page")
+            };
+            assert_eq!(page.gaps.store, None);
+            assert_eq!(health, ("live", "history_read"));
+        } else {
+            assert_eq!(error_code(&reply), ErrorCode::Unavailable);
+            assert_eq!(health, ("unavailable", "history_read_failed"));
+        }
+    }
+    assert!(worker.shutdown(Instant::now() + WAIT));
+}
+
+#[test]
 fn network_list_checks_access_boot_and_revokes_buffered_answers() {
     use syte_common::{Config, Connection, Direction, NetActor, NetPhase, NetworkFact, Protocol};
 

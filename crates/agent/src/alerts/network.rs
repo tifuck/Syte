@@ -65,7 +65,7 @@ use syte_engine::ioc::network::NetworkIndicators;
 use syte_engine::network::NetworkLosses;
 
 use super::*;
-use crate::network::{HistoryRead, Hooks, Live, Network, OutputSample, Ticket};
+use crate::network::{HistoryRead, Hooks, Live, Network, OutputSample, RECORDS_MAX, Ticket};
 use crate::network_sources::{NetworkSources, Scope, SourceError};
 
 pub(super) mod detect;
@@ -73,8 +73,6 @@ pub(super) mod history;
 
 /// Live facts and questions between two polls of the consumer.
 const LIVE_MAX: usize = 512;
-/// Records between two polls of the `alerts` thread: four store batches.
-const RECORDS_MAX: usize = 256;
 /// History reads at once; the control loop answers `busy` beyond them.
 const HISTORY_READS_MAX: usize = 4;
 
@@ -189,6 +187,7 @@ struct Stats {
     stored: AtomicU64,
     /// Refused, expired in the queue, or given up for alert space.
     store_lost: AtomicU64,
+    prune_failed: AtomicBool,
     /// Episodes without space beside the alerts, each logged once. Not in
     /// `status`: the records are in `store_lost`.
     cleared: AtomicU64,
@@ -287,6 +286,7 @@ impl Link {
                     && !s.stopping.load(Ordering::Acquire)
                     && !s.failed.load(Ordering::Acquire)
             }),
+            prune_failed: self.stats.prune_failed.load(Ordering::Relaxed),
             store_lost: self.stats.store_lost.load(Ordering::Relaxed) != 0,
         }
     }

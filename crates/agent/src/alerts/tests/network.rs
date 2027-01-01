@@ -663,6 +663,68 @@ fn expired_rows_cannot_poison_the_fresh_part_of_a_batch() {
 }
 
 #[test]
+fn a_read_does_not_clear_a_failed_prune_or_charge_it_as_lost_records() {
+    let tmp = TempDir::new("network-prune");
+    let state = tmp.path().join("state");
+    let (mut path, _client, requests, stats) = detached();
+    let (mut writer, _forgotten) = worker_with(&tmp, Arc::clone(&path.shared));
+    let Some(refusing) = read_only(&state, || Store::open(&state).unwrap()) else {
+        return;
+    };
+    let writable = std::mem::replace(&mut writer.store, refusing);
+    let (net, worker, control) = connect(&mut path, HISTORY, no_lists);
+    writer.run(requests.try_recv().unwrap());
+    writer.maintain_network();
+    let check = |state: &str, reason: &str| {
+        let checks = net.output_checks();
+        let row = checks
+            .iter()
+            .find(|c| c.name.as_str() == "network_history")
+            .unwrap();
+        assert_eq!((row.state.as_str(), row.reason.as_str()), (state, reason));
+    };
+    check("degraded", "history_prune_failed");
+    let params = NetworkParams::default();
+    let read = net.history(params, &feed_hub(1 << 10)).unwrap().unwrap();
+    writer.turn_network();
+    writer.turn_network();
+    let rows = read.answer.try_recv().unwrap();
+    let (page, _) = net.snapshot(params, Some((read.generation, rows))).unwrap();
+    assert_eq!(page.gaps.store, None);
+    assert_eq!(counter(&stats, "alerts.network_store_lost"), 0);
+    check("degraded", "history_prune_failed");
+    // A failed write, unlike maintenance alone, loses one real candidate.
+    assert!(net.try_send(fact(1, LISTED)));
+    let deadline = Instant::now() + WAIT;
+    let tick = |writer: &mut Worker| {
+        assert!(Instant::now() < deadline);
+        let wake = writer.network.as_ref().unwrap().wake();
+        thread::sleep(wake.saturating_duration_since(Instant::now()));
+        writer.maintain_network();
+        writer.turn_network();
+    };
+    while counter(&stats, "alerts.network_store_lost") == 0 {
+        tick(&mut writer);
+    }
+    assert_eq!(net.page(params).unwrap().gaps.store, Some(1));
+    writer.store = writable;
+    while net
+        .output_checks()
+        .iter()
+        .any(|c| c.reason.as_str() == "history_prune_failed")
+    {
+        tick(&mut writer);
+    }
+    check("degraded", "loss_since_start");
+    assert_eq!(control.reload(&config(NO_DETECTION)), Ok(0));
+    writer.maintain_network();
+    check("off", "disabled");
+    assert_eq!(net.page(params).unwrap().gaps.store, None);
+    assert!(net.history(params, &feed_hub(1 << 10)).unwrap().is_none());
+    assert!(worker.shutdown(Instant::now() + WAIT));
+}
+
+#[test]
 fn records_without_room_are_reported_and_alerts_take_their_space() {
     let tmp = TempDir::new("network-full");
     let (mut path, _client, requests, stats) = detached();

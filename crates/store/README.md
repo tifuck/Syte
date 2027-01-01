@@ -360,24 +360,32 @@ Each turn takes at most 256 tickets and writes at most 64 rows. Alert work
 has priority between batches and reads. Shutdown drains at most four final
 batches without pacing, only after alerts and within the remaining time.
 
-**Persistent history is a sample, not a packet log.** The worker retains the
-first four uncited UDP sends or receives per stream in a one-second window
-starting at the first observation. It tracks at most 256 streams; untracked
-operations and operations without socket identity still face the queue and
-store limits. The key includes the boot, socket lifetime and namespace,
-endpoints, direction, peer source, process lifetime, image and measurement
-fields. An absent peer stays absent. Scope changes reset sampling. Kept
-rows contain only the original measurements, never sums. The agent logs
-omission counts locally, at most once per minute plus a final count, without
-endpoints. These omissions are not packet loss or store failures. Live
-accounting and detection receive their own inputs before storage; use the
-live totals and gap counters rather than summing history.
+**Persistent history is a sample, not a packet log.** Before queueing, the
+journal samples up to four uncited UDP sends or receives per stream in a
+one-second window starting at the first admission. It tracks at most 256
+streams. The key includes the boot, socket lifetime and namespace, endpoints,
+direction, peer source, process lifetime, image and measurement fields.
+Operations without socket identity or explicit peer provenance, cited rows
+and observations delayed a second or more are not grouped. An absent peer
+stays absent. Scope changes reset sampling. Kept rows contain only original
+measurements, never sums. The agent logs repeat omission counts locally,
+at most once per minute plus a final count per scope, without endpoints.
+
+Only after sampling does the journal apply a global budget of 64 UDP
+operations per boot-clock second. UDP operations can occupy only 192 of
+256 queued tickets, leaving a page for transitions even if the writer stalls.
+Lifecycle records bypass both sampling and the operations budget.
+Budget and queue refusals, queued expiry, failed writes and rows sacrificed
+for alerts count in `gaps.store`; coalesced repeats do not. Maintenance
+failure alone degrades `network_history` until a successful retry without
+inventing a record loss. Use live totals and gap counters rather than
+summing history: accounting and detection have independent inputs.
 
 History keeps at most 1024 rows and 512 KiB of JSON, newest admissions
 first. Each JSON value is capped at 2048 bytes. On overflow, the oldest
 rows go first, protecting up to one page of transitions against rotation
-by UDP sends and receives. Expiry, revocation and alert priority still apply
-to every row. Even a complete purge is one bounded batch. Admission checks
+by UDP operations and transfer samples. Expiry, revocation and alert priority
+still apply to every row. Even a complete purge is one bounded batch. Admission checks
 all live pages after the batch and leaves 2 MiB for alerts plus
 `ACK_HEADROOM_BYTES` for acknowledgements. If other writes consume this
 headroom, pruning clears socket history. On an alert capacity refusal,

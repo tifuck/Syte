@@ -134,6 +134,7 @@ pub(crate) struct OutputSample {
     pub indicators: State,
     pub store_available: bool,
     pub store_lost: bool,
+    pub prune_failed: bool,
 }
 
 pub(super) type Outputs = Box<
@@ -205,7 +206,8 @@ impl Network {
         let coverage = scope.coverage(&self.0.hooks);
         let mut health = Vec::new();
         if scope.active() {
-            self.consumers(&scope, &mut health, now, None);
+            let store_loss = lock(&self.0.journal).store_loss();
+            self.consumers(&scope, &mut health, now, store_loss);
         }
         let seen = lock(&self.0.inbox).seen;
         overlay(&coverage, &scope.requested, &health, &seen, now)
@@ -267,6 +269,8 @@ impl Network {
                 ("unavailable", "store_stopped")
             } else if let Some(reason) = inbox.history_error {
                 ("unavailable", reason)
+            } else if report.as_ref().is_some_and(|r| r.prune_failed) {
+                ("degraded", "history_prune_failed")
             } else if store_loss.or(inbox.gaps.store).is_some_and(|n| n > 0)
                 || report.as_ref().is_some_and(|r| r.store_lost)
             {
@@ -628,6 +632,7 @@ mod tests {
                 indicators: ("off", "no_approved_lists"),
                 store_available: true,
                 store_lost: false,
+                prune_failed: false,
             })
         }));
         assert_eq!(read(), (Some(0), Some(0), Some(0)));

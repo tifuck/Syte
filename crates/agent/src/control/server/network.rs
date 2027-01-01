@@ -80,7 +80,10 @@ impl Client {
                 }
                 Ok(rows) => net
                     .snapshot(pending.params, Some((pending.generation, rows)))
-                    .ok_or(ErrorCode::Unavailable),
+                    .ok_or_else(|| {
+                        net.history_failed(pending.generation, "history_read_failed");
+                        ErrorCode::Unavailable
+                    }),
             },
         };
         self.mode = Mode::Requests;

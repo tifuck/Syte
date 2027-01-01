@@ -37,6 +37,8 @@ use crate::alerts::health_clock;
 use crate::daemon::datagrams::Datagrams;
 
 const INBOX_MAX: usize = 256;
+/// Four store batches. Keep the last page available for transitions.
+pub(crate) const RECORDS_MAX: usize = 256;
 const SECOND: u64 = 1_000_000_000;
 const LIVE_NS: u64 = 5 * SECOND;
 const MEMORY_NS: u64 = 300 * SECOND;
@@ -65,6 +67,8 @@ pub enum Live {
 /// Queuing does not extend the lifetime of any observation. Rotation, expiry,
 /// shutdown and scope changes invalidate outstanding tickets.
 pub struct Ticket<T> {
+    // Count a pending UDP operation until taken, withdrawn or dropped.
+    _udp_slot: Weak<()>,
     value: Weak<T>,
     permit: Permit,
 }
@@ -276,6 +280,7 @@ struct Names {
 struct Shared {
     boot: BootId,
     hooks: Hooks,
+    udp_slots: Arc<()>,
     scope: RwLock<Scope>,
     inbox: Mutex<Inbox>,
     wake: Condvar,
@@ -350,6 +355,7 @@ impl Network {
         Self(Arc::new(Shared {
             boot,
             hooks,
+            udp_slots: Arc::default(),
             scope: RwLock::new(Scope::new(NetworkCoverage::from(config), since)),
             inbox: Mutex::default(),
             wake: Condvar::new(),

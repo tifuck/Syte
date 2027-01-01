@@ -2,9 +2,7 @@
 //! store operation; the thread makes them only while no request waits, except
 //! for a due removal.
 
-use std::collections::HashMap;
-
-use syte_common::{NETWORK_PAGE_SIZE, NetPhase, NetworkFact, NetworkParams, NetworkRecord};
+use syte_common::{NETWORK_PAGE_SIZE, NetworkParams, NetworkRecord};
 use syte_store::NetworkAppend;
 
 use super::*;
@@ -12,10 +10,6 @@ use crate::network::Retained;
 
 /// Also the minimum time between appends, even under sustained load.
 const POLL: Duration = Duration::from_millis(200);
-/// Preserve isolated exchanges, not a packet log. Never add the bytes of
-/// skipped operations to a real measurement or replay it with a later time.
-const UDP_BURST: u8 = 4;
-const UDP_WINDOW_NS: u64 = 1_000_000_000;
 /// After a failed removal, and at most this long after an alert write.
 const PRUNE_SOON: Duration = Duration::from_secs(1);
 /// Of the shutdown deadline, left alone by the last batches.
@@ -23,91 +17,10 @@ const FINISH_MARGIN: Duration = Duration::from_millis(250);
 
 type Clock = fn() -> (MonoTime, WallTime);
 
-struct Burst {
-    first: MonoTime,
-    wall: WallTime,
-    kept: u8,
-}
-
-impl Burst {
-    fn current(&self, at: MonoTime, wall: WallTime, history_ms: u32) -> bool {
-        at.as_nanos()
-            .checked_sub(self.first.as_nanos())
-            .is_some_and(|age| age < UDP_WINDOW_NS)
-            && in_scope(self.wall, wall, history_ms)
-    }
-}
-
 fn in_scope(observed: WallTime, now: WallTime, history_ms: u32) -> bool {
     now.as_unix_nanos()
         .checked_sub(observed.as_unix_nanos())
         .is_some_and(|age| age < u64::from(history_ms) * 1_000_000)
-}
-
-#[derive(Default)]
-struct Samples {
-    streams: HashMap<(BootId, Option<FileId>, NetworkFact), Burst>,
-    omitted: u64,
-}
-
-impl Samples {
-    fn keep(&mut self, row: &NetworkRecord, history_ms: u32) -> bool {
-        let f = &row.fact;
-        if !matches!(f.phase, NetPhase::UdpSend | NetPhase::UdpReceive)
-            || f.socket.is_none()
-            || row.event.is_some()
-        {
-            return true;
-        }
-        // Ignore only timestamps and count values. In particular, keep the
-        // actual endpoints (including an absent peer), provenance, measured
-        // fields, direction, caller and both namespace and socket lifetime.
-        let mut key = f.clone();
-        key.at = MonoTime::from_nanos(0);
-        key.wall = WallTime::from_unix_nanos(0);
-        if let Some(t) = &mut key.traffic {
-            for n in [
-                &mut t.sent,
-                &mut t.received,
-                &mut t.sent_packets,
-                &mut t.received_packets,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                *n = 0;
-            }
-        }
-        let key = (row.boot_id, row.executable, key);
-        if let Some(burst) = self.streams.get_mut(&key)
-            && burst.current(f.at, f.wall, history_ms)
-        {
-            if burst.kept == UDP_BURST {
-                self.omitted = self.omitted.saturating_add(1);
-                return false;
-            }
-            burst.kept += 1;
-        } else if self.streams.len() < RECORDS_MAX {
-            self.streams.insert(
-                key,
-                Burst {
-                    first: f.at,
-                    wall: f.wall,
-                    kept: 1,
-                },
-            );
-        }
-        true
-    }
-
-    fn report(&mut self) {
-        let omitted = std::mem::take(&mut self.omitted);
-        if omitted != 0 {
-            log::info!(
-                "network history: omitted {omitted} repeated UDP operations from the durable sample; live accounting unchanged"
-            );
-        }
-    }
 }
 
 pub(in crate::alerts) struct History {
@@ -121,8 +34,6 @@ pub(in crate::alerts) struct History {
     prune_at: Instant,
     read_at: Instant,
     write_at: Instant,
-    report_at: Instant,
-    samples: Samples,
     /// Whether the last write or removal failed (logging only).
     failing: bool,
     /// Alerts need the space, until a batch is stored again.
@@ -145,8 +56,6 @@ impl History {
             prune_at: now,
             read_at: now,
             write_at: now,
-            report_at: now,
-            samples: Samples::default(),
             failing: false,
             pressed: false,
         }
@@ -174,7 +83,6 @@ impl History {
     ) -> bool {
         let (scope, generation) = self.link.scope();
         if generation != self.generation {
-            self.samples.streams.clear();
             self.generation = generation;
             self.prune_at = Instant::now();
         }
@@ -183,17 +91,16 @@ impl History {
         }
         match store.maintain_network(&scope, now, max_bytes) {
             Ok((_, sacrificed)) => {
+                self.link.stats.prune_failed.store(false, Ordering::Relaxed);
                 if sacrificed != 0 {
                     self.no_space(sacrificed);
-                }
-                if scope.history_ms == 0 {
-                    self.samples.report();
                 }
                 self.failing = false;
                 self.prune_at = Instant::now() + PRUNE_INTERVAL;
                 scope.history_ms != 0
             }
             Err(e) => {
+                self.link.stats.prune_failed.store(true, Ordering::Relaxed);
                 self.failed("removing old records", &e);
                 self.prune_at = Instant::now() + PRUNE_SOON;
                 true
@@ -210,18 +117,24 @@ impl History {
     /// whether that freed anything.
     pub(in crate::alerts) fn yield_room(&mut self, store: &mut Store, now: WallTime) -> bool {
         let (scope, _) = self.link.scope();
-        let Ok((1.., sacrificed)) = store.maintain_network(&scope, now, 0) else {
-            return false;
+        let (removed, sacrificed) = match store.maintain_network(&scope, now, 0) {
+            Ok(counts) => counts,
+            Err(e) => {
+                self.link.stats.prune_failed.store(true, Ordering::Relaxed);
+                self.failed("making room for alerts", &e);
+                self.alert_stored();
+                return false;
+            }
         };
+        self.link.stats.prune_failed.store(false, Ordering::Relaxed);
         if sacrificed != 0 {
             self.no_space(sacrificed);
         }
-        true
+        removed != 0
     }
 
     /// Reports `lost` records, and the episode once.
     fn no_space(&mut self, lost: usize) {
-        self.samples.streams.clear();
         self.link.store_lost(lost);
         if !self.pressed {
             self.pressed = true;
@@ -239,10 +152,6 @@ impl History {
         if self.write_at <= Instant::now() {
             self.append(store, clock, max_bytes);
             self.write_at = Instant::now() + POLL;
-            if self.samples.omitted != 0 && self.report_at <= Instant::now() {
-                self.samples.report();
-                self.report_at = Instant::now() + PRUNE_INTERVAL;
-            }
         } else if self.read_at <= Instant::now() {
             if let Ok(read) = self.reads.try_recv() {
                 self.answer(store, read, clock().1);
@@ -279,7 +188,6 @@ impl History {
         let generation = self.link.scope().1;
         let lost = left.filter(|t| t.generation() == generation).count();
         self.link.store_lost(lost);
-        self.samples.report();
     }
 
     /// Stores at most one batch. Returns whether more may be queued.
@@ -288,13 +196,9 @@ impl History {
         if generation != self.generation {
             return false;
         }
-        let (at, wall) = clock();
-        self.samples
-            .streams
-            .retain(|_, burst| burst.current(at, wall, scope.history_ms));
         let mut batch = Vec::new();
         let mut lost = 0;
-        // A page of distinct records, or one queue of repeated operations.
+        // A page of records, or one queue of expired or withdrawn tickets.
         let tickets = self
             .next_scope
             .take()
@@ -313,17 +217,9 @@ impl History {
                 lost += 1;
                 continue;
             };
-            // A clock change or expiry in the queue must not use up the
-            // allowance of the first fresh operation in the same stream.
-            if !in_scope(record.fact.wall, clock().1, scope.history_ms) {
-                lost += 1;
-                continue;
-            }
-            if self.samples.keep(&record, scope.history_ms) {
-                batch.push(record);
-                if batch.len() == NETWORK_PAGE_SIZE {
-                    break;
-                }
+            batch.push(record);
+            if batch.len() == NETWORK_PAGE_SIZE {
+                break;
             }
         }
         if self.link.scope().1 != generation {
@@ -346,7 +242,6 @@ impl History {
                     self.prune_at = Instant::now();
                 }
                 Err(e) => {
-                    self.samples.streams.clear();
                     lost += batch.len();
                     self.failed("storing records", &e);
                 }

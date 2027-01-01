@@ -702,6 +702,95 @@ fn udp_history_budget_preserves_boundaries_and_discloses_each_omission() {
 }
 
 #[test]
+fn coalescing_precedes_the_udp_budget_and_only_real_drops_degrade_history() {
+    let (store, stored) = mpsc::sync_channel(65);
+    let (history, _reads) = mpsc::sync_channel(1);
+    let hooks = Hooks {
+        store: Some(store),
+        history: Some(history),
+        ..Hooks::default()
+    };
+    let net = Network::new(BOOT, &config(ALL), hooks, health_clock().0);
+    assert!(net.set_udp_verified(true));
+    let mut send = udp(1);
+    send.peer_source = Some(syte_common::PeerSource::Message);
+    let start = (send.at.as_nanos() / SECOND + 1) * SECOND;
+    let operation = |n, lifetime| {
+        let mut f = send.clone();
+        f.at = MonoTime::from_nanos(start + n);
+        f.socket.as_mut().unwrap().lifetime = lifetime;
+        record(&net, f, None);
+    };
+    for n in 1..=160 {
+        operation(n, 1);
+    }
+    for n in 161..=220 {
+        operation(n, n);
+    }
+    // The first stream used four slots, leaving sixty for distinct streams.
+    operation(221, 1);
+    assert_eq!(bucket_page(&net, start + 222).gaps.store, None);
+    operation(222, 222);
+    let mut close = send;
+    close.at = MonoTime::from_nanos(start + 223);
+    close.phase = NetPhase::UdpClose;
+    close.connection.direction = None;
+    close.traffic = None;
+    close.peer_source = None;
+    record(&net, close, None);
+    let page = bucket_page(&net, start + SECOND);
+    assert_eq!(page.gaps.store, Some(1));
+    assert_eq!(page.totals.unwrap().items()[0].sent, Some(222));
+    let rows: Vec<_> = stored.try_iter().map(|t| t.take().unwrap()).collect();
+    assert_eq!(rows.len(), 65);
+    assert_eq!((rows[3].seq, rows[4].seq, rows[63].seq), (4, 161, 220));
+    assert_eq!(rows[64].fact.phase, NetPhase::UdpClose);
+    let checks = net.output_checks();
+    let check = checks
+        .iter()
+        .find(|c| c.name.as_str() == "network_history")
+        .unwrap();
+    assert_eq!(check.state.as_str(), "degraded");
+    assert_eq!(check.reason.as_str(), "loss_since_start");
+}
+
+#[test]
+fn a_stalled_store_keeps_a_page_for_transitions_across_udp_windows() {
+    let (store, stored) = mpsc::sync_channel(RECORDS_MAX);
+    let hooks = Hooks {
+        store: Some(store),
+        ..Hooks::default()
+    };
+    let net = Network::new(BOOT, &config(ALL), hooks, health_clock().0);
+    assert!(net.set_udp_verified(true));
+    let mut send = udp(1);
+    send.peer_source = Some(syte_common::PeerSource::Message);
+    let start = (send.at.as_nanos() / SECOND + 1) * SECOND;
+    for n in 0..256 {
+        send.at = MonoTime::from_nanos(start + (n / 64) * SECOND + n);
+        send.socket.as_mut().unwrap().lifetime = n + 1;
+        record(&net, send.clone(), None);
+    }
+    for n in 1..=64 {
+        let mut f = attempt();
+        f.at = MonoTime::from_nanos(start + 4 * SECOND + n);
+        record(&net, f, None);
+    }
+    assert_eq!(bucket_page(&net, start + 5 * SECOND).gaps.store, Some(64));
+    drop(stored.try_recv().unwrap());
+    send.at = MonoTime::from_nanos(start + 5 * SECOND);
+    record(&net, send, None);
+    let rows: Vec<_> = stored.try_iter().map(|t| t.take().unwrap()).collect();
+    assert_eq!(rows.len(), 256);
+    assert!(
+        rows[191..255]
+            .iter()
+            .all(|r| r.fact.phase == NetPhase::Attempt)
+    );
+    assert_eq!(rows[255].seq, 321);
+}
+
+#[test]
 fn full_taps_do_not_block_history_or_silently_lose_data() {
     let (detection, _live) = mpsc::sync_channel(1);
     let (store, _pending) = mpsc::sync_channel(1);

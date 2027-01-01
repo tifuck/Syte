@@ -139,7 +139,7 @@ fn retain(tx: &Transaction<'_>, window: &Window) -> Result<usize> {
         let mut stmt = tx.prepare(
             "SELECT cursor, octet_length(record), CASE WHEN features & 1 != 0 \
              AND octet_length(record) <= ?1 THEN json_extract(record, '$.fact.phase') \
-             IN ('udp_send', 'udp_receive') ELSE 0 END FROM network_history ORDER BY cursor",
+             IN ('udp_send', 'udp_receive', 'transfer') ELSE 0 END FROM network_history ORDER BY cursor",
         )?;
         let mut rows = stmt.query([RECORD_MAX])?;
         while count > NETWORK_ROWS_MAX || bytes > NETWORK_BYTES_MAX {
@@ -797,7 +797,14 @@ mod tests {
             db.append_network(&transitions, &full, NOW, CAP).unwrap(),
             NetworkAppend::Stored { removed: 0 }
         );
-        let flood: Vec<_> = (65..=2048).map(large).collect();
+        let mut flood: Vec<_> = (65..=2048).map(large).collect();
+        flood.extend((2049..=2112).map(|seq| {
+            let mut row = large(seq);
+            row.fact.phase = NetPhase::Transfer;
+            row.fact.peer_source = None;
+            row
+        }));
+        flood.extend((2113..=3136).map(large));
         let mut removed = 0;
         let mut cursor = None;
         for batch in flood.chunks(NETWORK_PAGE_SIZE) {
