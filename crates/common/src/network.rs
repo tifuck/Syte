@@ -531,6 +531,100 @@ impl PeerContext {
     }
 }
 
+closed_enum! {
+    /// An informational pattern of one process, never a verdict or an alert.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    ActivityKind {
+        /// First outbound contact with this address by this process, in this
+        /// namespace, while the detector remembered it. Not a first contact
+        /// by the host: memory starts with the agent and lasts 30 minutes.
+        FirstPeer => "first_peer",
+        /// Outbound operations at similar intervals. Polling and keepalives
+        /// look the same.
+        Periodic => "periodic",
+    }
+}
+
+/// How long the detector, and so a [`NetworkActivity`], is kept.
+pub const NETWORK_ACTIVITY_NS: u64 = 30 * 60 * 1_000_000_000;
+
+/// Transient, current-run activity. Never stored, scored or an alert.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkActivity {
+    /// What was seen.
+    pub kind: ActivityKind,
+    /// The first contact, or the latest of the similar operations.
+    pub at: MonoTime,
+    /// Display time of the same operation.
+    pub wall: WallTime,
+    /// Verified caller. Patterns are never compared across processes.
+    pub process: ProcessKey,
+    /// Verified image of that caller at the operation, if known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executable: Option<FileId>,
+    /// Socket network namespace inode.
+    #[serde(with = "wire::decimal_u64")]
+    pub netns: u64,
+    /// Transport of the outbound operation.
+    pub protocol: Protocol,
+    /// Destination of a TCP attempt or UDP send, not proof of a reply.
+    pub peer: SocketAddr,
+    /// Source of a UDP peer. See [`PeerSource`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_source: Option<PeerSource>,
+    /// First operation of a periodic run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<MonoTime>,
+    /// Reference interval of a periodic run; the others are within 5%.
+    #[serde(
+        default,
+        with = "wire::opt_decimal_u64",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub interval_ns: Option<u64>,
+    /// Operations in the periodic run so far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub samples: Option<u32>,
+    /// More entries of this process and kind that are not listed. The same
+    /// on each of its rows, so never sum it.
+    #[serde(default, with = "wire::decimal_u64", skip_serializing_if = "zero")]
+    pub omitted: u64,
+    /// The process reached the detector's peer limit: `omitted` is a minimum.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes a reference"
+)]
+fn zero(n: &u64) -> bool {
+    *n == 0
+}
+
+impl NetworkActivity {
+    /// Check the fields of the kind, and whether it is still remembered.
+    pub fn valid_at(&self, now: MonoTime) -> bool {
+        let periodic = match (self.started, self.interval_ns, self.samples) {
+            (None, None, None) => false,
+            (Some(start), Some(1..), Some(2..)) if start.as_nanos() != 0 && start < self.at => true,
+            _ => return false,
+        };
+        periodic == (self.kind == ActivityKind::Periodic)
+            && self.at <= now
+            && now.as_nanos() - self.at.as_nanos() < NETWORK_ACTIVITY_NS
+            && actor_at(self.process, self.at)
+            && self.netns != 0
+            && self.peer.port() != 0
+            && unicast(self.peer.ip())
+            && match self.protocol {
+                Protocol::Tcp => self.peer_source.is_none(),
+                Protocol::Udp => true,
+                _ => false,
+            }
+    }
+}
+
 /// Parameters of the read-only `network.list`. Omit both for the newest full page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -703,6 +797,14 @@ pub struct NetworkGaps {
         skip_serializing_if = "Option::is_none"
     )]
     pub store: Option<u64>,
+    /// Activity dropped for other processes or refused as too old. Entries
+    /// beyond the limit of one process are in its `omitted` instead.
+    #[serde(
+        default,
+        with = "wire::opt_decimal_u64",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub activity: Option<u64>,
 }
 
 /// One immutable network snapshot. Never feed these lists back into detection.
@@ -733,6 +835,10 @@ pub struct NetworkPage {
     /// Optional display-only matches by peer. Absent without an approved source.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<List<PeerContext, NETWORK_PAGE_SIZE>>,
+    /// Current-run patterns, newest first, independent of the record cursor.
+    /// Only with detection on: absent means not available, empty nothing seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<List<NetworkActivity, NETWORK_PAGE_SIZE>>,
     /// Policy and source evidence.
     pub coverage: NetworkCoverage,
     /// Measured losses, not a guarantee of completeness.
@@ -766,7 +872,8 @@ impl NetworkPage {
             return rows.is_empty()
                 && self.traffic.items().is_empty()
                 && self.dns.items().is_empty()
-                && self.context.is_none();
+                && self.context.is_none()
+                && self.activity.is_none();
         }
         let within_scope = |c: &Connection| scope.udp || c.protocol != Protocol::Udp;
         rows.iter().enumerate().all(|(i, r)| {
@@ -803,6 +910,21 @@ impl NetworkPage {
                                     .connection
                                     .remote
                                     .is_some_and(|peer| peer.ip().to_canonical() == item.peer)
+                            })
+                    })
+            })
+            && self.activity.as_ref().is_none_or(|list| {
+                let rows = list.items();
+                scope.detection
+                    && !list.is_truncated()
+                    && rows.iter().enumerate().all(|(i, a)| {
+                        a.valid_at(self.at)
+                            && (scope.udp || a.protocol != Protocol::Udp)
+                            && rows[..i].iter().all(|prev| {
+                                prev.at >= a.at
+                                    && ((prev.process, prev.kind) != (a.process, a.kind)
+                                        || (prev.omitted, prev.incomplete)
+                                            == (a.omitted, a.incomplete))
                             })
                     })
             })

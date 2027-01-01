@@ -4,6 +4,7 @@
 //! on publication, pause or loss of scope. The caller gates UDP, DNS and
 //! accounting separately. No I/O, clocks, name resolution or actions here.
 
+mod activity;
 mod evidence;
 #[cfg(test)]
 mod tests;
@@ -19,11 +20,12 @@ use syte_common::{
     NetActor, NetPhase, NetworkFact, PeerSource, ProcessKey, Protocol, SocketKey, WallTime,
 };
 
+pub use activity::ActivityLog;
 pub use evidence::{
     ActiveIndicator, Citation, IndicatorValue, ListEvidence, NetworkEvidence, NetworkFinding,
     Signal,
 };
-use windows::{Baseline, Counters, Distinct, Period, Table, Volumes};
+use windows::{Baseline, Counters, Distinct, Novelty, Period, Table, Volumes};
 
 const SECOND: u64 = 1_000_000_000;
 const MINUTE: u64 = 60 * SECOND;
@@ -385,7 +387,7 @@ impl NetworkDetector {
             self.state
                 .services
                 .slot((subject, fact.phase), now, HISTORY, &mut self.losses);
-        let (changed, new_peer) = baseline.observe(at, endpoint, outbound, local, &mut self.losses);
+        let (changed, novelty) = baseline.observe(at, endpoint, outbound, local, &mut self.losses);
         if let Some((start, count)) = changed {
             let signal = match fact.phase {
                 Listen => Signal::Listener { start, count },
@@ -395,7 +397,10 @@ impl NetworkDetector {
             };
             self.push(out, ev, signal);
         }
-        if new_peer {
+        if novelty == Novelty::Limit {
+            self.push(out, ev, Signal::PeerLimit);
+        }
+        if novelty == Novelty::First {
             self.push(out, ev, Signal::FirstPeer);
             if ev
                 .citations
@@ -542,11 +547,16 @@ impl NetworkDetector {
     }
 
     // Independent caps: a browser's first destinations cannot starve a
-    // trusted list match or exhaust the shared alert dedupe table.
+    // trusted list match or exhaust the shared alert dedupe table. Transient
+    // activity never gets there; `ActivityLog` bounds it by process instead.
     fn push(&mut self, out: &mut Vec<NetworkFinding>, ev: &NetworkEvidence, signal: Signal) {
         let class = match signal {
             Signal::ListedPeer(_) | Signal::ListedDomain(_) => 0,
-            Signal::FirstPeer | Signal::Periodic { .. } | Signal::Bind { .. } => 1,
+            Signal::FirstPeer | Signal::PeerLimit | Signal::Periodic { .. } => {
+                out.push(NetworkFinding::new(&self.scope, ev.clone(), signal));
+                return;
+            }
+            Signal::Bind { .. } => 1,
             _ => 2,
         };
         let (start, count) = &mut self.state.budgets[class];

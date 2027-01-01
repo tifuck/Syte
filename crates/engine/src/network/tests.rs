@@ -1,8 +1,9 @@
 use std::net::Ipv4Addr;
 
 use syte_common::{
-    Argv, AuthEvent, AuthService, Confidence, Connection, EventKey, Exec, Exit, FileId, HostId,
-    NameText, Outcome, PathText, ProcessRef, ProcessSnapshot, SensitiveRead, Severity, Traffic,
+    ActivityKind, Argv, AuthEvent, AuthService, Confidence, Connection, EventKey, Exec, Exit,
+    FileId, HostId, NameText, Outcome, PathText, ProcessRef, ProcessSnapshot, SensitiveRead,
+    Severity, Traffic,
 };
 
 use super::*;
@@ -222,15 +223,26 @@ fn regular_polling_is_transient_and_jitter_does_not_trigger() {
     for t in [1, 21, 40, 61, 81, 101, 121, 141] {
         findings.extend(d.observe(&fact(t, NetPhase::Attempt)));
     }
-    assert_eq!(rules(&findings), ["network:first-peer", "network:periodic"]);
-    let periodic = findings.pop().unwrap();
     assert_eq!(
-        periodic.signal(),
-        &Signal::Periodic {
-            start: at(1),
-            interval_ns: 20 * SECOND
-        }
+        rules(&findings),
+        [
+            "network:first-peer",
+            "network:periodic",
+            "network:periodic",
+            "network:periodic"
+        ]
     );
+    for (finding, samples) in findings[1..].iter().zip(6..) {
+        assert_eq!(
+            finding.signal(),
+            &Signal::Periodic {
+                start: at(1),
+                interval_ns: 20 * SECOND,
+                samples,
+            }
+        );
+    }
+    let periodic = findings.pop().unwrap();
     assert!(Alerter::new().network(periodic, at(142), WALL).is_none());
     for t in [142, 160, 201, 230, 243, 267, 315, 319, 331] {
         assert!(d.observe(&fact(t, NetPhase::Attempt)).is_empty());
@@ -914,18 +926,40 @@ fn queued_findings_cannot_outlive_the_worker_or_its_scope() {
 #[test]
 fn bounded_pressure_is_visible_and_cannot_starve_listed_matches() {
     let mut d = NetworkDetector::new(BOOT);
-    let mut count = 0;
+    let mut log = ActivityLog::default();
     for i in 1..=5000 {
         let mut f = fact(1, NetPhase::Attempt);
         f.process = Some(ProcessKey::new(i, 1));
-        count += d.observe(&f).len();
+        for finding in d.observe(&f) {
+            assert!(log.push(&finding, None, f.at, WALL));
+        }
+    }
+    assert_eq!(log.snapshot(at(1)).items().len(), 64);
+    assert_eq!(log.losses(), 5000 - 64);
+    // Activity never spends the budget of findings that can become alerts.
+    assert_eq!(d.losses().refused, 0);
+    let mut count = 0;
+    for (t, port) in [
+        (2, 5500),
+        (3, 5500),
+        (4, 5500),
+        (5, 5500),
+        (63, 5500),
+        (64, 5600),
+    ] {
+        for i in 1..=100 {
+            let mut f = fact(t, NetPhase::UdpBind);
+            f.process = Some(ProcessKey::new(6000 + i, 1));
+            f.connection.local = Some(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port));
+            count += d.observe(&f).len();
+        }
     }
     assert_eq!(count, 64);
-    assert_eq!(d.losses().refused, 5000 - 64);
+    assert_eq!(d.losses().refused, 100 - 64);
     assert!(d.losses().evicted >= 5000 - 1024);
     assert_eq!(
-        rules(&d.observe_with(&fact(2, NetPhase::Attempt), WALL, Some(ip()))),
-        ["network:listed-peer"]
+        rules(&d.observe_with(&fact(65, NetPhase::Attempt), WALL, Some(ip()))),
+        ["network:listed-peer", "network:first-peer"]
     );
     d.clear();
     let mut first = 0;
@@ -934,7 +968,8 @@ fn bounded_pressure_is_visible_and_cannot_starve_listed_matches() {
         f.connection.remote = Some(SocketAddr::new(Ipv4Addr::new(192, 0, 2, i).into(), 443));
         first += d.observe(&f).len();
     }
-    assert_eq!(first, 32);
+    // The 33rd address reports the limit once instead of a first contact.
+    assert_eq!(first, 32 + 1);
     assert_eq!(d.losses().saturated, 18);
     d.expire(at(1850));
     assert!(d.observe(&fact(10, NetPhase::Attempt)).is_empty());
@@ -958,5 +993,154 @@ fn boot_clock_near_max_never_wraps_into_fresh_evidence() {
     assert_eq!(
         rules(&d.observe(&fact(2, NetPhase::Attempt))),
         ["network:first-peer"]
+    );
+}
+
+fn contact(second: u64, process: ProcessKey, peer: u8) -> NetworkFact {
+    let mut f = fact(second, NetPhase::Attempt);
+    f.process = Some(process);
+    f.connection.remote = Some(SocketAddr::new(
+        Ipv4Addr::new(198, 51, 100, peer).into(),
+        443,
+    ));
+    f
+}
+
+#[test]
+fn activity_keeps_every_process_and_counts_what_one_of_them_omits() {
+    let mut d = NetworkDetector::new(BOOT);
+    let mut log = ActivityLog::default();
+    let (quiet, browser) = (ProcessKey::new(7, 1), ProcessKey::new(8, 1));
+    let image = Some(FileId::new(3, 4));
+    let mut feed = |f: &NetworkFact, image| {
+        for finding in d.observe(f) {
+            assert!(finding.transient());
+            assert!(log.push(&finding, image, f.at, WALL));
+        }
+    };
+    feed(&contact(1, quiet, 9), None);
+    for i in 1..=40 {
+        feed(&contact(u64::from(i) + 1, browser, i), image);
+    }
+    assert_eq!(log.losses(), 0);
+    let list = log.snapshot(at(50));
+    let rows = list.items();
+    assert_eq!(rows.len(), 9);
+    assert!(rows.iter().all(|r| r.valid_at(at(50))));
+    assert!(rows.windows(2).all(|w| w[0].at >= w[1].at));
+    // 32 distinct peers were compared; 8 more could not be.
+    for (row, peer) in rows[..8].iter().zip((25..=32).rev()) {
+        assert_eq!(
+            row.peer,
+            SocketAddr::new(Ipv4Addr::new(198, 51, 100, peer).into(), 443)
+        );
+        assert_eq!((row.process, row.executable), (browser, image));
+        assert_eq!((row.omitted, row.incomplete), (24, true));
+        assert_eq!((row.kind, row.samples), (ActivityKind::FirstPeer, None));
+    }
+    assert_eq!((rows[8].process, rows[8].executable), (quiet, None));
+    assert_eq!((rows[8].omitted, rows[8].incomplete), (0, false));
+
+    // More busy processes than rows still leave each one visible.
+    let mut log = ActivityLog::default();
+    let mut d = NetworkDetector::new(BOOT);
+    for peer in 1..=8 {
+        for pid in 1..=20 {
+            let f = contact(u64::from(peer), ProcessKey::new(pid, 1), peer);
+            for finding in d.observe(&f) {
+                assert!(log.push(&finding, None, f.at, WALL));
+            }
+        }
+    }
+    let list = log.snapshot(at(8));
+    assert_eq!(list.items().len(), 64);
+    for pid in 1..=20 {
+        let rows: Vec<_> = list
+            .items()
+            .iter()
+            .filter(|r| r.process.pid() == pid)
+            .collect();
+        assert!(rows.len() >= 3);
+        assert!(rows.iter().all(|r| r.omitted == 8 - rows.len() as u64));
+    }
+    assert_eq!(log.losses(), 0);
+}
+
+#[test]
+fn periodic_activity_updates_one_row_and_never_displaces_first_contacts() {
+    let mut d = NetworkDetector::new(BOOT);
+    let mut log = ActivityLog::default();
+    let key = ProcessKey::new(7, 1);
+    for turn in 0..10 {
+        for peer in 1..=10 {
+            let f = contact(1 + 20 * turn + u64::from(peer), key, peer);
+            for finding in d.observe(&f) {
+                assert!(log.push(&finding, None, f.at, WALL));
+            }
+        }
+    }
+    let now = at(200);
+    let list = log.snapshot(now);
+    let (periodic, first): (Vec<_>, Vec<_>) = list
+        .items()
+        .iter()
+        .partition(|r| r.kind == ActivityKind::Periodic);
+    assert_eq!((periodic.len(), first.len()), (8, 8));
+    assert!(first.iter().all(|r| r.omitted == 2));
+    for row in periodic {
+        assert!(row.valid_at(now));
+        assert_eq!(
+            (row.samples, row.interval_ns),
+            (Some(10), Some(20 * SECOND))
+        );
+        // Two displaced runs are counted once each, not once per operation.
+        assert_eq!(row.omitted, 2);
+        assert!(row.started.unwrap() < row.at);
+    }
+    // Each row lasts as long as the detector could remember it.
+    let last = list.items()[0].at.as_nanos();
+    assert!(
+        !log.snapshot(MonoTime::from_nanos(last + HISTORY - 1))
+            .items()
+            .is_empty()
+    );
+    assert!(
+        log.snapshot(MonoTime::from_nanos(last + HISTORY))
+            .items()
+            .is_empty()
+    );
+    log.clear();
+    assert!(log.snapshot(now).items().is_empty());
+}
+
+#[test]
+fn activity_leaves_alerts_alone_and_refuses_withdrawn_or_repeated_contacts() {
+    let mut d = NetworkDetector::new(BOOT);
+    let mut log = ActivityLog::default();
+    let f = fact(1, NetPhase::Attempt);
+    let mut findings = d.observe_with(&f, WALL, Some(ip()));
+    assert_eq!(
+        rules(&findings),
+        ["network:listed-peer", "network:first-peer"]
+    );
+    let first = findings.pop().unwrap();
+    assert!(!log.push(&findings[0], None, f.at, WALL));
+    assert!(log.push(&first, None, f.at, WALL));
+    assert!(log.push(&first, None, f.at, WALL));
+    assert_eq!(log.snapshot(f.at).items().len(), 1);
+    assert_eq!(log.losses(), 0);
+    d.clear();
+    assert!(log.push(&first, None, f.at, WALL));
+    assert_eq!((log.snapshot(f.at).items().len(), log.losses()), (1, 1));
+    log.clear();
+    assert_eq!(log.losses(), 0);
+    // The weaker source of a connected UDP peer stays visible.
+    let udp = measured(5, NetPhase::UdpSend, PeerSource::ConnectedSocket, 1);
+    let finding = d.observe(&udp).pop().unwrap();
+    assert!(log.push(&finding, None, udp.at, WALL));
+    let list = log.snapshot(udp.at);
+    assert_eq!(
+        list.items()[0].peer_source,
+        Some(PeerSource::ConnectedSocket)
     );
 }

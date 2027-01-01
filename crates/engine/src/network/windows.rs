@@ -58,6 +58,16 @@ pub(super) struct Baseline {
     count: u32,
     services: Vec<(u16, bool)>,
     peers: Vec<IpAddr>,
+    limited: bool,
+}
+
+/// What one operation says about its peer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Novelty {
+    None,
+    First,
+    /// Reported once: later peers can no longer be told apart from known ones.
+    Limit,
 }
 
 impl Baseline {
@@ -70,10 +80,10 @@ impl Baseline {
         outbound: bool,
         local: bool,
         losses: &mut NetworkLosses,
-    ) -> (Option<(MonoTime, u32)>, bool) {
+    ) -> (Option<(MonoTime, u32)>, Novelty) {
         if at <= self.last {
             bump(&mut losses.stale);
-            return (None, false);
+            return (None, Novelty::None);
         }
         let mature = self.count >= 4 && self.last - self.start >= MINUTE;
         self.last = at;
@@ -93,16 +103,19 @@ impl Baseline {
             }
         }
         self.count = self.count.saturating_add(1);
-        let mut first = false;
+        let mut novelty = Novelty::None;
         if outbound && !local && !self.peers.contains(&endpoint.ip()) {
             if self.peers.len() == 32 {
                 bump(&mut losses.saturated);
+                if !std::mem::replace(&mut self.limited, true) {
+                    novelty = Novelty::Limit;
+                }
             } else {
                 self.peers.push(endpoint.ip());
-                first = true;
+                novelty = Novelty::First;
             }
         }
-        (change, first)
+        (change, novelty)
     }
 }
 
@@ -129,12 +142,15 @@ impl<const N: usize> Distinct<N> {
     }
 }
 
+/// Operations at similar intervals before a run is reported.
+pub(super) const PERIODIC_MIN: u32 = 6;
+
 #[derive(Default)]
 pub(super) struct Period {
     first: u64,
     last: u64,
     interval: u64,
-    count: u8,
+    count: u32,
 }
 
 impl Period {
@@ -154,9 +170,10 @@ impl Period {
             self.count = self.count.saturating_add(1);
         }
         self.last = at;
-        (self.count == 6).then(|| Signal::Periodic {
+        (self.count >= PERIODIC_MIN).then(|| Signal::Periodic {
             start: MonoTime::from_nanos(self.first),
             interval_ns: self.interval,
+            samples: self.count,
         })
     }
 }

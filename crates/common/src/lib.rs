@@ -226,9 +226,9 @@ pub use line::{
     encode_event_line,
 };
 pub use network::{
-    ByteSource, DnsEvidence, NETWORK_PAGE_SIZE, NetActor, NetPhase, NetworkCoverage, NetworkFact,
-    NetworkGaps, NetworkPage, NetworkParams, NetworkRecord, PeerContext, PeerSource, SocketKey,
-    Traffic, TrafficBucket,
+    ActivityKind, ByteSource, DnsEvidence, NETWORK_ACTIVITY_NS, NETWORK_PAGE_SIZE, NetActor,
+    NetPhase, NetworkActivity, NetworkCoverage, NetworkFact, NetworkGaps, NetworkPage,
+    NetworkParams, NetworkRecord, PeerContext, PeerSource, SocketKey, Traffic, TrafficBucket,
 };
 pub use payload::{
     Alert, Category, Confidence, DedupeKey, Evidence, FileEvidence, KeyPart, ProcessEvidence,

@@ -52,6 +52,7 @@ fn page() -> NetworkPage {
         traffic: List::new(),
         dns: List::new(),
         context: None,
+        activity: None,
         coverage: NetworkCoverage {
             enabled: true,
             ..Default::default()
@@ -505,10 +506,130 @@ fn full_pages_fit_one_line_and_display_matches_expire() {
         traffic: traffic(),
     };
     p.traffic = List::from_items(vec![bucket; NETWORK_PAGE_SIZE]);
+    p.coverage.detection = true;
+    p.activity = Some(List::from_items(vec![
+        NetworkActivity {
+            executable: Some(FileId::new(u64::MAX, u128::MAX)),
+            netns: u64::MAX,
+            omitted: u64::MAX,
+            incomplete: true,
+            ..activity()
+        };
+        NETWORK_PAGE_SIZE
+    ]));
     let line = ResponseLine {
         id: Some(RequestId::new(u64::MAX)),
         response: Response::Network(Box::new(p)),
     };
     let encoded = line.encode().unwrap();
     assert_eq!(ResponseLine::decode(&encoded), Ok(Decoded::Message(line)));
+}
+
+fn activity() -> NetworkActivity {
+    NetworkActivity {
+        kind: ActivityKind::Periodic,
+        at: NOW,
+        wall: WALL,
+        process: ProcessKey::new(7, 50),
+        executable: None,
+        netns: 1,
+        protocol: Protocol::Udp,
+        peer: "192.0.2.4:443".parse().unwrap(),
+        peer_source: Some(PeerSource::ConnectedSocket),
+        started: Some(MonoTime::from_nanos(60)),
+        interval_ns: Some(8),
+        samples: Some(6),
+        omitted: 0,
+        incomplete: false,
+    }
+}
+
+#[test]
+fn activity_is_additive_detection_scoped_and_consistent_by_process() {
+    let old = page();
+    let json = serde_json::to_string(&old).unwrap();
+    assert!(!json.contains("activity"));
+    assert_eq!(serde_json::from_str::<NetworkPage>(&json).unwrap(), old);
+
+    let first = NetworkActivity {
+        kind: ActivityKind::FirstPeer,
+        protocol: Protocol::Tcp,
+        peer_source: None,
+        started: None,
+        interval_ns: None,
+        samples: None,
+        omitted: 3,
+        ..activity()
+    };
+    let mut p = page();
+    p.activity = Some(List::new());
+    assert!(!p.valid());
+    p.coverage.detection = true;
+    assert!(p.valid());
+    p.activity = Some(List::from_items([first.clone()]));
+    assert!(p.valid());
+    let json = serde_json::to_string(&p.activity).unwrap();
+    assert!(json.starts_with(r#"[{"kind":"first_peer","at":"100","wall":"1000000000","#));
+    assert!(
+        json.ends_with(r#""netns":"1","protocol":"tcp","peer":"192.0.2.4:443","omitted":"3"}]"#)
+    );
+    p.activity = Some(List::from_items([activity(), first.clone()]));
+    assert!(!p.valid());
+    p.coverage.udp = true;
+    assert!(p.valid());
+    assert_eq!(
+        serde_json::from_str::<NetworkPage>(&serde_json::to_string(&p).unwrap()).unwrap(),
+        p
+    );
+    for change in [
+        (|p| p.coverage.detection = false) as fn(&mut NetworkPage),
+        |p| p.coverage.paused = true,
+    ] {
+        let mut bad = p.clone();
+        bad.records = List::new();
+        change(&mut bad);
+        assert!(!bad.valid());
+        bad.activity = None;
+        assert!(bad.valid());
+    }
+    // Newest first, and one omitted count per process and kind.
+    let earlier = NetworkActivity {
+        at: MonoTime::from_nanos(99),
+        ..first.clone()
+    };
+    p.activity = Some(List::from_items([earlier.clone(), first.clone()]));
+    assert!(!p.valid());
+    p.activity = Some(List::from_items([first.clone(), earlier.clone()]));
+    assert!(p.valid());
+    let other = NetworkActivity {
+        omitted: 2,
+        ..earlier
+    };
+    p.activity = Some(List::from_items([first, other]));
+    assert!(!p.valid());
+}
+
+#[test]
+fn activity_fields_match_their_kind_and_expire_with_the_detector() {
+    let a = activity();
+    assert!(a.valid_at(NOW));
+    assert!(a.valid_at(MonoTime::from_nanos(99 + NETWORK_ACTIVITY_NS)));
+    assert!(!a.valid_at(MonoTime::from_nanos(100 + NETWORK_ACTIVITY_NS)));
+    assert!(!a.valid_at(MonoTime::from_nanos(99)));
+    for change in [
+        (|a| a.kind = ActivityKind::FirstPeer) as fn(&mut NetworkActivity),
+        |a| a.samples = None,
+        |a| a.samples = Some(1),
+        |a| a.interval_ns = Some(0),
+        |a| a.started = Some(a.at),
+        |a| a.process = ProcessKey::new(7, 101),
+        |a| a.netns = 0,
+        |a| a.peer = "0.0.0.0:443".parse().unwrap(),
+        |a| a.peer = "192.0.2.4:0".parse().unwrap(),
+        |a| a.protocol = Protocol::Tcp,
+    ] {
+        let mut bad = a.clone();
+        change(&mut bad);
+        assert!(!bad.valid_at(NOW), "{bad:?}");
+    }
 }

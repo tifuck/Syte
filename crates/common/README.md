@@ -82,11 +82,23 @@ The types describe the wire format, not which events a sensor produces:
     expires evidence at five minutes or answer expiry, whichever is first.
     Neither names nor optional `PeerContext` rows belong in stored records.
     Context is display-only by peer address; omit without approved local data.
+  - `activity`, a list of `NetworkActivity`, is present only with
+    `coverage.detection`. Absent means not available, empty means nothing seen.
+    Current run only, newest first, kept up to 30 minutes
+    (`NETWORK_ACTIVITY_NS`), never stored, scored or an alert. Each row has
+    `kind`, `at`, `wall`, `process`, `netns`, `protocol`, `peer` and optional
+    `executable` and `peer_source`. `first_peer` is the first outbound contact
+    by this process and namespace while the detector remembered it, not ever on
+    this host. `periodic` adds `started`, `interval_ns` and `samples`: similar
+    intervals, as polling and keepalives also produce. `omitted` counts more
+    entries of that process and kind and repeats on each of its rows, so never
+    sum it; with `incomplete` it is a minimum. Neither kind is a verdict.
   - `NetworkCoverage` gives `enabled`, `udp`, `dns`, `accounting`,
     `detection`, `history_ms`, `paused`, and up to 16 `checks`
     (`CoverageCheck`). Opt-ins are not proof of live coverage. `NetworkGaps`
     reports `cursor_lost` and optional counts `tracking`, `ring`, `invalid`,
-    `queue`, `history`, `traffic`, `dns`, `store`; missing means unknown.
+    `queue`, `history`, `traffic`, `dns`, `store`, `activity`; missing means
+    unknown.
 - `bounded.rs`: `Text` (paths, names, arguments: bounded, truncation flag,
   exact bytes with non-UTF-8 as hex), `Argv` and `List`.
 - `limits.rs`: every size limit, in one place.

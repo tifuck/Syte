@@ -234,6 +234,55 @@ fn peer_source_is_shown_for_udp_peers_and_kept_in_json() {
 }
 
 #[test]
+fn activity_is_informational_filterable_and_distinguishes_off_unavailable_and_empty() {
+    let mut page = body();
+    let shown = |page: &Value, filter| render(page.clone(), filter);
+    let all = NetworkFilter::default;
+    assert!(shown(&page, all()).contains("Activity: not available, detection is off"));
+    page["coverage"]["detection"] = json!(true);
+    assert!(shown(&page, all()).contains("Activity: unavailable, not reported by this agent"));
+    page["activity"] = json!([]);
+    page["gaps"]["activity"] = json!("0");
+    let empty = shown(&page, all());
+    assert!(empty.contains("Activity: 0/0") && empty.contains("none seen"));
+    assert!(empty.contains(" activity=0 cursor_lost="));
+    let other = json!({"pid":43, "start_ns":"11"});
+    page["activity"] = json!([
+        {"kind":"periodic", "at":"3000000000", "wall":"6000000000", "process":KEY, "executable":"7:8",
+         "netns":"4", "protocol":"udp", "peer":"192.0.2.1:443", "peer_source":"connected_socket",
+         "started":"1000000000", "interval_ns":"10000000000", "samples":7},
+        {"kind":"first_peer", "at":"2000000000", "wall":"5000000000", "process":other,
+         "netns":"4", "protocol":"tcp", "peer":"[2001:db8::2]:443", "omitted":"24", "incomplete":true}
+    ]);
+    let text = shown(&page, all());
+    for expected in [
+        "Activity: 2/2 informational, not alerts or verdicts",
+        "not ever on this host",
+        "as polling and keepalives also produce",
+        "periodic at_ns=3000000000 udp peer=192.0.2.1:443 peer_source=connected_socket netns=4",
+        "started_ns=1000000000 interval_ns=10000000000 samples=7\n",
+        "first_peer at_ns=2000000000 tcp peer=[2001:db8::2]:443 netns=4",
+        &format!("process={BOOT}/43@11 exe_id=unknown omitted_for_process=>=24"),
+    ] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+    let filter = NetworkFilter {
+        process: Some((BOOT, KEY)),
+        ..Default::default()
+    };
+    let text = shown(&page, filter);
+    assert!(text.contains("Activity: 1/2") && !text.contains("2001:db8::2"));
+    let filter = NetworkFilter {
+        direction: Some(Direction::Inbound),
+        ..Default::default()
+    };
+    assert!(shown(&page, filter).contains("Activity: 0/2"));
+    // The JSON form is the typed page, unchanged.
+    let typed: NetworkPage = serde_json::from_value(page.clone()).unwrap();
+    assert_eq!(serde_json::to_value(typed).unwrap(), page);
+}
+
+#[test]
 fn large_deltas_use_real_intervals_and_separate_images() {
     let mut page = body();
     for index in [0, 1] {

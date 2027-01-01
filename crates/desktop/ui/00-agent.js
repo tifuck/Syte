@@ -667,13 +667,36 @@ window.Agent = (() => {
     check((bits(item.peer) >> shift) << shift === bits(item.prefix));
   }
 
+  // Transient patterns from the detector, not records or alerts.
+  function networkActivity(p) {
+    check(p.coverage.detection);
+    const now = BigInt(p.at), groups = new Map();
+    let newest = now;
+    for (const a of observationList(p.activity, 64)) {
+      check(fields(a, ['kind', 'at', 'wall', 'process', 'executable', 'netns', 'protocol', 'peer', 'peer_source', 'started', 'interval_ns', 'samples', 'omitted', 'incomplete']) &&
+        positive(a.at) && BigInt(a.at) <= newest && now - BigInt(a.at) < 1800000000000n && unsigned(a.wall) && actorAt(a.process, a.at) &&
+        (a.executable === undefined || fileId(a.executable)) && positive(a.netns) && networkEndpoint(a.peer) &&
+        (a.protocol === 'tcp' || (a.protocol === 'udp' && p.coverage.udp)) &&
+        (a.peer_source === undefined || (a.protocol === 'udp' && ['message', 'connected_socket'].includes(a.peer_source))) &&
+        (a.omitted === undefined || unsigned(a.omitted)) && [undefined, true, false].includes(a.incomplete));
+      if (a.kind === 'periodic') {
+        check(positive(a.started) && BigInt(a.started) < BigInt(a.at) && positive(a.interval_ns) && u32(a.samples) && a.samples > 1);
+      } else check(a.kind === 'first_peer' && a.started === undefined && a.interval_ns === undefined && a.samples === undefined);
+      newest = BigInt(a.at);
+      const id = `${a.process.pid}@${a.process.start_ns}/${a.kind}`;
+      const more = `${a.omitted ?? '0'}/${a.incomplete ?? false}`;
+      check((groups.get(id) ?? more) === more);
+      groups.set(id, more);
+    }
+  }
+
   async function network(args = {}, status, previous) {
     if (!fields(args, ['before', 'limit']) || (Object.hasOwn(args, 'before') && !positive(args.before)) ||
         (Object.hasOwn(args, 'limit') && !(u32(args.limit) && args.limit >= 1 && args.limit <= 64)) ||
         args.before !== previous?.next_before) throw failure('invalid desktop request');
     const data = await read('network.list', args);
     const p = data[0];
-    check(data.length === 1 && fields(p, ['boot_id', 'at', 'wall', 'generation', 'next_before', 'records', 'traffic', 'dns', 'context', 'coverage', 'gaps']) &&
+    check(data.length === 1 && fields(p, ['boot_id', 'at', 'wall', 'generation', 'next_before', 'records', 'traffic', 'dns', 'context', 'activity', 'coverage', 'gaps']) &&
       canonicalUuid(p.boot_id) && positive(p.at) && unsigned(p.wall) && unsigned(p.generation));
     if (p.boot_id !== status?.boot_id) throw failure('stale snapshot');
     const c = p.coverage, gaps = p.gaps;
@@ -682,11 +705,11 @@ window.Agent = (() => {
       u32(c.history_ms) && c.history_ms <= 604800000 && (!c.dns || c.udp) &&
       (c.enabled || !(c.udp || c.accounting || c.detection || c.history_ms)) &&
       observationList(c.checks, 16).every(row => fields(row, ['name', 'state', 'reason', 'required', 'last_success_age_s']) && coverageCheck(row)) &&
-      fields(gaps, ['cursor_lost', 'tracking', 'ring', 'invalid', 'queue', 'history', 'traffic', 'dns', 'store']) &&
+      fields(gaps, ['cursor_lost', 'tracking', 'ring', 'invalid', 'queue', 'history', 'traffic', 'dns', 'store', 'activity']) &&
       typeof gaps.cursor_lost === 'boolean' && Object.keys(gaps).every(k => k === 'cursor_lost' || unsigned(gaps[k])));
     const rows = observationList(p.records, args.limit ?? 64);
     const traffic = observationList(p.traffic, 64), dns = observationList(p.dns, 64);
-    check((c.enabled && !c.paused) || !(rows.length || traffic.length || dns.length || p.context !== undefined));
+    check((c.enabled && !c.paused) || !(rows.length || traffic.length || dns.length || p.context !== undefined || p.activity !== undefined));
     check(p.next_before === undefined || (positive(p.next_before) && rows.length && !gaps.cursor_lost &&
       (c.history_ms || p.next_before === rows.at(-1)?.seq) && (!args.before || BigInt(p.next_before) < BigInt(args.before))));
     if (gaps.cursor_lost) throw failure('network cursor lost');
@@ -715,6 +738,7 @@ window.Agent = (() => {
       networkDns(d, BigInt(p.at));
     }
     if (p.context !== undefined) for (const item of observationList(p.context, 64)) networkContext(item, p);
+    if (p.activity !== undefined) networkActivity(p);
     return p;
   }
 

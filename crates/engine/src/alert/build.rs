@@ -513,7 +513,8 @@ pub(super) fn network_alert(m: &NetworkFinding) -> Option<(NameText, DedupeKey, 
         parts.push(key_part("net.qtype", qtype.to_string().as_bytes())?);
     }
     let mut title = match m.signal() {
-        Signal::FirstPeer | Signal::Periodic { .. } => return None,
+        // For `ActivityLog`. A browser's peers would flood the alert store.
+        Signal::FirstPeer | Signal::PeerLimit | Signal::Periodic { .. } => return None,
         Signal::ListedPeer(list) | Signal::ListedDomain(list) => {
             let prefix = list
                 .prefix

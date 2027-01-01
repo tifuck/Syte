@@ -935,6 +935,31 @@ fn network_accepts_binds_and_unknown_udp_peers_but_no_placeholder() {
 }
 
 #[test]
+fn network_activity_is_optional_and_needs_detection() {
+    let op = Operation::Network(NetworkParams::default());
+    let mut page = network_page();
+    page["coverage"]["detection"] = json!(true);
+    assert_eq!(one(&op, &page).unwrap(), std::slice::from_ref(&page));
+    page["activity"] = json!([]);
+    assert_eq!(one(&op, &page).unwrap(), std::slice::from_ref(&page));
+    page["activity"] = json!([{"kind":"first_peer","at":"14","wall":"44","process":{"pid":1,"start_ns":"3"},
+        "netns":"7","protocol":"udp","peer":"192.0.2.9:53","peer_source":"message","omitted":"2"}]);
+    page["gaps"]["activity"] = json!("1");
+    assert_eq!(one(&op, &page).unwrap(), std::slice::from_ref(&page));
+    for (path, bad) in [
+        ("/coverage/detection", json!(false)),
+        ("/activity/0/kind", json!("threat")),
+        ("/activity/0/at", json!("21")),
+        ("/activity/0/peer", json!("0.0.0.0:0")),
+        ("/activity/0/kind", json!("periodic")),
+    ] {
+        let mut invalid = page.clone();
+        *invalid.pointer_mut(path).unwrap() = bad;
+        assert_eq!(one(&op, &invalid), Err(PROTOCOL), "{path}");
+    }
+}
+
+#[test]
 fn observations_allow_only_the_fixed_sample_read() {
     let args = |args: Value| {
         serde_json::from_value::<Operation>(json!({"op":"observations","args":args}))

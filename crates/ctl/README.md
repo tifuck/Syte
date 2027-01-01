@@ -270,6 +270,16 @@ syte-ctl network --before 35 --json
   use the actual interval, grouped only for identical start and end times,
   rounded down to whole bytes/s (`<1` for a positive fraction). No socket
   counter is assigned to an application. Neither source gives wire totals.
+- `activity` lists informational patterns of the audit detector, newest first
+  and independent of the cursor: current run only, in memory up to 30
+  minutes, at most 64 rows. These are never alerts, stored or a threat
+  verdict. `first_peer` means the first outbound contact by this process and
+  namespace in that memory, **not ever on this host**. `periodic` means
+  similar intervals, as polling and keepalives also produce.
+  `omitted_for_process` counts more entries of that process and kind; `>=`
+  marks a minimum. The text says whether detection is off, the agent does
+  not report activity, or nothing was seen. `--direction inbound` hides all
+  rows, which are outbound.
 - DNS endpoints follow the question even on a matched answer. Names,
   addresses, TTL and expiry are transient. A query does not prove a visit,
   a resolver does not identify its clients and encrypted DNS is not covered.
