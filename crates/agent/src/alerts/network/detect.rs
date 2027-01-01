@@ -349,6 +349,11 @@ impl Detection {
 
     pub(in crate::alerts) fn idle(&mut self, now: MonoTime) {
         if self.generation.is_some() {
+            if let Some(source) = self.source.as_mut() {
+                // Refresh the publication even without a lookup. No match
+                // was attempted, so this cannot count as a detection loss.
+                let _ = source.current(self.link.utc());
+            }
             self.detector.expire(now);
             self.recent.expire(now);
             self.link.publish(self.detector.losses());

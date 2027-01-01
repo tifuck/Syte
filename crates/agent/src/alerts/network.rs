@@ -80,11 +80,19 @@ const HISTORY_READS_MAX: usize = 4;
 
 /// The lookup side of an approved publication, replaced in tests.
 pub(super) trait Indicators: Send {
+    fn expiries(&self) -> Option<(WallTime, WallTime)> {
+        None
+    }
+
     fn current(&mut self, now: Option<WallTime>)
     -> Result<Option<&NetworkIndicators>, SourceError>;
 }
 
 impl Indicators for NetworkSources {
+    fn expiries(&self) -> Option<(WallTime, WallTime)> {
+        self.indicator_expiries()
+    }
+
     fn current(
         &mut self,
         now: Option<WallTime>,
@@ -106,26 +114,62 @@ fn load(scope: Scope, now: Option<WallTime>) -> (Result<usize, SourceError>, Sou
 /// Last load and subsequent withdrawals, not a claim about any particular
 /// lookup. An old consumer cannot overwrite a replacement's check.
 type IndicatorState = (&'static str, &'static str);
-type Publication = Arc<Mutex<(u64, IndicatorState)>>;
 const LOADING: IndicatorState = ("unknown", "loading");
-// A load alone cannot attest to validity at a later lookup.
 const LOADED: IndicatorState = ("unknown", "approved_lists_loaded");
+const CURRENT: IndicatorState = ("live", "approved_lists_current");
+const PARTIAL: IndicatorState = ("degraded", "some_lists_expired");
 const ABSENT: IndicatorState = ("off", "no_approved_lists");
+const WITHDRAWN: IndicatorState = ("unavailable", "source_withdrawn");
 
 fn refusal(error: SourceError) -> IndicatorState {
-    use syte_engine::ioc::network::LoadError;
-    let reason = match error {
-        SourceError::Clock => "clock_unavailable",
-        SourceError::Expired => "source_expired",
-        SourceError::Indicators(LoadError::Time) => "invalid_validity",
-        _ => "source_refused",
-    };
-    ("unavailable", reason)
+    ("unavailable", error.indicator_reason())
+}
+
+struct Publication {
+    epoch: u64,
+    state: IndicatorState,
+    expiries: Option<(WallTime, WallTime)>,
+    // Shared by reload, detector and status. Never reset on replacement.
+    latest: u64,
+}
+
+impl Publication {
+    fn active(&self) -> bool {
+        matches!(self.state, LOADED | CURRENT | PARTIAL)
+    }
+
+    fn withdraw(&mut self, state: IndicatorState) {
+        if self.active() && self.state != state {
+            self.state = state;
+            log::warn!("approved network indicators: {}", state.1);
+        }
+    }
+
+    fn clock(&mut self, now: WallTime) -> Option<WallTime> {
+        if now.as_unix_nanos() == 0 || now.as_unix_nanos() < self.latest {
+            let error = refusal(SourceError::Clock);
+            if self.state == LOADING {
+                self.state = error;
+            } else {
+                self.withdraw(error);
+            }
+            return None;
+        }
+        self.latest = now.as_unix_nanos();
+        if let Some((first, last)) = self.expiries {
+            if now >= last {
+                self.withdraw(refusal(SourceError::Expired));
+            } else if now >= first {
+                self.withdraw(PARTIAL);
+            }
+        }
+        Some(now)
+    }
 }
 
 struct Watched {
     source: Box<dyn Indicators>,
-    check: Publication,
+    check: Arc<Mutex<Publication>>,
     epoch: u64,
 }
 
@@ -135,16 +179,24 @@ impl Indicators for Watched {
         now: Option<WallTime>,
     ) -> Result<Option<&NetworkIndicators>, SourceError> {
         let result = self.source.current(now);
-        let state = match &result {
-            Ok(Some(_)) => return result,
-            Ok(None) => ABSENT,
-            Err(error) => refusal(*error),
-        };
         let mut check = self.check.lock().unwrap_or_else(PoisonError::into_inner);
-        // A revoked source returns None on subsequent lookups. Keep the
-        // original reason until a reload, not just for the first failure.
-        if *check == (self.epoch, LOADED) {
-            check.1 = state;
+        // An idle check or an unrelated operation can be first to see a
+        // clock fault. A later valid clock cannot reapprove that publication.
+        // Keep actual lookup errors for the detector's loss accounting.
+        if check.epoch != self.epoch || !check.active() {
+            return result.map(|_| None);
+        }
+        match &result {
+            Err(error) => check.withdraw(refusal(*error)),
+            Ok(None) => check.withdraw(WITHDRAWN),
+            Ok(Some(_)) if now.is_none() => {
+                check.withdraw(refusal(SourceError::Clock));
+                return Err(SourceError::Clock);
+            }
+            Ok(Some(_)) if check.state == LOADED && check.expiries.is_some() => {
+                check.state = CURRENT
+            }
+            Ok(Some(_)) => {}
         }
         result
     }
@@ -167,10 +219,8 @@ pub(super) struct Link {
     configured: bool,
     net: OnceLock<Network>,
     owner: Weak<Shared>,
-    indicators: Publication,
+    indicators: Arc<Mutex<Publication>>,
     policy: Mutex<Policy>,
-    /// Newest UTC reading of any user of the indicators.
-    utc: Mutex<u64>,
     stats: Stats,
 }
 
@@ -220,13 +270,10 @@ impl Link {
     /// A UTC reading, or `None` if the clock went back since the last one:
     /// an expired approval must not become valid again.
     fn utc(&self) -> Option<WallTime> {
-        let mut latest = self.utc.lock().unwrap_or_else(PoisonError::into_inner);
-        let now = health_clock().1;
-        if now.as_unix_nanos() == 0 || now.as_unix_nanos() < *latest {
-            return None;
-        }
-        *latest = now.as_unix_nanos();
-        Some(now)
+        self.indicators
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clock(health_clock().1)
     }
 
     /// Losses of the current scope, for the gaps of `network.list` pages.
@@ -273,10 +320,16 @@ impl Link {
     }
 
     fn sample(&self) -> OutputSample {
-        let (_, state) = *self
-            .indicators
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let state = {
+            let mut check = self
+                .indicators
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if check.active() || check.state == LOADING {
+                check.clock(health_clock().1);
+            }
+            check.state
+        };
         OutputSample {
             poll: self.stats.poll.load(Ordering::Acquire),
             lost: self.stats.detector.load(Ordering::Relaxed) != 0
@@ -363,12 +416,33 @@ impl NetworkControl {
         })
     }
 
+    /// For logging changes only; a repeated successful load is not a recovery.
+    pub(crate) fn indicator_state(&self) -> IndicatorState {
+        match self
+            .link
+            .indicators
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .state
+        {
+            CURRENT => LOADED,
+            state => state,
+        }
+    }
+
     fn change(&self, update: impl FnOnce(&mut NetworkCoverage)) -> Result<usize, SourceError> {
         let check = Arc::clone(&self.link.indicators);
-        let (allowed, epoch) = {
+        let (allowed, epoch, replacing) = {
             let mut policy = self.link.policy();
             policy.epoch = policy.epoch.wrapping_add(1);
-            *check.lock().unwrap_or_else(PoisonError::into_inner) = (policy.epoch, LOADING);
+            let replacing = {
+                let mut previous = check.lock().unwrap_or_else(PoisonError::into_inner);
+                let replacing = previous.active() || previous.state == WITHDRAWN;
+                previous.epoch = policy.epoch;
+                previous.expiries = None;
+                previous.state = LOADING;
+                replacing
+            };
             self.link.stats.poll.store(0, Ordering::Release);
             update(&mut policy.scope);
             policy.offer = Some(None);
@@ -379,29 +453,50 @@ impl NetworkControl {
                 indicators,
                 dns: indicators && scope.dns,
             };
-            (allowed, policy.epoch)
-        };
-        if !allowed.indicators {
-            return Ok(0);
-        }
-        let (lists, source) = (self.load)(allowed, self.link.utc());
-        let mut policy = self.link.policy();
-        if policy.epoch == epoch {
-            check.lock().unwrap_or_else(PoisonError::into_inner).1 = match lists {
-                Ok(0) => ABSENT,
-                Ok(_) if source.is_some() => LOADED,
-                Ok(_) => ("unavailable", "source_missing"),
-                Err(error) => refusal(error),
-            };
-            if let Some(source) = source {
-                policy.offer = Some(Some(Box::new(Watched {
-                    source,
-                    check,
-                    epoch,
-                })));
+            if !indicators {
+                check.lock().unwrap_or_else(PoisonError::into_inner).state = ("off", "disabled");
+                return Ok(0);
             }
+            (allowed, policy.epoch, replacing)
+        };
+        let now = self.link.utc().ok_or(SourceError::Clock)?;
+        let (lists, source) = (self.load)(allowed, Some(now));
+        let mut policy = self.link.policy();
+        if policy.epoch != epoch {
+            return Err(SourceError::Changed);
         }
-        lists
+        let mut publication = check.lock().unwrap_or_else(PoisonError::into_inner);
+        if publication.state != LOADING {
+            return Err(SourceError::Clock);
+        }
+        let now = publication
+            .clock(health_clock().1)
+            .ok_or(SourceError::Clock)?;
+        let (lists, source) = match (lists, source) {
+            (Ok(n @ 1..), Some(source)) => (n, source),
+            (Ok(0), _) => {
+                publication.state = if replacing { WITHDRAWN } else { ABSENT };
+                return Ok(0);
+            }
+            (result, _) => {
+                let error = result.err().unwrap_or(SourceError::Io);
+                publication.state = refusal(error);
+                return Err(error);
+            }
+        };
+        publication.expiries = source.expiries();
+        if publication.expiries.is_some_and(|(_, last)| now >= last) {
+            publication.state = refusal(SourceError::Expired);
+            return Err(SourceError::Expired);
+        }
+        publication.state = LOADED;
+        drop(publication);
+        policy.offer = Some(Some(Box::new(Watched {
+            source,
+            check,
+            epoch,
+        })));
+        Ok(lists)
     }
 }
 
@@ -425,13 +520,17 @@ impl AlertPath {
             configured: keep || detect,
             net: OnceLock::new(),
             owner: Arc::downgrade(&self.shared),
-            indicators: Arc::new(Mutex::new((0, ("unknown", "not_loaded")))),
+            indicators: Arc::new(Mutex::new(Publication {
+                epoch: 0,
+                state: ("unknown", "not_loaded"),
+                expiries: None,
+                latest: 0,
+            })),
             policy: Mutex::new(Policy {
                 scope,
                 epoch: 0,
                 offer: None,
             }),
-            utc: Mutex::new(0),
             stats: Stats::default(),
         });
         if self.shared.network.set(Arc::clone(&link)).is_err() {
@@ -483,6 +582,56 @@ mod health_tests {
     }
 
     #[test]
+    fn expiry_and_clock_faults_seen_between_lookups_latch_until_replacement() {
+        use sha2::Digest;
+        use syte_engine::ioc::network::Approval;
+        let wall = WallTime::from_unix_nanos;
+        struct Fixed(NetworkIndicators);
+        impl Indicators for Fixed {
+            fn current(
+                &mut self,
+                _: Option<WallTime>,
+            ) -> Result<Option<&NetworkIndicators>, SourceError> {
+                Ok(Some(&self.0))
+            }
+        }
+        for (bad, reason) in [
+            (0, "clock_unavailable"),
+            (140, "clock_unavailable"),
+            (300, "source_expired"),
+        ] {
+            let list = b"#ioc-list 1\n#type: ip\n#id: local-ip\n#source: in-house\n#license: MIT OR Apache-2.0\n#date: 1970-01-01\n192.0.2.1\n";
+            let pin = Approval {
+                sha256: syte_common::Sha256::from_bytes(sha2::Sha256::digest(list).into()),
+                published: wall(100),
+                expires: wall(300),
+            };
+            let index = NetworkIndicators::load(&[(list, pin)], Some(wall(110))).unwrap();
+            let check = Arc::new(Mutex::new(Publication {
+                epoch: 1,
+                state: LOADED,
+                expiries: Some((wall(200), wall(300))),
+                latest: 110,
+            }));
+            let mut source = Watched {
+                source: Box::new(Fixed(index)),
+                check: Arc::clone(&check),
+                epoch: 1,
+            };
+            let clock = |ns| check.lock().unwrap().clock(wall(ns));
+            assert!(source.current(clock(150)).unwrap().is_some());
+            assert_eq!(check.lock().unwrap().state, CURRENT);
+            assert!(source.current(clock(200)).unwrap().is_some());
+            assert_eq!(check.lock().unwrap().state, PARTIAL);
+            let _ = clock(bad);
+            assert_eq!(check.lock().unwrap().state, ("unavailable", reason));
+            // Even a source that keeps offering the set cannot bring it back.
+            assert!(source.current(clock(bad.max(220))).unwrap().is_none());
+            assert_eq!(check.lock().unwrap().state, ("unavailable", reason));
+        }
+    }
+
+    #[test]
     fn checks_follow_the_detector_and_the_current_approval_only() {
         let tmp = TempDir::new("indicator-checks");
         let (service, mut path) = AlertService::start(&tmp.path().join("state"), KEEP_ALL).unwrap();
@@ -527,6 +676,22 @@ mod health_tests {
         assert_eq!(current.current(None).err(), Some(SourceError::Expired));
         assert!(current.current(None).unwrap().is_none());
         source(("unavailable", "source_expired"));
+        // No event, lookup or status read is needed to notice the expiry.
+        assert_eq!(control.reload(&config), Ok(1));
+        detector.sync();
+        detector.idle(health_clock().0);
+        detector.idle(health_clock().0);
+        source(("unavailable", "source_expired"));
+        assert_eq!(control.link.stats.lost.load(Ordering::Relaxed), 0);
+        assert_eq!(control.reload(&config), Ok(1));
+        control.load = |_, _| (Ok(0), None);
+        for _ in 0..2 {
+            assert_eq!(control.reload(&config), Ok(0));
+            source(WITHDRAWN);
+        }
+        control.load = |_, _| (Err(SourceError::Io), None);
+        assert_eq!(control.reload(&config), Err(SourceError::Io));
+        source(("unavailable", "source_unreadable"));
         control.load = |_, _| (Err(SourceError::Unsafe), None);
         assert_eq!(control.reload(&config), Err(SourceError::Unsafe));
         source(("unavailable", "source_refused"));
