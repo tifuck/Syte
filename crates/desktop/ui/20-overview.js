@@ -221,7 +221,7 @@ const agentCoverage = (() => {
   const expandedSections = new Set();
 
   function section(label, hint, symbol) {
-    const details = el('details', 'ov-section');
+    const details = el('details', 'ov-section fold');
     const summary = el('summary');
     const name = el('span');
     name.append(el('strong', '', label), el('small', '', hint));
@@ -382,12 +382,11 @@ const agentCoverage = (() => {
     return row;
   }
 
-  // The product mark at full size. Color follows the alert and monitoring state.
+  // The product mark. Color follows the alert and monitoring state.
   function emblem() {
-    const art = svg('svg', { class: 'ov-emblem', viewBox: '-24 -24 48 48', 'aria-hidden': true });
-    for (const r of [14, 22.5]) art.append(svg('circle', { r, class: 'ov-orbit' }));
-    for (let i = 0; i < 6; i++) art.append(svg('circle', { cx: 14, r: 2.7, transform: `rotate(${60 * i})` }));
-    art.append(svg('circle', { r: 5.6, class: 'ov-eye' }), svg('circle', { r: 2.2 }));
+    const art = svg('svg', { class: 'ov-emblem', viewBox: '-19 -19 38 38', 'aria-hidden': true });
+    for (let i = 0; i < 6; i++) art.append(svg('circle', { cx: 14, r: 4, transform: `rotate(${60 * i})` }));
+    art.append(svg('circle', { r: 6.6, class: 'ov-eye' }), svg('circle', { r: 2.6 }));
     return art;
   }
 

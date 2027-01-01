@@ -33,7 +33,7 @@ and [coverage](../status/README.md#install-and-use-the-desktop).
 ## Tokens (Graphite)
 
 A rounded graphite workspace floats on a near-black canvas. Primary buttons
-and active filters are white. Reserve red, amber and mint for status. Program
+are white; active filters use a neutral fill. Reserve red, amber and mint for status. Program
 tiles derive their hue from the name; the hue carries no meaning.
 
 | Token | Value | Use |
@@ -55,7 +55,7 @@ tiles derive their hue from the name; the hue carries no meaning.
 | `mid` | `#FFC46B` | medium severity, warnings |
 | `ok` | `#5FE3B0` | connected, not a protection guarantee |
 
-Soft fills for chips and tags mix the state color at 10 to 16% into the
+Soft fills for the Overview banner and tags mix the state color at 10 to 16% into the
 background. A light theme can be added later from the same token names.
 
 ## Type and spacing
@@ -63,13 +63,21 @@ background. A light theme can be added later from the same token names.
 - Geist or Inter for text; Geist Mono for paths, hashes, addresses, process IDs and
   command lines. All three use SIL Open Font License 1.1. Use local fonts only,
   with system sans-serif and monospace fallbacks. No Google Fonts requests.
-- Sizes: 14 px body, 13 px secondary, 16 px section headings, 28 px route
-  title, 28 to 60 px Overview heading. Use tabular figures for numbers.
-- Match field, select and button heights (40 px, 34 px in short
-  windows and 44 px for coarse pointers).
-  Keep native select behavior but draw the same box and chevron across engines.
-- Spacing: 12 to 32 px gutters, 12 to 18 px between panels, 20 px panel
-  radius, pill-shaped controls. Select with neutral fill, not an edge stripe.
+- Sizes: 14 px body, 13 px controls and secondary text, 12 px column labels,
+  16 px detail titles, 18 px route title and Overview heading. Use tabular
+  figures for numbers.
+- One density for every screen, set by tokens in `00-shell.css`: 32 px
+  controls (`--control`), 36 px list rows (`--row`), 40 px expandable rows,
+  30 px navigation rows and a 48 px toolbar. Coarse pointers get 44 px
+  controls, list rows and navigation. Change the token, not one screen.
+- A list row is one line with a hairline below it. It takes a second line
+  (50 px) only where a narrow list would otherwise hide a field. Show a value
+  in the row when it differs between records; leave the usual one to the title
+  and details.
+- Keep native select behavior but draw the same box and chevron across engines.
+- Spacing: 12 to 24 px gutters, 12 px between panels, 12 px panel radius,
+  8 px control radius. Icon buttons and page numbers have no resting fill.
+  Select with neutral fill, not an edge stripe.
 - Use short transitions for navigation, disclosures and dialogs; no transition
   delays input. Respect `prefers-reduced-motion` including while refreshing.
 
@@ -78,13 +86,13 @@ background. A light theme can be added later from the same token names.
 **Sidebar and workspace.** Group Monitor (Overview, Alerts, Processes,
 Network, Files), Respond (Quarantine, Allowlist, Response log) and Configure
 (Rules, Settings) above device and response status. Mode explanations are not
-switches (ADR-0006). The 232 px sidebar becomes 200 px below 1060 px, and a
+switches (ADR-0006). The 208 px sidebar becomes 192 px below 1060 px, and a
 drawer at 760 px or less or below 500 px tall. The toolbar holds the title,
 command search (Ctrl K), applicable alert range, refresh and notifications.
 
-Overview opens with a large status panel tinted by alert and monitoring state.
+Overview opens with a compact status banner tinted by alert and monitoring state.
 Mint requires active monitoring, complete history and no open alerts. Up to
-three open alerts follow as cards. Keep the last-seen chart, parent map and monitoring details one expansion
+three open alerts follow as rows. Keep the last-seen chart, parent map and monitoring details one expansion
 away. Settings shows a single line per group until opened. Show routine
 history limits beside alerts, not as device-wide errors.
 

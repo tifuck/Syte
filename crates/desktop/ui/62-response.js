@@ -271,7 +271,7 @@ const RecordViews = (() => {
 
   function tag(record) {
     const tone = record.choice === 'failed' ? 'hot' : ['pending', 'simulated', 'refused'].includes(record.choice) ? 'warm' : '';
-    return el('span', `records-tag pill ${tone}`, labels[record.choice]);
+    return el('span', `records-tag ${tone}`, labels[record.choice]);
   }
 
   register('response', (root, ctx) => audit(root, ctx, filters));

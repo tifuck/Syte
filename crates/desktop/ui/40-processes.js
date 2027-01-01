@@ -159,7 +159,7 @@
       name.append(subtitle);
     }
     cell.append(tile(row.name), name);
-    if (row.links.length) cell.append(el('span', 'proc-matches pill', matchLabel(row)));
+    if (row.links.length) cell.append(el('span', 'proc-matches', matchLabel(row)));
     return cell;
   }
 
