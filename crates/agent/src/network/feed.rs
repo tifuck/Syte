@@ -545,7 +545,7 @@ impl Bridge {
         self.network.set_udp_verified(
             self.host && self.exec.is_some() && (!sample.attached || sample.packets.attached != 0),
         );
-        let totals = health::totals(&sample.tcp, &sample.packets, lost);
+        let (totals, _) = health::measured(&sample.tcp, sample.packets, lost);
         let dns = policy.dns && sample.capture;
         self.network
             .gaps(health::gaps(&self.reported, &totals, sample.tcp.state, dns));

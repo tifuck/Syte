@@ -204,6 +204,9 @@ impl Network {
         let coverage = scope.coverage(&self.0.hooks);
         let mut health = Vec::new();
         if scope.active() {
+            if let Some((_, sample)) = *lock(&self.0.health) {
+                health = checks(&sample);
+            }
             self.consumers(&scope, &mut health, now, None);
         }
         let seen = lock(&self.0.inbox).seen;
@@ -213,7 +216,10 @@ impl Network {
             .filter(|c| {
                 matches!(
                     c.name.as_str(),
-                    "network_detection" | "network_indicators" | "network_history"
+                    "network_monitor"
+                        | "network_detection"
+                        | "network_indicators"
+                        | "network_history"
                 )
             })
             .cloned()
@@ -347,8 +353,8 @@ fn sum<const N: usize>(values: [u64; N]) -> u64 {
     values.into_iter().fold(0, u64::saturating_add)
 }
 
-/// Every measured loss once, by what it cost. Deliberate exclusions
-/// (`filtered`, `excluded`) are status counters, not losses.
+/// Raw omissions by stage, including records rejected by the common
+/// schema. Use `measured` to classify them before publishing losses.
 pub(super) fn totals(tcp: &TcpStatus, udp: &udp::Snapshot, dns: u64) -> Totals {
     [
         sum([
@@ -369,6 +375,17 @@ pub(super) fn totals(tcp: &TcpStatus, udp: &udp::Snapshot, dns: u64) -> Totals {
         sum([tcp.sink_refused, udp.rejected]),
         dns,
     ]
+}
+
+/// Unsupported endpoints (including multicast and broadcast) are valid
+/// operations outside the common schema. Keep their count alongside kernel
+/// exclusions, never in invalid or ring losses. Split before summing so a
+/// saturated exclusion count cannot hide even one actual loss.
+pub(super) fn measured(tcp: &TcpStatus, mut udp: udp::Snapshot, dns: u64) -> (Totals, u64) {
+    let excluded = udp
+        .excluded
+        .saturating_add(std::mem::take(&mut udp.unrepresented));
+    (totals(tcp, &udp, dns), excluded)
 }
 
 /// The increase since `before`. A zero is reported only while the sources
@@ -442,7 +459,6 @@ pub(super) fn checks(s: &Sample) -> Vec<Health> {
         u.worker,
         u.malformed,
         u.rejected,
-        u.unrepresented,
         u.count_read_failed,
         u.backlog_unknown,
     ]) != 0;
@@ -513,8 +529,8 @@ pub(super) fn checks(s: &Sample) -> Vec<Health> {
 }
 
 /// Socket sensor totals for `status`, added only with `network_monitor`.
-/// Its counter list is nearly full, so these stay few; `network.list` has the
-/// state of each hook and the kind of each loss.
+/// Keep the three counter slots for counts. TCP state attachment is the
+/// `network_monitor` coverage check on both `status` and `network.list`.
 pub(crate) struct SocketCounters(pub Arc<ExecCounters>);
 
 impl fmt::Debug for SocketCounters {
@@ -526,13 +542,14 @@ impl fmt::Debug for SocketCounters {
 impl CounterSource for SocketCounters {
     fn counters(&self, out: &mut Vec<Counter>) {
         let (tcp, udp) = (self.0.tcp_status(), self.0.udp());
+        let (losses, excluded) = measured(&tcp, udp, 0);
         for (name, value) in [
-            ("network.socket.attached", tcp.state.into()),
             (
                 "network.socket.delivered",
                 tcp.delivered.saturating_add(udp.forwarded),
             ),
-            ("network.socket.lost", sum(totals(&tcp, &udp, 0))),
+            ("network.socket.lost", sum(losses)),
+            ("network.socket.udp_excluded", excluded),
         ] {
             if let Ok(name) = Ident::new(name) {
                 out.push(Counter { name, value });
@@ -549,6 +566,39 @@ mod tests {
 
     const ALL: &str = "[agent]\nnetwork_monitor = true\nnetwork_detection = true\nnetwork_accounting = true\nudp_monitor = true\ndns_queries = true\n[store]\nnetwork_history_ms = 60000";
     const BOOT: BootId = BootId::from_bytes([9; 16]);
+
+    #[test]
+    fn udp_exclusions_do_not_hide_or_invent_losses() {
+        let mut s = Sample {
+            registered: true,
+            attached: true,
+            host: true,
+            udp: true,
+            packets: udp::Snapshot {
+                attached: UDP_HOOKS,
+                excluded: 11,
+                unrepresented: 17,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let state = |s: &Sample| {
+            checks(s)
+                .into_iter()
+                .find(|c| c.name == "udp_monitor")
+                .unwrap()
+                .state
+        };
+        assert_eq!(state(&s), ATTACHED);
+        assert_eq!(measured(&s.tcp, s.packets, 0), ([0; 5], 28));
+        s.packets.unrepresented = u64::MAX;
+        s.packets.malformed = 1;
+        s.packets.unreadable = 2;
+        s.packets.ring_lost = 4;
+        s.packets.rejected = 8;
+        assert_eq!(state(&s), LOSS);
+        assert_eq!(measured(&s.tcp, s.packets, 0), ([0, 4, 3, 8, 0], u64::MAX));
+    }
 
     #[test]
     fn requested_only_has_no_active_policy_or_measured_gaps() {
@@ -632,6 +682,11 @@ mod tests {
         assert_eq!(read(), (Some(0), Some(0), Some(0)));
         let memory = net.page(Default::default()).unwrap();
         assert_eq!(memory.gaps.store, None);
+        let monitor = |c: &CoverageCheck| c.name.as_str() == "network_monitor";
+        let status = net.output_checks();
+        let check = status.iter().find(|c| monitor(c)).unwrap();
+        assert_eq!(check.state.as_str(), "live");
+        assert!(memory.coverage.checks.items().contains(check));
         let names: std::collections::HashSet<_> = memory
             .coverage
             .checks

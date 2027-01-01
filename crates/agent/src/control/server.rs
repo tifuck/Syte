@@ -3225,6 +3225,7 @@ fn production_status_has_room_for_opt_ins_and_detects_stopped_workers() {
         "network.dns.enabled",
         "network.dns.lost",
         "network.socket.lost",
+        "network.socket.udp_excluded",
         "alerts.network_lost",
         "sensor.file.lost.overflow",
         "sensor.home.lost.overflow",
@@ -3255,7 +3256,12 @@ fn production_status_has_room_for_opt_ins_and_detects_stopped_workers() {
     for (report, expected) in [(&status, "live"), (&stopped, "unavailable")] {
         let coverage = report.coverage.as_ref().unwrap();
         assert!(!coverage.checks.is_truncated());
-        for name in ["network_detection", "network_indicators", "network_history"] {
+        for name in [
+            "network_monitor",
+            "network_detection",
+            "network_indicators",
+            "network_history",
+        ] {
             assert_eq!(
                 coverage
                     .checks
