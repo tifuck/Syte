@@ -73,6 +73,31 @@ class EvidenceChecks(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'exposed'):
                 net.decode_reply(reply(dict(data, extra=value)), False)
 
+    def test_disabled_requires_explicit_success_without_evidence(self):
+        empty = page(net.OFF)
+        validate(net.decode_reply(reply(empty), False, disabled=True), net.OFF)
+        for line in (reply(dict(code='unavailable'), 'error'), reply(dict(code='unknown_request'), 'error'),
+                     reply(page(net.TCP))):
+            with self.assertRaisesRegex(RuntimeError, 'explicit disabled page'):
+                net.decode_reply(line, False, disabled=True)
+        for bad in (dict(empty, activity=[]), dict(empty, traffic=[{}]), dict(empty, dns=[{}]),
+                    dict(empty, next_before='10'), dict(empty, coverage=dict(empty['coverage'], paused=True))):
+            with self.assertRaises(RuntimeError):
+                validate(bad, net.OFF)
+
+    def test_refusal_join_uses_socket_and_start_not_a_guessed_local_port(self):
+        conn = dict(protocol='tcp', direction='outbound', remote=PEER)
+        attempt = record(1, connection=conn, started='70')
+        failed = record(2, 'failed', connection=conn, actor='originator', started='70', at='73')
+        args = PEER, LOCAL, CHILD, '42', 68, 74
+        data = page(net.TCP, failed, attempt)
+        self.assertEqual(net.refusal(data, *args), (attempt['fact'], failed['fact']))
+        failed['fact']['socket'] = dict(SOCK, lifetime='91')
+        self.assertIsNone(net.refusal(data, *args))
+        failed['fact'].update(socket=SOCK, connection=dict(conn, local=PEER))
+        with self.assertRaisesRegex(RuntimeError, 'refused socket'):
+            net.refusal(data, *args)
+
     def test_scope_pause_and_generation(self):
         validate(page(net.OFF), net.OFF)
         with self.assertRaisesRegex(RuntimeError, 'while disabled'):
@@ -136,14 +161,48 @@ class EvidenceChecks(unittest.TestCase):
         data = page(net.UDP, record(3, 'transfer', PARENT, traffic=dict(source='syscall', sent='7')),
                     record(2, 'transfer', PARENT, traffic=dict(source='syscall', received='8')),
                     record(1, 'transfer', CHILD, actor='originator', traffic=dict(source='socket_counter', sent='7')))
+        conn = data['records'][0]['fact']['connection']
+        data['traffic'] = [dict(start='60', end='80', socket=SOCK, process=PARENT, connection=conn,
+                                traffic=dict(source='syscall', sent='7', received='8')),
+                           dict(start='60', end='80', socket=SOCK, connection=conn,
+                                traffic=dict(source='socket_counter', sent='7', received='8'))]
         validate(data, net.UDP)
         args = (data, LOCAL, PEER, SOCK, PARENT, CHILD, 7, 8)
+        self.assertTrue(net.caller_ready(data, LOCAL, PEER, SOCK))
         net.check_transfer(*args)
+        data['traffic'][0]['process'] = CHILD
+        with self.assertRaisesRegex(RuntimeError, 'transfer caller: bucket'):
+            net.check_transfer(*args)
+        data['traffic'][0]['process'] = PARENT
+        data['traffic'][0]['traffic']['sent'] = '14'
+        with self.assertRaisesRegex(RuntimeError, 'syscall bucket bytes'):
+            net.check_transfer(*args)
+        data['traffic'][0]['traffic']['sent'] = '7'
         data['records'][0]['fact']['process'] = CHILD
         with self.assertRaisesRegex(RuntimeError, 'transfer caller'):
             net.check_transfer(*args)
         with self.assertRaisesRegex(RuntimeError, 'zero packets'):
             net.check_traffic(dict(source='syscall', sent='5', sent_packets='0'))
+
+    def test_socket_transfer_deltas_cover_establishment_to_close(self):
+        def totals(sent, received):
+            return dict(source='socket_counter', sent=str(sent), received=str(received))
+
+        data = page(net.ACCOUNT,
+                    record(3, 'closed', actor='originator', at='90', traffic=totals(7, 8)),
+                    record(2, 'transfer', actor='originator', at='80', traffic=totals(7, 0)),
+                    record(1, 'established', actor='originator', at='70', traffic=totals(0, 0)))
+        conn = data['records'][0]['fact']['connection']
+        data['traffic'] = [dict(socket=SOCK, connection=conn, start='80', end='90', traffic=totals(0, 8)),
+                           dict(socket=SOCK, connection=conn, start='70', end='80', traffic=totals(7, 0))]
+        args = (data, LOCAL, PEER, SOCK, CHILD, 7, 8)
+        net.check_socket_counters(*args)
+        self.assertFalse(net.caller_ready(data, LOCAL, PEER, SOCK))
+        with self.assertRaisesRegex(RuntimeError, 'syscall call bytes'):
+            net.check_transfer(data, LOCAL, PEER, SOCK, PARENT, CHILD, 7, 8)
+        data['traffic'][0]['traffic'] = totals(7, 8)
+        with self.assertRaisesRegex(RuntimeError, 'wrong TCP socket delta'):
+            net.check_socket_counters(*args)
 
     def test_bucket_actor_and_exact_bytes(self):
         data = page(net.UDP, record(1, 'udp_send', traffic=dict(source='syscall', sent='90')))
@@ -250,12 +309,23 @@ class EvidenceChecks(unittest.TestCase):
 
     def test_ambiguous_dns_requires_gap_and_no_false_requester(self):
         data = page(net.DNS, record(2, 'udp_send', CHILD), record(1, 'udp_send', PARENT))
-        args = (data, LOCAL, PEER, (CHILD, PARENT), '0')
-        with self.assertRaisesRegex(net.Unavailable, 'ambiguity gap'):
+        args = (data, LOCAL, PEER, (CHILD, PARENT), '0', 80)
+        data['at'] = str(2 * net.base.SECOND + 100)
+        with self.assertRaisesRegex(RuntimeError, 'ambiguity gap'):
             net.check_ambiguity(*args)
         data['gaps']['dns'] = '1'
+        data['dns'].append(dict(local=LOCAL, remote=PEER, at='95'))
+        self.assertFalse(net.ambiguity_settled(data, LOCAL, PEER, '0', 80))
+        data['dns'].append(dict(local=LOCAL, remote=PEER, at='100'))
         net.check_ambiguity(*args)
-        data['dns'].append(dict(local=LOCAL, remote=PEER, answer='192.0.2.8', requester=CHILD))
+        data['at'] = str(2 * net.base.SECOND + 99)
+        self.assertFalse(net.ambiguity_settled(data, LOCAL, PEER, '0', 80))
+        data['at'] = str(2 * net.base.SECOND + 100)
+        self.assertFalse(net.ambiguity_settled(data, LOCAL, PEER, None, 80))
+        del data['gaps']['dns']
+        self.assertFalse(net.ambiguity_settled(data, LOCAL, PEER, '0', 80))
+        data['gaps']['dns'] = '1'
+        data['dns'][0].update(answer='192.0.2.8', requester=CHILD)
         with self.assertRaisesRegex(RuntimeError, 'credited to a caller'):
             net.check_ambiguity(*args)
 

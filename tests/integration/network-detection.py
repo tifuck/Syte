@@ -263,7 +263,8 @@ class Session:
         def ready():
             counters = status()[1]
             return (counters['sensor.process.connect.attached'] == counters['alerts.store_available'] == 1
-                    and (not scope['udp'] or counters.get('network.udp.active') == 1))
+                    and (not scope['udp'] or counters.get('network.udp.active') == 1)
+                    and net.sources_ready(agent, CONTROL, scope))
 
         wait(ready, 'TCP sensor, requested datagram monitor or store unavailable')
         self.generation = None
@@ -278,7 +279,7 @@ class Session:
 
     def page(self):
         before = base.now()
-        data = net.net_reply(self.agent, CONTROL, {}, False)
+        data = net.net_reply(self.agent, CONTROL, {}, False, disabled=not self.scope['enabled'])
         generation = base.number(data['generation'])
         require(before <= base.number(data['at']) <= base.now(), 'stale network page')
         if self.generation is None:
@@ -292,7 +293,14 @@ class Session:
         return data
 
     def find(self, phase, local, peer=None):
-        return wait(lambda: net.rows(self.page(), phase, local, peer), 'missing live ' + phase)
+        def lookup():
+            page = self.page()
+            return net.rows(page, phase, local, peer)
+        try:
+            return wait(lookup, 'missing live ' + phase)
+        except net.Unavailable:
+            net.diagnostics(self.page())
+            raise
 
     def consumed(self, minimum=1):
         wait(lambda: status()[1]['alerts.network_observed'] >= minimum, 'no detector input evidence')
@@ -358,17 +366,22 @@ def local_socket(address=LOCAL, port=0, kind=socket.SOCK_STREAM):
         raise
 
 
-def refuse(reserved):
+def refuse(reserved, session=None):
     with local_socket(SOURCE if reserved.getsockname()[0] == DOC else LOCAL) as caller:
+        start = base.now()
         require(caller.connect_ex(reserved.getsockname()) == errno.ECONNREFUSED, 'expected local refusal')
-        return base.endpoint(caller)
+        end = base.now()
+        if session is not None and session.scope['enabled']:
+            ns = str(os.stat('/proc/self/ns/net').st_ino)
+            args = base.endpoint(reserved), base.endpoint(caller), session.owner, ns, start, end
+            return wait(lambda: net.refusal(session.page(), *args), 'missing linked TCP attempt and failure')
 
 
 def direct(session, *, approved=False):
     with local_socket(LISTED) as target:
-        local, peer = refuse(target), base.endpoint(target)
+        peer = base.endpoint(target)
+        refuse(target, session)
         if session.scope['enabled']:
-            session.find('attempt', local, peer)
             session.consumed()
         item, = settle([DIRECT])
         p = verify_alert(item, session.boot, DIRECT, 'high')
@@ -386,19 +399,16 @@ def outbound(state, scope, approval_case):
     with running(state, scope) as session:
         if approval_case in ('expired', 'tampered'):
             with local_socket(EXTRA) as target:
-                local = refuse(target)
-                session.find('attempt', local, base.endpoint(target))
+                refuse(target, session)
                 session.consumed()
                 settle([])
         direct(session, approved=approval_case == 'valid')
         if not scope['enabled']:
-            # The daemon without a network worker returns unavailable, not an empty live stream.
             row, values = status()
             require(not any(k.startswith(('network.socket.', 'alerts.network_')) for k in values)
                     and not row['coverage']['running']['udp_monitor'], 'default monitoring active')
-            code = sp.run([CTL, 'network', '--json'], capture_output=True, timeout=5)
-            require(code.returncode != 0 and not code.stdout and b'unavailable' in code.stderr,
-                    'default network.list did not report unavailable')
+            raw = session.page()
+            compare_cli(raw, ctl('network'), command('network'))
     inspect_store(state, empty=True)
 
 
@@ -477,14 +487,12 @@ def failures(state):
         lifetimes = set()
         first_at = None
         for i in range(5):
-            local = refuse(target)
-            fact, = session.find('failed', local, peer)
+            attempt, fact = refuse(target, session)
             require(fact['socket']['netns'] == ns and fact['process'] == session.owner
                     and fact['connection']['direction'] == 'outbound',
                     'wrong refused actor')
             lifetimes.add(fact['socket']['lifetime'])
             if i == 0:
-                attempt, = session.find('attempt', local, peer)
                 first_at = attempt['at']
             if i == 3:
                 session.consumed(4)
@@ -591,7 +599,9 @@ def activity_run(session, sender, ns):
                     'periodic finding before six sends')
     time.sleep(1.2)
     page = session.page()
+    net.diagnostics(page)
     sends = net.rows(page, 'udp_send', base.endpoint(sender), f'{DOC}:{port}')
+    print('  periodic sends with matching endpoints:', len(sends), flush=True)
     require(len(sends) == 6 and all(f['process'] == session.owner and f['actor'] == 'caller'
                                   and f['socket']['netns'] == ns and f['peer_source'] == 'message' for f in sends),
             'missing or misattributed periodic inputs')
@@ -742,7 +752,6 @@ def compare_cli(raw, parsed, text):
         require(raw['coverage'][key] == parsed['coverage'][key], 'CLI policy mismatch')
     expected = ' '.join(f'{k}={str(raw["coverage"][k]).lower()}' for k in policy)
     require('Policy (not coverage): ' + expected + '\n' in text, 'CLI text policy mismatch')
-    compare_activity(raw, parsed, text)
     names = (*net.GAPS, 'activity', 'cursor_lost')
     gaps = ' '.join(f'{k}={str(raw["gaps"].get(k, "unknown")).lower()}' for k in names)
     require('Gaps: ' + gaps + '\n' in text, 'CLI text gap mismatch')
@@ -751,7 +760,16 @@ def compare_cli(raw, parsed, text):
         return [(c['name'], c['state'], c['reason'], str(c['required']).lower()) for c in page['coverage']['checks']]
 
     shown = re.findall(r'^Coverage: (\S+) state=(\S+) reason=(\S+) required=(\S+) ', text, re.M)
-    require(shown == sources(raw) == sources(parsed) and shown, 'CLI source coverage mismatch')
+    disabled = not raw['coverage']['enabled']
+    require(shown == sources(raw) == sources(parsed) and (shown or (disabled and 'Coverage: unknown\n' in text)),
+            'CLI source coverage mismatch')
+    if disabled:
+        net.check_page(parsed, net.OFF, raw['boot_id'], base.number(raw['generation']), {})
+        require('No evidence accessible; discard previous pages\n' in text
+                and not any(section in text for section in ('Records:', 'Traffic:', 'DNS:', 'Activity:', ' peer=')),
+                'CLI text exposed evidence or omitted disabled state')
+        return
+    compare_activity(raw, parsed, text)
     records = re.findall(r'^  \S+ (\w+) boot=(\S+) seq=(\d+) at_ns=(\d+) (\w+) direction=(\S+) local=(\S+) peer=(\S+)',
                          text, re.M)
     expected, actors = [], []

@@ -108,7 +108,10 @@ def check_page(page, scope, boot, generation, params):
     require(not traffic or scope['accounting'], 'traffic without accounting')
     require(not dns or scope['dns'], 'DNS without consent')
     if not scope['enabled'] or cov['paused']:
-        require(not records and not traffic and not dns, 'evidence exposed while disabled or paused')
+        require(not records and not traffic and not dns and 'activity' not in page and 'next_before' not in page,
+                'evidence exposed while disabled or paused')
+    if not scope['enabled']:
+        require(not cov['paused'] and not gaps['cursor_lost'], 'disabled scope is not a pause or cursor gap')
     cursor = page.get('next_before')
     if 'next_before' in page:
         require(number(cursor) and records and not gaps['cursor_lost']
@@ -201,12 +204,15 @@ def clean(page, *extra):
     checks, gaps = page['coverage']['checks'], page['gaps']
     observed(any(c['state'] == 'live' for c in checks), 'no live source coverage')
     observed(all(not c['required'] or c['state'] == 'live' for c in checks), 'required source not live')
-    for key in ('tracking', 'ring', 'invalid', 'queue', 'history', *extra):
+    required = ('tracking', 'ring', 'invalid', 'queue', 'history', *extra)
+    for key in required:
+        if key in gaps:
+            require(number(gaps[key]) == 0, 'nonzero gap: ' + key)
+    for key in required:
         observed(key in gaps, 'unknown gap count: ' + key)
-        require(number(gaps[key]) == 0, 'nonzero gap: ' + key)
 
 
-def net_reply(agent, path, params, invalid):
+def net_reply(agent, path, params, invalid, *, disabled=False):
     require(agent.poll() is None, 'agent exited')
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(5)
@@ -217,14 +223,17 @@ def net_reply(agent, path, params, invalid):
         client.sendall(json.dumps(request).encode() + b'\n')
         with client.makefile('rb') as stream:
             line = stream.readline((1 << 20) + 1)
-    return decode_reply(line, invalid)
+    return decode_reply(line, invalid, disabled=disabled)
 
 
-def decode_reply(line, invalid):
+def decode_reply(line, invalid, *, disabled=False):
     require(line.endswith(b'\n'), 'short or oversized reply')
     reply = json.loads(line)
     require(reply['v'] == 1 and reply['id'] == '1', 'wrong control envelope')
     body = reply['body']
+    if disabled:
+        require(reply['type'] == 'network' and body['coverage']['enabled'] is False,
+                'disabled network.list must return an explicit disabled page')
     if reply['type'] == 'error':
         base.privacy(line)
         observed(body['code'] not in ('unavailable', 'unknown_request'), 'network.list unavailable')
@@ -250,6 +259,25 @@ def config(work, scope):
     return path
 
 
+def sources_ready(agent, path, scope, *, requester=False):
+    # The legacy connect flag is published before TCP and UDP hook setup.
+    # The feed then reports their attachment independently of daemon readiness.
+    counts = base.indexed(base.request(agent, path, 'status')['pipeline'])
+    if counts['sensor.process.attached']['value'] != '1':
+        return False
+    if not scope['enabled']:
+        return True
+    page = net_reply(agent, path, {}, False)
+    checks = base.indexed(page['coverage']['checks'])
+    required = ['network_monitor', 'tcp_listen', 'tcp_accept']
+    for flag, name in [('udp', 'udp_monitor'), ('accounting', 'network_accounting'), ('dns', 'dns_queries')]:
+        if scope[flag]:
+            required.append(name)
+    if requester and scope['dns']:
+        required.append('dns_requester')
+    return all(checks.get(name, {}).get('state') == 'live' for name in required)
+
+
 class Reader:
     def __init__(self, work, agent, scope):
         self.work, self.agent, self.scope = work, agent, scope
@@ -257,7 +285,10 @@ class Reader:
         policy = base.request(agent, self.path, 'config.show')
         require(policy['configured_mode'] == policy['effective_mode'] == 'audit'
                 and policy['enforcement_supported'] is False, 'audit-only build required')
-        self.boot, self.generation = policy['boot_id'], number(policy['generation'])
+        self.boot, self.config_generation = policy['boot_id'], number(policy['generation'])
+        self.worker = scope['enabled']
+        # UDP host verification changes the network generation without a config reload.
+        self.generation = None
         status = base.request(agent, self.path, 'status')
         counters = base.indexed(status['pipeline'])
         require(status['boot_id'] == self.boot and not any(k.startswith('preexec.') for k in counters),
@@ -267,14 +298,16 @@ class Reader:
 
     def page(self, *, lost=False, **params):
         before = now()
-        page = net_reply(self.agent, self.path, params, False)
+        page = net_reply(self.agent, self.path, params, False, disabled=not self.scope['enabled'])
         require(before <= number(page['at']) <= now(), 'stale network page')
+        if self.generation is None:
+            self.generation = number(page['generation'])
         check_page(page, self.scope, self.boot, self.generation, params)
         require(page['gaps']['cursor_lost'] is lost, 'unexpected or missing cursor gap')
         observed(not page['coverage']['paused'], 'network coverage paused')
         return page
 
-    def wait(self, predicate, why, seconds=6):
+    def wait(self, predicate, why, seconds=6, *, required=False):
         deadline = time.monotonic() + seconds
         while True:
             page = self.page()
@@ -282,6 +315,8 @@ class Reader:
                 return page
             if time.monotonic() >= deadline:
                 diagnostics(page)
+                if required:
+                    raise RuntimeError(why)
                 raise Unavailable(why)
             time.sleep(0.15)
 
@@ -292,11 +327,14 @@ class Reader:
         while True:
             policy = base.request(self.agent, self.path, 'config.show')
             require(policy['boot_id'] == self.boot and policy['effective_mode'] == 'audit', 'unexpected restart/mode')
-            if number(policy['generation']) == self.generation + 1:
+            if number(policy['generation']) == self.config_generation + 1:
                 break
             require(time.monotonic() < deadline, 'reload not accepted')
             time.sleep(0.1)
-        self.generation += 1
+        self.config_generation += 1
+        if effective != self.scope:
+            require(self.worker and all(effective[k] <= v for k, v in self.scope.items()), 'scope expanded')
+            self.generation += 1
         self.scope = effective
         return self.page()
 
@@ -309,9 +347,9 @@ def running(work, scope):
             deadline = time.monotonic() + 20
             while True:
                 output = os.pread(log.fileno(), 65536, 0)
-                if b'agent ready' in output:
+                if b'agent ready' in output and sources_ready(agent, work / 'control', scope, requester=True):
                     break
-                observed(agent.poll() is None and time.monotonic() < deadline, 'agent unavailable with this scope')
+                observed(agent.poll() is None and time.monotonic() < deadline, 'agent or requested hooks unavailable')
                 time.sleep(0.1)
             require(b'process sensor: exec-sensor object sha256 ' + sys.argv[2].encode() in output,
                     'wrong embedded sensor')
@@ -370,25 +408,92 @@ def operation(page, phase, local, peer, direction, actor, key, ns, start, source
     return fact
 
 
+def check_socket_counters(page, local, peer, sock, originator, sent, received):
+    # Samples are cumulative. Check deltas against their own baseline, not
+    # against the syscall windows, which may supersede socket buckets.
+    initial, = rows(page, 'established', local, peer)
+    final, = rows(page, 'closed', local, peer)
+    transfers = rows(page, 'transfer', local, peer)
+    samples = [f for f in transfers if f['traffic']['source'] == 'socket_counter']
+    chain = [initial, *reversed(samples), final]
+    for fact in chain:
+        require(fact['socket'] == sock and fact['actor'] == 'originator' and fact['process'] == originator,
+                'wrong TCP snapshot origin')
+        require(fact.get('traffic', {}).get('source') == 'socket_counter'
+                and {'sent', 'received'} <= fact['traffic'].keys(), 'missing cumulative TCP snapshot')
+    buckets = [b for b in page['traffic'] if b.get('socket') == sock and b['traffic']['source'] == 'socket_counter']
+    if buckets or len(samples) == len(transfers):
+        require(len(buckets) == len(chain) - 1, 'missing TCP sample delta')
+    for index, (a, b) in enumerate(zip(chain, chain[1:])):
+        bucket = buckets[-1 - index] if buckets else None
+        if bucket is not None:
+            require(bucket['start'] == a['at'] and bucket['end'] == b['at'] and 'process' not in bucket
+                    and bucket['connection'] == initial['connection'], 'wrong TCP delta window or invented caller')
+        for field in ('sent', 'received'):
+            delta = number(b['traffic'][field]) - number(a['traffic'][field])
+            require(delta >= 0 and (bucket is None or number(bucket['traffic'][field]) == delta),
+                    'wrong TCP socket delta')
+    for field, size in (('sent', sent), ('received', received)):
+        total = number(final['traffic'][field]) - number(initial['traffic'][field])
+        require(size <= total <= size + 1, 'wrong TCP measured totals')
+
+
+def caller_measurements(page, local, peer, sock):
+    calls = [f for f in rows(page, 'transfer', local, peer) if f['traffic']['source'] == 'syscall']
+    buckets = [b for b in page['traffic'] if b.get('socket') == sock and b['traffic']['source'] == 'syscall']
+    return calls, buckets
+
+
+def caller_ready(page, local, peer, sock):
+    return all(any(field in item['traffic'] and number(item['traffic'][field]) > 0 for item in items)
+               for items in caller_measurements(page, local, peer, sock) for field in ('sent', 'received'))
+
+
 def check_transfer(page, local, peer, sock, owner, originator, sent, received):
-    # The parent, not the short-lived connector, actually transferred the data.
-    # Sum only syscall deltas; never add cumulative socket-counter snapshots.
-    totals = {'sent': 0, 'received': 0}
-    for fact in rows(page, 'transfer', local, peer):
-        require(fact.get('socket') == sock and fact['connection']['protocol'] == 'tcp',
-                'transfer linked to wrong socket')
-        traffic = fact['traffic']
-        if traffic['source'] == 'socket_counter':
-            if fact['actor'] != 'unknown':
-                require(fact['actor'] == 'originator' and fact['process'] == originator, 'false socket sender')
-            continue
-        observed(fact['actor'] != 'unknown', 'TCP transfer caller unknown')
-        require(fact['actor'] == 'caller' and fact['process'] == owner, 'wrong TCP transfer caller')
-        for key in totals:
-            if key in traffic:
-                totals[key] += number(traffic[key])
-    observed(all(totals.values()), 'no bidirectional caller transfer deltas')
-    require(totals == dict(sent=sent, received=received), 'wrong TCP transfer bytes')
+    # The parent transferred both directions after the connecting child exited.
+    require(owner != originator, 'transfer control requires different lifetimes')
+    calls, buckets = caller_measurements(page, local, peer, sock)
+    for label, items in [('call', calls), ('bucket', buckets)]:
+        totals = dict(sent=0, received=0)
+        for item in items:
+            conn = item['connection']
+            require(item.get('socket') == sock and conn['protocol'] == 'tcp'
+                    and conn.get('local') == local and conn.get('remote') == peer, 'wrong TCP transfer socket')
+            require(item.get('process') == owner and (label == 'bucket' or item['actor'] == 'caller'),
+                    'wrong TCP transfer caller: ' + label)
+            traffic = item['traffic']
+            if label == 'call':
+                require(('sent' in traffic) != ('received' in traffic), 'expected one direction per TCP syscall')
+            for field in totals:
+                if field in traffic:
+                    totals[field] += number(traffic[field])
+        require(totals == dict(sent=sent, received=received), f'wrong TCP syscall {label} bytes: {totals}')
+
+
+def refusal(page, peer, local, owner, ns, start, end):
+    # SYN_SENT precedes source selection. Match the boot, peer and actual
+    # caller lifetime in this connect_ex interval, then the exact socket.
+    attempts = [f for f in rows(page, 'attempt', None, peer) if start <= number(f['at']) <= end]
+    if not attempts:
+        return None
+    require(len(attempts) == 1, 'duplicate refusal attempt')
+    attempt, = attempts
+    require(attempt['actor'] == 'caller' and attempt['process'] == owner and attempt['socket']['netns'] == ns
+            and attempt['connection'] == dict(protocol='tcp', remote=peer, direction='outbound')
+            and attempt['started'] == attempt['at'], 'wrong refusal attempt')
+    outcomes = [r['fact'] for r in page['records'] if r['boot_id'] == page['boot_id']
+                and r['fact'].get('socket') == attempt['socket'] and r['fact']['phase'] != 'attempt']
+    if not outcomes:
+        return None
+    require(len(outcomes) == 1, 'duplicate or contradictory refusal outcome')
+    failure, = outcomes
+    connection = failure['connection']
+    require(failure['phase'] == 'failed' and failure['actor'] == 'originator' and failure['process'] == owner
+            and failure['started'] == attempt['at'] and number(attempt['at']) <= number(failure['at']) <= end
+            and connection['protocol'] == 'tcp' and connection['direction'] == 'outbound'
+            and connection['remote'] == peer and ('local' not in connection or connection['local'] == local)
+            and ('errno' not in failure or failure['errno'] == errno.ECONNREFUSED), 'wrong refused socket outcome')
+    return attempt, failure
 
 
 def tcp(reader, family, account=False):
@@ -416,18 +521,20 @@ def tcp(reader, family, account=False):
             require(accepted.recv(1) == b'', 'missing local EOF')
         with socket.socket(family) as failed:
             base.loopback_sender(failed)
-            source = base.endpoint(failed)
+            source, refusing = base.endpoint(failed), now()
             require(failed.connect_ex(reserved.getsockname()) == errno.ECONNREFUSED, 'expected TCP refusal')
-        page = reader.wait(lambda p: rows(p, 'failed', source, refused) and rows(p, 'closed', local, server),
-                           'no explicit failure or close')
+            end = now()
         owner, ns = reader.owner, reader.ns
+        args = refused, source, owner, ns, refusing, end
+        page = reader.wait(lambda p: refusal(p, *args) and rows(p, 'closed', local, server),
+                           'no explicit failure or close')
         listening = operation(page, 'listen', server, None, None, 'caller', owner, ns, start)
         inbound = operation(page, 'accept', server, local, 'inbound', 'caller', owner, ns, accepting)
-        attempt = operation(page, 'attempt', local, server, 'outbound', 'caller', connector, ns, start)
+        attempt = operation(page, 'attempt', None, server, 'outbound', 'caller', connector, ns, start)
         established = operation(page, 'established', local, server, 'outbound', 'originator', connector, ns, start)
         closed = operation(page, 'closed', local, server, 'outbound', 'originator', connector, ns, accepting)
-        retry = operation(page, 'attempt', source, refused, 'outbound', 'caller', owner, ns, accepting)
-        failure = operation(page, 'failed', source, refused, 'outbound', ('originator', 'caller'), owner, ns, accepting)
+        retry, failure = refusal(page, *args)
+        require(attempt['at'] == established['started'] == closed['started'], 'wrong connection start link')
         require(attempt['socket'] == established['socket'] == closed['socket'] and retry['socket'] == failure['socket']
                 and len({f['socket']['lifetime'] for f in (listening, inbound, attempt, retry)}) == 4,
                 'TCP socket lifetime collision or split')
@@ -442,9 +549,12 @@ def tcp(reader, family, account=False):
                      'no TCP close counters')
             for field, payload in [('sent', sent), ('received', received)]:
                 require(len(payload) <= number(traffic[field]) <= len(payload) + 1, 'wrong TCP socket bytes')
-            print('  TCP close counters verified; checking transfer caller separately', flush=True)
-            page = reader.wait(lambda p: rows(p, 'transfer', local, server), 'no TCP transfer measurements')
-            check_transfer(page, local, server, attempt['socket'], owner, connector, len(sent), len(received))
+            print('  TCP close counters verified; checking transfer basis separately', flush=True)
+            sock = attempt['socket']
+            page = reader.wait(lambda p: caller_ready(p, local, server, sock),
+                               'missing bidirectional TCP syscall records or caller buckets', required=True)
+            check_socket_counters(page, local, server, sock, connector, len(sent), len(received))
+            check_transfer(page, local, server, sock, owner, connector, len(sent), len(received))
             clean(page, 'traffic')
         else:
             clean(page)
@@ -638,14 +748,29 @@ def dns_payload(family, ambiguous=False):
     return query, reply, label.decode().lower() + '.example.com', qtype, answer
 
 
-def check_ambiguity(page, local, remote, keys, before):
-    require(not any('answer' in d and 'requester' in d for d in page['dns']
-                    if d['local'] == local and d['remote'] == remote), 'ambiguous DNS reply credited to a caller')
+def ambiguity_settled(page, local, remote, before, last_send):
+    # dns::Tracker holds both questions for its two-second matching window.
+    # A page before settlement, or an absent gap counter, proves nothing.
+    latest, questions = last_send, 0
+    for item in page['dns']:
+        if item['local'] == local and item['remote'] == remote:
+            questions += 1
+            require('requester' not in item, 'ambiguous DNS question or reply credited to a caller')
+            require('answer' not in item, 'ambiguous DNS reply accepted')
+            latest = max(latest, number(item['at']))
+    require(questions <= 2, 'duplicate DNS ambiguity evidence')
+    return (questions == 2 and number(page['at']) >= latest + 2 * base.SECOND
+            and before is not None and 'dns' in page['gaps']
+            and number(page['gaps']['dns']) > number(before))
+
+
+def check_ambiguity(page, local, remote, keys, before, last_send):
+    require(ambiguity_settled(page, local, remote, before, last_send), 'no settled DNS ambiguity gap')
     senders = rows(page, 'udp_send', local, remote)
-    observed(all(any(f.get('process') == k and f['actor'] == 'caller' for f in senders) for k in keys),
-             'both DNS callers not observed')
-    observed(before is not None and 'dns' in page['gaps'] and number(page['gaps']['dns']) > number(before),
-             'no explicit DNS ambiguity gap')
+    require(all(any(f.get('process') == k and f['actor'] == 'caller' for f in senders) for k in keys),
+            'both DNS callers not observed')
+    require(len(senders) == 2 and all(number(s['at']) <= last_send for s in senders),
+            'wrong ambiguous DNS send count or time')
 
 
 def dns(reader, family, ambiguous=False):
@@ -660,12 +785,20 @@ def dns(reader, family, ambiguous=False):
             raise
         query, reply, name, qtype, answer = dns_payload(family, ambiguous)
         local, remote = base.endpoint(client), base.endpoint(sink)
-        before = reader.page()['gaps'].get('dns')
+        before = reader.page()['gaps'].get('dns') if reader.scope['dns'] else None
         start = now()
         key = datagram(client, sink, query)
         if ambiguous:
             child_call_key = datagram(client, sink, query, True)
+            last_send = now()
             require(child_call_key != key, 'ambiguous DNS requires distinct lifetimes')
+        elif reader.scope['dns']:
+            # Keep the question outstanding across unrelated, non-DNS UDP.
+            with socket.socket(family, socket.SOCK_DGRAM) as noise, socket.socket(family, socket.SOCK_DGRAM) as dest:
+                for sock in (noise, dest):
+                    base.loopback_sender(sock)
+                background = base.endpoint(noise), base.endpoint(dest)
+                datagram(noise, dest, base.PLAIN)
         datagram(sink, client, reply)
         if not reader.scope['dns']:
             time.sleep(0.5)
@@ -679,12 +812,17 @@ def dns(reader, family, ambiguous=False):
             return [d for d in page['dns'] if d['local'] == local and d['remote'] == remote]
 
         if ambiguous:
-            time.sleep(1.2)
-            page = reader.page()
+            require(before is not None, 'unknown pre-query DNS gap count')
+            page = reader.wait(lambda p: ambiguity_settled(p, local, remote, before, last_send),
+                               f'DNS ambiguity not settled or gap did not advance from {before}', 4, required=True)
             diagnostics(page)
-            check_ambiguity(page, local, remote, (key, child_call_key), before)
+            require(all(d['question'] == name and d['qtype'] == qtype and number(d['at']) >= start
+                        for d in matching(page)), 'wrong ambiguous DNS question or type')
+            check_ambiguity(page, local, remote, (key, child_call_key), before, last_send)
             return
-        page = reader.wait(lambda p: any('answer' in d for d in matching(p)), 'no matching DNS reply', 4)
+        page = reader.wait(lambda p: any('answer' in d for d in matching(p)) and rows(p, 'udp_send', *background),
+                           'missing DNS reply or concurrent local UDP control', 4, required=True)
+        operation(page, 'udp_send', *background, 'outbound', 'caller', key, reader.ns, start)
         items = matching(page)
         observed(any('answer' not in item for item in items), 'no DNS question')
         require(len(items) == 2, 'extra or duplicate DNS evidence')

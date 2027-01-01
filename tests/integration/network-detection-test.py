@@ -168,6 +168,23 @@ class DetectionChecks(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'response audit'):
                     detect.inspect_store(root)
 
+    def test_disabled_cli_requires_empty_typed_page_and_explicit_text(self):
+        page = dict(boot_id=BOOT, generation='0', at='50', wall='90', records=[], dns=[], traffic=[],
+                    gaps=dict(cursor_lost=False), coverage=dict(detect.net.OFF, paused=False, checks=[]))
+        text = (f'Network boot={BOOT} generation=0 at_ns=70 wall=2026-01-01T00:00:00Z\n'
+                'Policy (not coverage): enabled=false udp=false dns=false accounting=false detection=false '
+                'history_ms=0 paused=false\nCoverage: unknown\n'
+                'Gaps: tracking=unknown ring=unknown invalid=unknown queue=unknown history=unknown traffic=unknown '
+                'dns=unknown store=unknown activity=unknown cursor_lost=false\n'
+                'No evidence accessible; discard previous pages\n')
+        detect.compare_cli(page, page, text)
+        for bad in (dict(page, activity=[]), dict(page, records=[{}]), dict(page, context=[])):
+            with self.assertRaises(RuntimeError):
+                detect.compare_cli(page, bad, text)
+        for bad in (text.replace('enabled=false', 'enabled=true'), text + 'Records: 1/1\n'):
+            with self.assertRaises(RuntimeError):
+                detect.compare_cli(page, page, bad)
+
     def test_cli_equivalence_ignores_only_changing_sample_clocks(self):
         check = dict(name='tcp_listen', state='live', reason='attached', required=False)
         fact = dict(phase='listen', at='50', connection=dict(protocol='tcp', local='127.0.0.1:45300'),
