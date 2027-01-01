@@ -12,7 +12,8 @@ use syte_sensor_linux_ebpf::tcp::{
     ACCEPT, ACCOUNTING, ACTIVE, ATTEMPT, BYTES, CLOSED, DELTAS, ESTABLISHED, EVENTS, Endpoints,
     FAILED, LISTEN, RECEIVED, SENT, TCP_ABI, TRANSFER, TcpRecord, WITH_CONNECT, counts,
     tracking::{
-        LISTEN_STATE, Tracked, admit_delta, data_state, next_serial, operation_bytes, valid_arity,
+        LISTEN_STATE, Tracked, TransferArgs, admit_delta, data_state, next_serial, operation_bytes,
+        transfer_args,
     },
 };
 
@@ -56,13 +57,16 @@ fn count(index: u32) {
 
 #[inline(always)]
 fn serial() -> Option<u64> {
+    // SAFETY: the helper takes no arguments; BPF execution cannot migrate.
+    let cpu = unsafe { bpf_get_smp_processor_id() };
+    let _claim = Claim::cpu(cpu)?;
     let slot = TCP_SERIAL.get_ptr_mut(0)?;
-    // SAFETY: stable aligned per-CPU array slot. A nested allocation can
-    // win the compare-exchange, in which case this admission is refused.
+    // SAFETY: only the holder of this CPU's claim accesses its aligned
+    // serial slot. A nested allocation fails before reading it.
     unsafe {
-        let previous = crate::atomic::load(slot);
-        let serial = next_serial(bpf_get_smp_processor_id(), previous)?;
-        crate::atomic::replace(slot, previous, serial >> 16).then_some(serial)
+        let serial = next_serial(cpu, slot.read_volatile())?;
+        slot.write_volatile(serial >> 16);
+        Some(serial)
     }
 }
 
@@ -70,14 +74,27 @@ struct Claim(u64);
 
 impl Claim {
     #[inline(always)]
-    fn acquire(key: u64) -> Option<Self> {
+    fn try_claim(key: u64) -> Option<Self> {
         // BPF_NOEXIST is a nonblocking claim. Neither map evicts, and no
         // userspace code mutates them. Never wait on an interrupted hook.
-        if TCP_BUSY.insert(&key, &key, 1).is_err() {
-            count(counts::MISSED);
-            return None;
-        }
+        TCP_BUSY.insert(&key, &key, 1).ok()?;
         Some(Self(key))
+    }
+
+    #[inline(always)]
+    fn acquire(key: u64) -> Option<Self> {
+        let claim = Self::try_claim(key);
+        if claim.is_none() {
+            count(counts::MISSED);
+        }
+        claim
+    }
+
+    #[inline(always)]
+    fn cpu(cpu: u32) -> Option<Self> {
+        // Odd keys cannot be aligned struct sock pointers. Claiming the
+        // per-CPU slots avoids CMPXCHG even in the legacy connect hook.
+        Self::try_claim((u64::from(cpu) << 1) | 1)
     }
 
     #[inline(always)]
@@ -471,15 +488,14 @@ fn transfer(ctx: &FExitContext, kind: u16) {
     if delta {
         // SAFETY: the helper takes the current FEXIT frame.
         let arity = unsafe { bpf_get_func_arg_cnt(ctx.as_ptr()) };
-        if !valid_arity(kind, arity) {
+        let Some(args) = transfer_args(kind, arity) else {
             return count(counts::READ_ERROR);
-        }
+        };
         let mut flags = 0;
-        // The fifth argument is a pointer on five-argument kernels. Never
-        // load a possible pointer slot as an integer via a fixed offset.
-        // SAFETY: flags precede addr_len in both known recv prototypes.
-        if kind == RECEIVED
-            && unsafe { bpf_get_func_arg(ctx.as_ptr(), arity as u32 - 2, &mut flags) } != 0
+        // SAFETY: the checked prototype gives the integer flags argument.
+        // Don't directly load a slot that can be a pointer on other kernels.
+        if let TransferArgs::Receive { flags: index } = args
+            && unsafe { bpf_get_func_arg(ctx.as_ptr(), index, &mut flags) } != 0
         {
             return count(counts::READ_ERROR);
         }
@@ -489,14 +505,19 @@ fn transfer(ctx: &FExitContext, kind: u16) {
         let Some(slot) = TCP_BUDGET.get_ptr_mut(0) else {
             return count(counts::READ_ERROR);
         };
-        // SAFETY: this CPU's aligned slot. Lose a race, not an increment.
-        let old = unsafe { crate::atomic::load(slot) };
-        let mut next = old;
-        if !admit_delta(&mut next, now)
-            // SAFETY: same stable slot, reject if a nested call advanced it.
-            || !unsafe { crate::atomic::replace(slot, old, next) }
-            || TCP_EVENTS.query(BPF_RB_AVAIL_DATA) > 1 << 19
-        {
+        // SAFETY: no-argument helper, then exclusive access to this CPU's
+        // budget slot. A nested call drops its delta rather than racing it.
+        unsafe {
+            let Some(_claim) = Claim::cpu(bpf_get_smp_processor_id()) else {
+                return count(counts::LOST);
+            };
+            let mut next = slot.read_volatile();
+            if !admit_delta(&mut next, now) {
+                return count(counts::LOST);
+            }
+            slot.write_volatile(next);
+        }
+        if TCP_EVENTS.query(BPF_RB_AVAIL_DATA) > 1 << 19 {
             return count(counts::LOST);
         }
         t.record.flags = kind;
@@ -507,12 +528,16 @@ fn transfer(ctx: &FExitContext, kind: u16) {
         let Some(slot) = TCP_SAMPLE.get_ptr_mut(((t.record.lifetime >> 16) & 255) as u32) else {
             return;
         };
-        // SAFETY: the current CPU's initialized slot.
+        // SAFETY: no-argument helper, then exclusive access to this CPU's
+        // sample slot. Contention defers a sample just like a bucket collision.
         unsafe {
-            let old = crate::atomic::load(slot);
-            if now < old || !crate::atomic::replace(slot, old, now.saturating_add(1_000_000_000)) {
+            let Some(_claim) = Claim::cpu(bpf_get_smp_processor_id()) else {
+                return;
+            };
+            if now < slot.read_volatile() {
                 return;
             }
+            slot.write_volatile(now.saturating_add(1_000_000_000));
         }
     }
     let sk = key as *const c_void;

@@ -90,7 +90,17 @@ __attribute__((section("tracepoint/sched/sched_process_exit"), used))
 int sched_process_exit(struct task *t) { return t->tgid; }
 #ifndef NO_CONNECT
 __attribute__((section("raw_tp/inet_sock_set_state"), used))
-int inet_sock_set_state(struct task *t) { return t->tgid; }
+int inet_sock_set_state(struct task *t) {
+#ifdef CMPXCHG
+	return __sync_val_compare_and_swap((long long *)t, 1, 2);
+#elif defined(FETCH_ADD)
+	return __sync_fetch_and_add(&t->tgid, 1);
+#else
+	/* Match the sensor's plain add; clang can retain FETCH even if unused. */
+	__asm__ volatile ("lock *(u64 *)(%0 + 0) += %1" : : "r"(t), "r"(1ULL) : "memory");
+	return t->tgid;
+#endif
+}
 #endif
 __attribute__((section("raw_tp"), used))
 int tcp_state(struct task *t) { return t->tgid; }
@@ -151,6 +161,8 @@ check() {
 }
 
 check complete 0 '' -g
+check cmpxchg 1 'unsupported atomic for arm64 kernel floor in raw_tp/inet_sock_set_state' -g -mcpu=v3 -DCMPXCHG
+check fetch-add 1 'unsupported atomic for arm64 kernel floor in raw_tp/inet_sock_set_state' -g -mcpu=v3 -DFETCH_ADD
 check ring-as-array 1 'map EXEC_RECORDS: type 6 key 0 value 0, expected 27 0 0' -g -DRING_TYPE=6
 check no-flow-ring 1 'no 28-byte map definition FLOW_EVENTS in section maps' -g -DNO_FLOW_RING
 check short-counts 1 'map FLOW_COUNTS: expected max 3 flags 0 and no pinning' -g -DFLOW_LEN=2

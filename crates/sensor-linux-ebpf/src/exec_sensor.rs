@@ -57,24 +57,13 @@ mod atomic {
     use core::arch::asm;
 
     #[inline(always)]
-    pub unsafe fn load(slot: *mut u64) -> u64 {
+    unsafe fn load(slot: *mut u64) -> u64 {
         let value;
         // SAFETY: callers supply a live, naturally aligned u64 map slot.
         unsafe {
             asm!("{value} = *(u64 *)({slot} + 0)", value = out(reg) value, slot = in(reg) slot, options(nostack))
         };
         value
-    }
-
-    #[inline(always)]
-    pub unsafe fn replace(slot: *mut u64, old: u64, new: u64) -> bool {
-        let found: u64;
-        // SAFETY: same slot contract. BPF CMPXCHG uses r0 for expected and observed.
-        unsafe {
-            asm!("r0 = cmpxchg_64({slot} + 0, r0, {new})", slot = in(reg) slot,
-                new = in(reg) new, inout("r0") old => found, options(nostack));
-        }
-        old == found
     }
 
     #[inline(always)]

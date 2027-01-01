@@ -87,6 +87,17 @@ done
 # Section table rows as: index name type address offset size ...
 sed -n 's/^ *\[ *\([0-9][0-9]*\)\] /\1 /p' "$tmp/elf" >"$tmp/sections"
 
+# The arm64 JIT through Linux 5.17 only supports plain BPF_ADD (immediate
+# zero) for STX | ATOMIC | W/DW (0xc3/0xdb). Include shared subprograms:
+# even a disabled optional branch is compiled with its legacy entry point.
+awk '$3 == "PROGBITS" && $8 ~ /X/ { print $2, $5, $6 }' "$tmp/sections" >"$tmp/code"
+while read -r section_name off size; do
+	od -A n -v -t u1 -w8 -j "$((0x$off))" -N "$((0x$size))" -- "$obj" >"$tmp/insns"
+	if ! awk '($1 == 195 || $1 == 219) && ($5 + $6 + $7 + $8 != 0) { exit 1 }' "$tmp/insns"; then
+		fail "unsupported atomic for arm64 kernel floor in $section_name"
+	fi
+done <"$tmp/code"
+
 # symbol NAME: type, section name, value and size of global symbol NAME,
 # and the file offset of its section.
 symbol() {
