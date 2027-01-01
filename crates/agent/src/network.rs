@@ -9,7 +9,9 @@ mod history;
 mod journal;
 mod traffic;
 
-pub(crate) use feed::{Feed, Inputs, Sources, Tap};
+pub(crate) use feed::{Feed, Inputs, Sources, Tap, log_lists};
+#[cfg(test)]
+pub(crate) use health::SocketCounters;
 pub(crate) use history::PendingHistory;
 pub use history::{HistoryRead, Retained};
 
@@ -234,6 +236,8 @@ enum Input {
 struct Inbox {
     pending: VecDeque<(u64, Input)>,
     gaps: NetworkGaps,
+    // Taken from `pending` and not yet recorded.
+    busy: bool,
     // Last admission per source on the boot clock, 0 if none.
     seen: [u64; Source::COUNT],
     stopped: bool,
@@ -366,8 +370,32 @@ impl Network {
             .generation
     }
 
+    /// Whether [`Self::restrict`] would change anything.
+    pub(crate) fn narrows(&self, file: &Config) -> bool {
+        let scope = self.0.scope.read().unwrap_or_else(PoisonError::into_inner);
+        !scope.stopped && scope.settings.clone().restrict(file)
+    }
+
+    /// Wait until everything submitted so far was recorded and handed to the
+    /// hooks. Only useful once its producers stopped.
+    fn settle(&self, deadline: Instant) -> bool {
+        loop {
+            {
+                let inbox = lock(&self.0.inbox);
+                if inbox.stopped || (inbox.pending.is_empty() && !inbox.busy) {
+                    return true;
+                }
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// Intersect with the accepted **file**, not restart-pinned running values.
-    /// Expanding an opt-in requires a new worker after restart.
+    /// Expanding an opt-in requires a new worker after restart. With a store,
+    /// go through `alerts::NetworkControl`, which also tells the consumers.
     pub fn restrict(&self, file: &Config) -> bool {
         self.change(|s| {
             s.requested = NetworkCoverage::from(file);
@@ -548,6 +576,7 @@ impl Network {
     fn run(&self) {
         loop {
             let mut inbox = self.0.inbox.lock().unwrap_or_else(PoisonError::into_inner);
+            inbox.busy = false;
             if !inbox.stopped && inbox.pending.is_empty() {
                 (inbox, _) = self
                     .0
@@ -559,6 +588,7 @@ impl Network {
                 return;
             }
             let next = inbox.pending.pop_front();
+            inbox.busy = next.is_some();
             drop(inbox);
             self.consume(next, health_clock());
         }

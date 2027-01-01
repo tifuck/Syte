@@ -2,18 +2,17 @@
 //! thread, started only with `agent.network_monitor`, waits on the sensor's
 //! bounded channel, so neither the sensor nor the consumer ever waits here.
 //!
-//! - **Citations.** Listen, accept and close are also ordinary events, sent
-//!   in process order. [`Tap`] notes their stamped keys; the same kernel
-//!   record (time, endpoints and actor) links a fact to its event. The
-//!   existing `net.connect` comes from another program with its own clock
-//!   reading, so an attempt is never linked by proximity.
+//! - **Citations.** TCP starts and closes are also ordinary events, sent in
+//!   process order. [`Tap`] notes their stamped keys; the same kernel record
+//!   (time, endpoints and actor) links a fact to its event, never proximity.
 //! - **Images.** A caller's executable is linked only if it was known before
 //!   the operation (its exec event, or an earlier check) and `/proc` still
 //!   shows the same process and file afterwards.
 //! - **Late evidence.** A fact waits at most [`HOLD`] for either, in order,
 //!   then goes on without it.
-//! - **DNS.** Successful sends go to the packet worker's matcher. A question
-//!   gets its caller only under [`SendProof`].
+//! - **DNS.** Successful sends go to the packet worker's matcher, with their
+//!   length even without accounting. A question gets its caller only under
+//!   [`SendProof`].
 //! - **Losses.** Every sensor count is read once a second and forwarded as
 //!   an increase.
 
@@ -28,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use syte_common::{
     Config, Connection, DnsEvidence, Event, EventKey, EventKind, EventPayload, FileId, NetActor,
-    NetPhase, NetworkFact, ProcessKey,
+    NetPhase, NetworkFact, PeerSource, ProcessKey,
 };
 use syte_sensor_linux::exec::ExecCounters;
 use syte_sensor_linux::exec::enrich::enrich;
@@ -36,8 +35,9 @@ use syte_sensor_linux::exec::sensor::udp;
 
 use super::health::{self, Sample, SocketCounters, Totals, UDP_SENDS};
 use super::{Network, SECOND, Worker, lock};
-use crate::alerts::boot_ns;
+use crate::alerts::{NetworkControl, boot_ns};
 use crate::daemon::datagrams::{Datagrams, dns};
+use crate::network_sources::SourceError;
 use crate::pipeline::CounterSource;
 use crate::stage::Observer;
 
@@ -85,7 +85,10 @@ impl Observer for Tap {
             }
             (EventPayload::ProcessExit(_), Some(key)) => Note::Exit(key),
             (
-                EventPayload::NetListen(c) | EventPayload::NetAccept(c) | EventPayload::NetClose(c),
+                EventPayload::NetConnect(c)
+                | EventPayload::NetListen(c)
+                | EventPayload::NetAccept(c)
+                | EventPayload::NetClose(c),
                 process,
             ) => Note::Cite(Cite {
                 at: event.ts_mono_ns.as_nanos(),
@@ -133,6 +136,8 @@ pub(crate) struct Sources {
     pub exec: Option<Arc<ExecCounters>>,
     /// The packet worker, for DNS only.
     pub datagrams: Option<Arc<Datagrams>>,
+    /// Scope changes through the alert path, when there is a store.
+    pub control: Option<NetworkControl>,
     /// Root in the host's user, pid, time and mount namespaces.
     pub host: bool,
     /// Where process keys can be checked.
@@ -140,7 +145,7 @@ pub(crate) struct Sources {
 }
 
 #[derive(Default)]
-struct Control {
+struct Signals {
     stop: AtomicBool,
     refresh: AtomicU64,
 }
@@ -149,7 +154,8 @@ struct Control {
 pub(crate) struct Feed {
     network: Network,
     worker: Worker,
-    control: Arc<Control>,
+    signals: Arc<Signals>,
+    control: Option<NetworkControl>,
     exec: Option<Arc<ExecCounters>>,
     datagrams: Option<Arc<Datagrams>>,
     ended: Receiver<()>,
@@ -166,17 +172,21 @@ impl Feed {
         let Sources {
             exec,
             datagrams,
+            control,
             host,
             proc_root,
         } = sources;
         let _ = network.0.packets.set(datagrams.clone());
-        if !host && let Some(exec) = &exec {
-            exec.disable_udp();
+        if let Some(exec) = &exec {
+            if !host {
+                exec.disable_udp();
+            }
+            exec.set_dns_lengths(datagrams.is_some() && network.policy().dns);
         }
-        let control = Arc::<Control>::default();
+        let signals = Arc::<Signals>::default();
         let mut bridge = Bridge {
             network: network.clone(),
-            control: Arc::clone(&control),
+            signals: Arc::clone(&signals),
             missed: inputs.missed,
             notes: inputs.notes,
             exec: exec.clone(),
@@ -212,6 +222,7 @@ impl Feed {
         Ok(Self {
             network,
             worker,
+            signals,
             control,
             exec,
             datagrams,
@@ -228,11 +239,34 @@ impl Feed {
         Some(Arc::new(SocketCounters(Arc::clone(self.exec.as_ref()?))))
     }
 
-    /// Apply the opt-outs of a valid file at once: readers and queues first,
-    /// then the sources. Opt-ins it adds wait for a restart. Accounting hooks
-    /// have no switch of their own; their counts are dropped on arrival.
-    pub(crate) fn restrict(&self, file: &Config) -> bool {
-        let changed = self.network.restrict(file);
+    /// Apply the opt-outs of a valid file at once, whatever becomes of the
+    /// rest of its reload. Returns whether there were any. Opt-ins it adds
+    /// wait for a restart.
+    pub(crate) fn narrow(&self, file: &Config) -> bool {
+        let changed = self.network.narrows(file);
+        if changed {
+            self.follow(file);
+        }
+        changed
+    }
+
+    /// Read the approved local sources again after an accepted reload.
+    /// `narrowed` is the result of [`Self::narrow`] for the same file.
+    pub(crate) fn reload(&self, file: &Config, narrowed: bool) {
+        if !narrowed {
+            self.follow(file);
+        }
+        self.signals.refresh.fetch_add(1, Ordering::Release);
+    }
+
+    /// Readers, queues and consumers first, then the sources. Reads the
+    /// indicator files, for up to a second.
+    fn follow(&self, file: &Config) {
+        if let Some(control) = &self.control {
+            log_lists(control.reload(file));
+        } else {
+            self.network.restrict(file);
+        }
         let agent = file.agent();
         if let Some(exec) = &self.exec {
             if !agent.network_monitor {
@@ -240,31 +274,50 @@ impl Feed {
             } else if !agent.udp_monitor {
                 exec.disable_udp();
             }
+            if !agent.network_accounting {
+                exec.disable_accounting();
+            }
+            if !agent.dns_queries {
+                exec.set_dns_lengths(false);
+            }
         }
         if let Some(datagrams) = &self.datagrams {
             datagrams.restrict(agent.udp_monitor, agent.dns_queries, agent.network_monitor);
         }
-        changed
     }
 
-    /// Read the approved offline context again after an accepted reload.
-    pub(crate) fn refresh(&self) {
-        self.control.refresh.fetch_add(1, Ordering::Release);
-    }
-
-    /// After the sensors: forward what is left, then revoke and stop.
-    pub(crate) fn shutdown(mut self, deadline: Instant) -> bool {
-        self.control.stop.store(true, Ordering::Release);
-        if let Some(thread) = &self.thread {
-            thread.thread().unpark();
-        }
+    /// Call once the sensors stopped, while the consumer still runs: every
+    /// fact they delivered reaches detection and the history queue, with its
+    /// event if that is stamped within [`HOLD`]. Returns whether it all did.
+    pub(crate) fn flush(&mut self, deadline: Instant) -> bool {
+        self.signals.stop.store(true, Ordering::Release);
+        let Some(thread) = self.thread.take() else {
+            return true;
+        };
+        thread.thread().unpark();
         let left = deadline.saturating_duration_since(Instant::now());
-        let ended = !matches!(
+        if matches!(
             self.ended.recv_timeout(left),
             Err(RecvTimeoutError::Timeout)
-        );
-        let joined = ended && self.thread.take().is_some_and(|t| t.join().is_ok());
-        self.worker.shutdown(deadline) && joined
+        ) {
+            log::error!("network feed did not finish within the shutdown deadline");
+            return false;
+        }
+        thread.join().is_ok() && self.network.settle(deadline)
+    }
+
+    /// Last, after the `alerts` thread stored what is queued: revoke every
+    /// ticket and reader and stop the worker.
+    pub(crate) fn finish(self, deadline: Instant) -> bool {
+        self.worker.shutdown(deadline)
+    }
+}
+
+pub(crate) fn log_lists(lists: Result<usize, SourceError>) {
+    match lists {
+        Ok(0) => {}
+        Ok(n) => log::info!("{n} approved network indicator lists loaded"),
+        Err(e) => log::warn!("approved network indicators refused: {e:?}; none in force"),
     }
 }
 
@@ -275,7 +328,7 @@ struct Held {
 
 struct Bridge {
     network: Network,
-    control: Arc<Control>,
+    signals: Arc<Signals>,
     missed: Arc<AtomicBool>,
     notes: Receiver<Note>,
     exec: Option<Arc<ExecCounters>>,
@@ -296,7 +349,7 @@ struct Bridge {
 impl Bridge {
     fn run(&mut self, facts: &Receiver<NetworkFact>) {
         let mut open = true;
-        while !self.control.stop.load(Ordering::Acquire) {
+        while !self.signals.stop.load(Ordering::Acquire) {
             let wait = if self.held.is_empty() {
                 TICK
             } else {
@@ -312,21 +365,33 @@ impl Bridge {
             } else {
                 thread::park_timeout(wait);
             }
-            self.pass(first.into_iter().chain(facts.try_iter().take(FACTS)));
+            self.pass(first, facts);
         }
-        self.pass(facts.try_iter().take(FACTS));
+        let end = boot_ns().saturating_add(HOLD);
+        self.pass(None, facts);
+        while !self.held.is_empty() && boot_ns() < end {
+            thread::sleep(HOLD_POLL);
+            self.pass(None, facts);
+        }
         self.release(u64::MAX);
     }
 
-    fn pass(&mut self, facts: impl Iterator<Item = NetworkFact>) {
+    fn pass(&mut self, first: Option<NetworkFact>, facts: &Receiver<NetworkFact>) {
         self.follow_scope();
-        for fact in facts {
+        // Read before the channel is emptied, for SendProof::check.
+        let sends = self.exec.as_ref().map(|exec| exec.udp());
+        let mut taken = 0;
+        for fact in first.into_iter().chain(facts.try_iter().take(FACTS)) {
+            taken += 1;
             self.accept(fact, boot_ns());
         }
+        let drained = taken < FACTS;
         self.read_notes();
         let now = boot_ns();
         self.release(now);
-        self.names(now);
+        if let Some(sends) = sends {
+            self.names(sends, drained, now);
+        }
         if now.saturating_sub(self.sampled) >= SECOND {
             self.report(now);
         }
@@ -350,16 +415,13 @@ impl Bridge {
     }
 
     fn accept(&mut self, fact: NetworkFact, now: u64) {
-        if fact.connection.protocol == syte_common::Protocol::Udp {
-            self.proof.operation(fact.at.as_nanos(), now);
-        }
         if fact.phase == NetPhase::UdpSend
             && let Some(datagrams) = &self.datagrams
         {
             match send(&fact) {
                 Send::Dns(send) => datagrams.observe_dns_send(send),
                 Send::Other => {}
-                Send::Unknown => self.proof.doubt(now),
+                Send::Unknown => self.proof.uncertain(&fact, now),
             }
         }
         if self.held.len() == FACTS
@@ -420,12 +482,11 @@ impl Bridge {
         self.network.try_linked(fact, event, image);
     }
 
-    fn names(&mut self, now: u64) {
-        let Some(exec) = &self.exec else { return };
+    fn names(&mut self, sends: udp::Snapshot, drained: bool, now: u64) {
         let Some(datagrams) = &self.datagrams else {
             return;
         };
-        if self.proof.check(exec.udp(), now) {
+        if self.proof.check(sends, drained, now) {
             datagrams.dns_gap();
         }
         let policy = self.network.policy();
@@ -434,7 +495,10 @@ impl Bridge {
         }
         let through = self.proof.watermark(now);
         if let Some((epoch, rows)) = datagrams.drain_dns(through) {
-            for row in rows {
+            for mut row in rows {
+                if self.proof.contested(&row) {
+                    row.requester = None;
+                }
                 self.network.try_names(epoch, evidence(row));
             }
         }
@@ -495,7 +559,7 @@ impl Bridge {
         let policy = self.network.policy();
         let wanted = (
             policy.generation,
-            self.control.refresh.load(Ordering::Acquire),
+            self.signals.refresh.load(Ordering::Acquire),
         );
         if !policy.active
             || self.context == Some(wanted)
@@ -516,6 +580,7 @@ impl Bridge {
 /// `None` while an event for this record may still arrive.
 fn cited(cites: &mut VecDeque<Cite>, fact: &NetworkFact) -> Option<Option<Cite>> {
     let kind = match fact.phase {
+        NetPhase::Attempt => EventKind::NetConnect,
         NetPhase::Listen => EventKind::NetListen,
         NetPhase::Accept => EventKind::NetAccept,
         NetPhase::Closed | NetPhase::Failed
@@ -648,7 +713,12 @@ fn send(f: &NetworkFact) -> Send {
         return Send::Unknown;
     };
     if remote.port() != 53 {
-        return Send::Other;
+        // A socket may have been connected elsewhere during the call.
+        return if f.peer_source == Some(PeerSource::Message) {
+            Send::Other
+        } else {
+            Send::Unknown
+        };
     }
     let bytes = f.traffic.and_then(|t| t.sent);
     let local = f.connection.local.filter(|l| !l.ip().is_unspecified());
@@ -684,25 +754,16 @@ fn evidence(row: dns::DnsEvidence) -> DnsEvidence {
     }
 }
 
-/// Whether every UDP send up to a time has reached this thread.
-///
-/// The sensor's ring is in operation order, and the sensor reads the
-/// kernel's loss counts once a second at the start of a pass that takes at
-/// most [`udp::BATCH`] records. So when a record made a second after an
-/// earlier one arrived was followed by more than a batch, a read of the
-/// counts came in between. If they did not move, nothing before the earlier record
-/// is missing. Quiet systems never get there: their questions have no caller.
+/// What is known of the UDP sends around a question, beyond the matcher's own
+/// candidates: how far the stream is complete, and which sockets sent
+/// something whose destination is not certain.
 #[derive(Default)]
 struct SendProof {
     prior: Option<udp::Snapshot>,
-    /// Newest operation: its time and arrival.
-    last: Option<(u64, u64)>,
-    mark: Option<(u64, u64)>,
-    /// Operation time to prove, and the records taken when it was dated.
-    turn: Option<(u64, u64)>,
-    ready: Option<u64>,
     through: Option<u64>,
     doubted: u64,
+    /// Latest uncertain send per namespace and local port.
+    uncertain: HashMap<(u64, u16), u64>,
 }
 
 impl SendProof {
@@ -710,11 +771,9 @@ impl SendProof {
     const LAG: u64 = 4 * SECOND;
     /// Every question a doubt could affect has left the matcher by then.
     const DOUBT: u64 = Self::LAG + SECOND;
+    const PORTS: usize = 1024;
 
-    fn operation(&mut self, at: u64, now: u64) {
-        self.last = Some((self.last.map_or(at, |(old, _)| old.max(at)), now));
-    }
-
+    /// A gap of unknown extent: no caller for any question around it.
     fn doubt(&mut self, now: u64) {
         *self = Self {
             prior: self.prior,
@@ -723,8 +782,39 @@ impl SendProof {
         };
     }
 
-    /// Returns whether records were lost since the last check.
-    fn check(&mut self, s: udp::Snapshot, now: u64) -> bool {
+    /// A send that may have been a question. It rules out its own socket's
+    /// address only; without one, every caller.
+    fn uncertain(&mut self, fact: &NetworkFact, now: u64) {
+        let (Some(socket), Some(local)) = (fact.socket, fact.connection.local) else {
+            self.doubt(now);
+            return;
+        };
+        if self.uncertain.len() >= Self::PORTS {
+            self.uncertain
+                .retain(|_, at| now.saturating_sub(*at) < Self::DOUBT);
+            if self.uncertain.len() >= Self::PORTS {
+                self.doubt(now);
+                return;
+            }
+        }
+        let at = self
+            .uncertain
+            .entry((socket.netns, local.port()))
+            .or_default();
+        *at = (*at).max(fact.at.as_nanos());
+    }
+
+    /// Whether `row`'s caller could be mistaken for the sender of an
+    /// uncertain send from the same local port.
+    fn contested(&self, row: &dns::DnsEvidence) -> bool {
+        self.uncertain
+            .get(&(row.netns, row.local.port()))
+            .is_some_and(|at| at.saturating_add(dns::SEND_SKEW) >= row.query_at.as_nanos())
+    }
+
+    /// Returns whether records were lost since the last check. With
+    /// `drained`, every fact offered before `s` was read has arrived.
+    fn check(&mut self, s: udp::Snapshot, drained: bool, now: u64) -> bool {
         let lost = |s: &udp::Snapshot| {
             [
                 s.ring_lost,
@@ -735,7 +825,8 @@ impl SendProof {
                 s.backlog_unknown,
             ]
         };
-        let hidden = |s: &udp::Snapshot| [s.worker, s.unknown_peer, s.unrepresented];
+        // Sends without a usable socket or caller, reported only as counts.
+        let hidden = |s: &udp::Snapshot| [s.worker, s.hidden_sends];
         let first = self.prior.is_none();
         let prior = self.prior.replace(s).unwrap_or_default();
         let gap = lost(&s) != lost(&prior);
@@ -748,23 +839,9 @@ impl SendProof {
             self.doubt(now);
             return gap;
         }
-        // Dated on the previous check, so these counts were read later.
-        self.through = self.ready.take().max(self.through);
-        let taken = s.forwarded;
-        if let Some((at, before)) = self.turn
-            && taken.saturating_sub(before) > udp::BATCH as u64
-        {
-            self.ready = Some(at);
-            self.turn = None;
+        if drained {
+            self.through = self.through.max(s.complete_through());
         }
-        if self.turn.is_none()
-            && let (Some((at, arrived)), Some(last)) = (self.mark, self.last)
-            && last.0 >= arrived.saturating_add(SECOND)
-        {
-            self.turn = Some((at, taken));
-            self.mark = Some(last);
-        }
-        self.mark = self.mark.or(self.last);
         false
     }
 

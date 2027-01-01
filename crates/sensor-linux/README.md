@@ -174,7 +174,11 @@ Interfaces and limits:
   Socket keys use the socket namespace and disjoint lifetimes: TCP serials
   have the high bit clear; UDP sets it on kernel cookies that fit in 63 bits.
   Keep one sensor load per agent run. `ExecCounters::disable_network()`
-  permanently revokes both optional streams, `disable_udp()` just UDP.
+  permanently revokes both optional streams, `disable_udp()` just UDP and
+  `disable_accounting()` just byte counters, also in the programs at the
+  next pass. `set_dns_lengths(true)` measures UDP without accounting but
+  passes on only the length of sends to port 53. `udp().complete_through()`
+  is the boot time through which every operation was delivered or counted.
   Invalidate queued facts, events and downstream state separately on scope
   changes; an in-flight send can race revocation. Restart to expand scope.
 - `exec/sensor/tcp.rs`: `ExecSensor::with_tcp(options, tx, Some)` opts into

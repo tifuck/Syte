@@ -12,7 +12,8 @@
 # After a change: "syte-ctl config check", then
 # "systemctl reload syte-agent". Keys marked "restart" apply only
 # after "systemctl restart syte-agent"; a reload keeps their old
-# value and logs a warning.
+# value and logs a warning. Network opt-outs are the exception, see
+# network_monitor.
 
 [agent]
 # Directory of the local store and other state; root-only (0700). Restart.
@@ -20,7 +21,8 @@
 # Least severe log record written: error, warn, info, debug or trace.
 #log_level = "info"
 # These monitors do not block activity. Authorized readers can see network
-# endpoints, DNS names, home paths and file metadata. Restart even to opt out.
+# endpoints, DNS names, home paths and file metadata. Opting in needs a
+# restart. So does opting out, unless network_monitor is running.
 # Observe local and remote UDP endpoints and lengths. Packet observations
 # alone do not identify a process. Header-only unless DNS is enabled. Restart.
 #udp_monitor = false
@@ -31,15 +33,18 @@
 #dns_queries = false
 # Observe TCP socket activity and, with udp_monitor, UDP operations. Readers
 # can see peers, times and available process identities. Missing outcomes
-# and owners stay unknown. No payload storage. Restart.
+# and owners stay unknown. No payload storage. Restart to opt in. While it
+# runs, a reload opts out at once: of this key, udp_monitor, dns_queries,
+# the two network_ keys below and a shorter store.network_history_ms.
 #network_monitor = false
 # Measure socket traffic by peer and, when verified, application. Counts
 # can reveal usage patterns and are not wire totals. Requires
-# network_monitor = true. Restart.
+# network_monitor = true. Restart to opt in, reload to opt out.
 #network_accounting = false
 # Audit live network evidence without blocking. Alerts may retain process
 # and peer details even with network history off. Does not enable accounting,
-# UDP or DNS. Requires network_monitor = true. Restart.
+# UDP or DNS. Requires network_monitor = true. Restart to opt in, reload
+# to opt out.
 #network_detection = false
 # Read eligible files directly in watched Downloads directories after a
 # write closes or a file moves in. Contents may be private. Restart.
@@ -66,7 +71,8 @@
 # Keep local socket history in milliseconds (0 to 604800000, seven days).
 # Zero disables disk history. Nonzero requires agent.network_monitor = true.
 # Records can include peers, process identities and enabled traffic counts,
-# not DNS names or payloads. Capacity limits can shorten history. Restart.
+# not DNS names or payloads. Capacity limits can shorten history. Reload
+# to shorten or disable it and remove older records, restart to extend it.
 #network_history_ms = 0
 
 [pipeline]

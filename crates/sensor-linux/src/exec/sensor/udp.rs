@@ -28,6 +28,11 @@ use crate::procfs::start_ns_from_boottime;
 /// Maximum ring records examined per process-reader pass, including rejects.
 pub const BATCH: usize = 32;
 
+/// Bound on the time from a program's clock reading to its record or loss
+/// count being visible here. The programs never sleep; this allows for a
+/// preempted or delayed one.
+const IN_FLIGHT: u64 = 500_000_000;
+
 /// Program and target names, in order of the bits in [`Snapshot`].
 pub const HOOKS: [(&str, &str); 10] = [
     ("udp4_open", "inet_create"),
@@ -234,6 +239,15 @@ pub(super) struct Counters {
     attached: AtomicU64,
     failed: AtomicU64,
     kernel: [AtomicU64; counts::LEN as usize],
+    /// Boot times of [`Snapshot::drained`] and [`Snapshot::sampled`].
+    drained: AtomicU64,
+    sampled: AtomicU64,
+    /// An accounting opt-out at runtime.
+    totals_revoked: AtomicBool,
+    lengths: AtomicBool,
+    /// Whether `lengths` was ever set: such records may still be in the ring.
+    had_lengths: AtomicBool,
+    hidden_sends: AtomicU64,
     count_read_failed: AtomicU64,
     malformed: AtomicU64,
     unknown_peer: AtomicU64,
@@ -260,9 +274,37 @@ pub struct Snapshot {
     pub malformed: u64,
     /// Sends and receives without any peer, also counted by outcome.
     pub unknown_peer: u64,
+    /// Sends the sink could not represent whose message named no peer, so
+    /// even their destination is uncertain.
+    pub hidden_sends: u64,
     pub forwarded: u64,
     pub rejected: u64,
     pub backlog_unknown: u64,
+    /// The ring was empty after this boot time; everything read before is
+    /// counted by outcome above and has already been offered to the sink.
+    pub drained: Option<u64>,
+    /// Every kernel count above was read after this boot time.
+    pub sampled: Option<u64>,
+}
+
+impl Snapshot {
+    /// The boot time through which every operation the attached hooks saw was
+    /// offered to the sink or is in the loss counts of this snapshot. Not a
+    /// claim that there was none: compare those counts with an earlier one.
+    pub fn complete_through(&self) -> Option<u64> {
+        self.drained?.min(self.sampled?).checked_sub(IN_FLIGHT)
+    }
+}
+
+impl Counters {
+    fn totals(&self, sink: &Sink) -> bool {
+        sink.accounting && !self.totals_revoked.load(Ordering::Acquire)
+    }
+
+    fn policy(&self, sink: &Sink) -> u32 {
+        let measure = self.totals(sink) || self.lengths.load(Ordering::Acquire);
+        ACTIVE | if measure { ACCOUNTING } else { 0 }
+    }
 }
 
 impl ExecCounters {
@@ -272,9 +314,26 @@ impl ExecCounters {
         self.udp.revoked.store(true, Ordering::Release);
     }
 
+    /// Stop byte totals for this run, also in the programs at the reader's
+    /// next pass unless [`Self::set_dns_lengths`] still needs them to measure.
+    pub fn disable_udp_accounting(&self) {
+        self.udp.totals_revoked.store(true, Ordering::Release);
+    }
+
+    /// Without accounting, measure only to report the length of sends to port
+    /// 53, which identify a DNS question. Every other count is dropped before
+    /// the sink. Takes effect at start or at the reader's next pass.
+    pub fn set_dns_lengths(&self, wanted: bool) {
+        self.udp.had_lengths.fetch_or(wanted, Ordering::Release);
+        self.udp.lengths.store(wanted, Ordering::Release);
+    }
+
     pub fn udp(&self) -> Snapshot {
         let c = &self.udp;
         let get = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        // Before the counts they vouch for. Later counts do no harm.
+        let stamp = |n: &AtomicU64| Some(n.load(Ordering::Acquire)).filter(|&t| t != 0);
+        let (drained, sampled) = (stamp(&c.drained), stamp(&c.sampled));
         let [lost, unreadable, worker, excluded] = &c.kernel;
         let revoked = c.revoked.load(Ordering::Acquire);
         Snapshot {
@@ -293,9 +352,12 @@ impl ExecCounters {
             count_read_failed: get(&c.count_read_failed),
             malformed: get(&c.malformed),
             unknown_peer: get(&c.unknown_peer),
+            hidden_sends: get(&c.hidden_sends),
             forwarded: get(&c.forwarded),
             rejected: get(&c.rejected),
             backlog_unknown: get(&c.backlog_unknown),
+            drained,
+            sampled,
         }
     }
 }
@@ -326,6 +388,7 @@ impl Links {
 
 pub(super) struct Reader<'a> {
     policy: Array<MapData, u32>,
+    flags: u32,
     ring: RingBuf<MapData>,
     counts: PerCpuArray<MapData, u64>,
     links: Links,
@@ -365,12 +428,13 @@ impl<'a> Reader<'a> {
         if attached == 0 || !sink.enabled(counters) {
             return None;
         }
-        let flags = ACTIVE | if sink.accounting { ACCOUNTING } else { 0 };
+        let flags = counters.policy(sink);
         policy.set(0, &flags, 0).ok()?;
         counters.failed.store(ALL ^ attached, Ordering::Relaxed);
         counters.attached.store(attached, Ordering::Release);
         Some(Self {
             policy,
+            flags,
             ring,
             counts,
             links,
@@ -380,16 +444,29 @@ impl<'a> Reader<'a> {
     }
 
     pub(super) fn sample(&self) {
+        let at = Clock::boot_ns();
+        let mut complete = true;
         for (index, counter) in (0..counts::LEN).zip(&self.counters.kernel) {
             match sum(&self.counts, index) {
                 Some(value) => counter.store(value, Ordering::Relaxed),
-                None => ExecCounters::add(&self.counters.count_read_failed, 1),
+                None => {
+                    complete = false;
+                    ExecCounters::add(&self.counters.count_read_failed, 1);
+                }
             }
+        }
+        if let Some(at) = at.filter(|_| complete) {
+            self.counters.sampled.store(at, Ordering::Release);
         }
     }
 
     pub(super) fn drain(reader: &mut Option<Self>) -> bool {
         let Some(r) = reader else { return false };
+        // Retried until it works. The counts are dropped here meanwhile.
+        let flags = r.counters.policy(r.sink);
+        if flags != r.flags && r.policy.set(0, &flags, 0).is_ok() {
+            r.flags = flags;
+        }
         match drain(
             || r.ring.next().map(|item| UdpRecord::decode(&item)),
             r.sink,
@@ -429,11 +506,16 @@ fn drain(
         if !sink.enabled(c) {
             return None;
         }
+        let before = Clock::boot_ns();
         let Some(record) = next() else {
+            if let Some(at) = before {
+                c.drained.store(at, Ordering::Release);
+            }
             return Some(false);
         };
-        let Some(facts) = record
-            .filter(|r| sink.accounting || r.measured == 0)
+        let expected = sink.accounting || c.had_lengths.load(Ordering::Acquire);
+        let Some(mut facts) = record
+            .filter(|r| expected || r.measured == 0)
             .and_then(|r| UdpFacts::from_record(r, &Clock::now()))
         else {
             ExecCounters::add(&c.malformed, 1);
@@ -446,9 +528,22 @@ fn drain(
         if facts.connection.direction.is_some() && facts.connection.remote.is_none() {
             ExecCounters::add(&c.unknown_peer, 1);
         }
+        let send = facts.operation == Operation::Send;
+        if !c.totals(sink) {
+            let dns = send && facts.connection.remote.is_some_and(|p| p.port() == 53);
+            facts.bytes = facts
+                .bytes
+                .filter(|_| dns && c.lengths.load(Ordering::Acquire));
+        }
+        let uncertain = send && facts.peer_source != Some(PeerSource::Message);
         match (sink.publish)(facts) {
             Ok(true) => ExecCounters::add(&c.forwarded, 1),
-            Ok(false) => ExecCounters::add(&c.unrepresented, 1),
+            Ok(false) => {
+                ExecCounters::add(&c.unrepresented, 1);
+                if uncertain {
+                    ExecCounters::add(&c.hidden_sends, 1);
+                }
+            }
             Err(e) => {
                 ExecCounters::add(&c.rejected, 1);
                 if e == SendError::Closed {
@@ -792,6 +887,117 @@ mod tests {
         assert_eq!((c.rejected, c.malformed), (1, 1));
         stats.disable_udp();
         assert_eq!(drain(|| panic!("revoked"), &sink, &stats.udp), None);
+    }
+
+    #[test]
+    fn only_dns_lengths_survive_without_totals() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        let sink = Sink::network(tx, true);
+        let stats = ExecCounters::default();
+        let c = &stats.udp;
+        let dns = UdpRecord {
+            remote_port: 53,
+            bytes: 29,
+            ..transfer()
+        };
+        let reply = UdpRecord {
+            operation: RECEIVE,
+            ..dns
+        };
+        let sent = || {
+            let mut items = [dns, reply, transfer()]
+                .into_iter()
+                .map(|r| UdpRecord::decode(&r.to_bytes()));
+            assert_eq!(drain(|| items.next(), &sink, c), Some(false));
+            let facts: Vec<_> = rx.try_iter().collect();
+            facts
+                .iter()
+                .map(|f| f.traffic.is_some())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(c.policy(&sink), ACTIVE | ACCOUNTING);
+        assert_eq!(sent(), [true; 3]);
+        stats.set_dns_lengths(true);
+        stats.disable_udp_accounting();
+        assert_eq!(c.policy(&sink), ACTIVE | ACCOUNTING);
+        assert_eq!(sent(), [true, false, false]);
+        stats.set_dns_lengths(false);
+        assert_eq!(c.policy(&sink), ACTIVE, "nothing left to measure");
+        assert_eq!(sent(), [false; 3]);
+        assert_eq!(stats.udp().malformed, 0);
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        let never = Sink::network(tx, false);
+        let stats = ExecCounters::default();
+        assert_eq!(stats.udp.policy(&never), ACTIVE);
+        stats.set_dns_lengths(true);
+        assert_eq!(stats.udp.policy(&never), ACTIVE | ACCOUNTING);
+        let mut items = [dns, reply]
+            .into_iter()
+            .map(|r| UdpRecord::decode(&r.to_bytes()));
+        drain(|| items.next(), &never, &stats.udp);
+        let facts: Vec<_> = rx.try_iter().collect();
+        assert_eq!(facts[0].traffic.unwrap().sent, Some(29));
+        assert!(facts[1].traffic.is_none());
+    }
+
+    #[test]
+    fn only_an_empty_ring_and_a_full_count_read_complete_the_stream() {
+        let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+        let sink = Sink::network(tx, true);
+        let stats = ExecCounters::default();
+        let none = Some(None::<UdpRecord>);
+        let mut busy = std::iter::repeat_n(Some(Some(transfer())), BATCH);
+        assert_eq!(
+            drain(|| busy.next().flatten(), &sink, &stats.udp),
+            Some(true)
+        );
+        assert_eq!(stats.udp().drained, None, "more may be waiting");
+        let before = Clock::boot_ns().unwrap();
+        let mut items = [none, None].into_iter();
+        assert_eq!(
+            drain(|| items.next().flatten(), &sink, &stats.udp),
+            Some(false)
+        );
+        let s = stats.udp();
+        assert!(s.drained.unwrap() >= before);
+        assert_eq!((s.sampled, s.complete_through()), (None, None));
+        let at = |drained, sampled| {
+            Snapshot {
+                drained: Some(drained),
+                sampled: Some(sampled),
+                ..Snapshot::default()
+            }
+            .complete_through()
+        };
+        assert_eq!(at(IN_FLIGHT + 9, IN_FLIGHT + 5), Some(5));
+        assert_eq!(at(IN_FLIGHT + 2, IN_FLIGHT + 5), Some(2));
+        assert_eq!(at(1, 2), None);
+    }
+
+    #[test]
+    fn a_send_the_sink_cannot_express_is_hidden_only_with_an_uncertain_peer() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let sink = Sink::network(tx, true);
+        let stats = ExecCounters::default();
+        let multicast = |peer| {
+            let mut remote = [0; 16];
+            remote[..4].copy_from_slice(&[224, 0, 0, 251]);
+            UdpRecord {
+                remote,
+                peer,
+                ..transfer()
+            }
+        };
+        let mut items = [multicast(PEER_MESSAGE), multicast(PEER_CONNECTED)]
+            .into_iter()
+            .map(|r| UdpRecord::decode(&r.to_bytes()));
+        drain(|| items.next(), &sink, &stats.udp);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            (stats.udp().unrepresented, stats.udp().hidden_sends),
+            (2, 1)
+        );
     }
 
     #[test]

@@ -215,6 +215,7 @@ impl Pending {
 
 pub(super) struct Maps {
     policy: Array<MapData, u32>,
+    flags: u32,
     ring: RingBuf<MapData>,
     counts: PerCpuArray<MapData, u64>,
     state: Option<RawTracePointLinkId>,
@@ -267,6 +268,7 @@ impl Maps {
         });
         Some(Self {
             policy,
+            flags,
             counts,
             ring,
             state,
@@ -297,6 +299,21 @@ impl Maps {
         ok & raw_tracepoint(ebpf, STATE).is_ok_and(|p| p.detach(link).is_ok())
     }
 
+    /// Stop reading byte counters, here and in the state hook. `None` if the
+    /// programs could not be told; a failed detach leaves an idle hook.
+    pub(super) fn stop_accounting(&mut self, ebpf: &mut Ebpf) -> Option<bool> {
+        let flags = self.flags & !abi::ACCOUNTING;
+        self.policy.set(0, &flags, 0).ok()?;
+        self.flags = flags;
+        let mut ok = true;
+        for ((name, _), slot) in OPERATIONS.into_iter().zip(&mut self.operations).skip(2) {
+            if let Some(link) = slot.take() {
+                ok &= fexit(ebpf, name).is_some_and(|p| p.detach(link).is_ok());
+            }
+        }
+        Some(ok)
+    }
+
     pub(super) fn next(&mut self) -> Option<Result<TcpRecord, DecodeError>> {
         self.ring.next().map(|item| TcpRecord::decode(&item))
     }
@@ -309,6 +326,9 @@ impl Maps {
 #[derive(Debug, Default)]
 pub(super) struct Counters {
     revoked: Arc<AtomicBool>,
+    /// An accounting opt-out at runtime, and whether the programs follow it.
+    totals_revoked: AtomicBool,
+    totals_stopped: AtomicBool,
     hooks: AtomicU64,
     settled: AtomicBool,
     attach_failed: AtomicU64,
@@ -378,6 +398,12 @@ impl ExecCounters {
     /// of the receiving queue must invalidate its own pending records too.
     pub fn disable_tcp(&self) {
         self.tcp.revoked.store(true, Ordering::Release);
+    }
+
+    /// Stop socket byte counters for this run, in the programs at the reader's
+    /// next pass and here at once. Lifetimes and events go on.
+    pub fn disable_tcp_accounting(&self) {
+        self.tcp.totals_revoked.store(true, Ordering::Release);
     }
 
     pub fn tcp_status(&self) -> TcpStatus {
@@ -508,6 +534,19 @@ impl ExecSensor {
     pub(super) fn drain_tcp(&self, source: &mut dyn Source, limit: usize) -> bool {
         let Some(out) = &self.tcp else { return false };
         let c = &self.counters.tcp;
+        let accounting = || out.options.accounting && !c.totals_revoked.load(Ordering::Acquire);
+        if out.options.accounting
+            && !accounting()
+            && c.hooks.load(Ordering::Acquire) != 0
+            && !c.totals_stopped.load(Ordering::Relaxed)
+            && let Some(detached) = source.stop_tcp_accounting()
+        {
+            c.totals_stopped.store(true, Ordering::Relaxed);
+            c.hooks.fetch_and(7, Ordering::AcqRel);
+            if !detached {
+                ExecCounters::add(&c.detach_failed, 1);
+            }
+        }
         for _ in 0..limit {
             if c.revoked.load(Ordering::Acquire) {
                 if c.hooks.swap(0, Ordering::AcqRel) != 0 {
@@ -519,13 +558,17 @@ impl ExecSensor {
             let Some(record) = source.next_tcp() else {
                 return false;
             };
-            let fact = record.ok().and_then(|r| {
-                TcpFact::convert(
-                    r,
-                    Clock::now().network_wall(r.at_ns)?,
-                    out.options.accounting,
-                )
-            });
+            let accounting = accounting();
+            if out.options.accounting
+                && !accounting
+                && record.as_ref().is_ok_and(|r| r.phase == abi::TRANSFER)
+            {
+                // Measured before the opt-out reached the programs.
+                continue;
+            }
+            let fact = record
+                .ok()
+                .and_then(|r| TcpFact::convert(r, Clock::now().network_wall(r.at_ns)?, accounting));
             if c.revoked.load(Ordering::Acquire) {
                 ExecCounters::add(&c.backlog_unknown, 1);
                 return false;

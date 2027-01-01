@@ -843,7 +843,7 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
     };
     assert!(!status.pipeline.is_truncated());
     let counters = status.pipeline.items();
-    assert_eq!(counters.len(), 184);
+    assert_eq!(counters.len(), 180);
     assert!(counters.len() <= STATUS_COUNTERS_MAX);
     assert!(
         counters

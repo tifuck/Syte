@@ -279,6 +279,8 @@ trait Source {
     fn attach_tcp(&mut self, options: tcp::TcpOptions) -> u64;
     fn next_tcp(&mut self) -> Option<Result<TcpRecord, connect_abi::DecodeError>>;
     fn stop_tcp(&mut self) -> bool;
+    /// Whether the sampling hooks detached; `None` if the programs still count.
+    fn stop_tcp_accounting(&mut self) -> Option<bool>;
 }
 
 /// Aya owns the links until explicitly detached or the object is dropped.
@@ -493,6 +495,10 @@ impl Source for Kernel {
             .as_mut()
             .is_none_or(|maps| maps.stop(&mut self.ebpf))
     }
+
+    fn stop_tcp_accounting(&mut self) -> Option<bool> {
+        self.tcp.as_mut()?.stop_accounting(&mut self.ebpf)
+    }
 }
 
 /// The startup refusal of an object whose records have another layout:
@@ -554,6 +560,12 @@ impl ExecCounters {
     pub fn disable_network(&self) {
         self.disable_tcp();
         self.disable_udp();
+    }
+
+    /// Permanently stop byte accounting in both streams, not the streams.
+    pub fn disable_accounting(&self) {
+        self.disable_tcp_accounting();
+        self.disable_udp_accounting();
     }
 }
 
@@ -1187,6 +1199,8 @@ mod tests {
         flows: Option<VecDeque<Vec<u8>>>,
         tcp: Option<VecDeque<Vec<u8>>>,
         tcp_attaches: usize,
+        /// Calls to stop accounting; the first one fails.
+        tcp_narrowed: usize,
         endless: bool,
         attach_failed: Vec<Hook>,
         attempted: Vec<Hook>,
@@ -1208,6 +1222,7 @@ mod tests {
                 flows: None,
                 tcp: None,
                 tcp_attaches: 0,
+                tcp_narrowed: 0,
                 endless: false,
                 attach_failed: Vec::new(),
                 attempted: Vec::new(),
@@ -1308,6 +1323,11 @@ mod tests {
 
         fn stop_tcp(&mut self) -> bool {
             self.detach_ok
+        }
+
+        fn stop_tcp_accounting(&mut self) -> Option<bool> {
+            self.tcp_narrowed += 1;
+            (self.tcp_narrowed > 1).then_some(self.detach_ok)
         }
     }
 
@@ -1723,6 +1743,64 @@ mod tests {
                 assert!(facts.iter().all(|f| f.traffic.is_none()));
             }
         }
+    }
+
+    #[test]
+    fn an_accounting_opt_out_stops_the_programs_and_only_the_counters() {
+        use syte_common::NetPhase;
+        use syte_sensor_linux_ebpf::tcp::{BYTES, CLOSED, TRANSFER};
+
+        let accept = tcp_accept();
+        let mut transfer = accept;
+        transfer.phase = TRANSFER;
+        transfer.at_ns += 10;
+        transfer.flags = BYTES;
+        transfer.sent = 7;
+        let mut close = transfer;
+        close.phase = CLOSED;
+        close.at_ns += 10;
+        close.endpoints.state = 7;
+        let queue = || {
+            Some(
+                [accept, transfer, close]
+                    .map(|r| r.to_bytes().to_vec())
+                    .into(),
+            )
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let options = NetworkOptions {
+            accounting: true,
+            ..NetworkOptions::default()
+        };
+        let s = sensor().with_network(options, tx);
+        let mut script = Script::new([]);
+        script.tcp = queue();
+        let ready = s.attach(&mut script).unwrap();
+        assert!(s.counters.tcp_status().send_sample);
+        assert!(!s.drain_tcp(&mut script, tcp::BATCH));
+        let measured: Vec<_> = rx.try_iter().filter(|f| f.traffic.is_some()).collect();
+        assert_eq!(measured.len(), 2);
+        assert_eq!(script.tcp_narrowed, 0);
+
+        s.counters.disable_accounting();
+        for (calls, attached) in [(1, true), (2, false), (2, false)] {
+            // Records from before the programs stopped carry counters.
+            script.tcp = queue();
+            assert!(!s.drain_tcp(&mut script, tcp::BATCH));
+            let facts: Vec<_> = rx.try_iter().collect();
+            let phases: Vec<_> = facts.iter().map(|f| f.phase).collect();
+            assert_eq!(phases, [NetPhase::Accept, NetPhase::Closed]);
+            assert!(facts.iter().all(|f| f.traffic.is_none()));
+            assert_eq!(script.tcp_narrowed, calls, "retried until it worked");
+            let status = s.counters.tcp_status();
+            assert!(status.state && status.listen && status.accept);
+            assert_eq!(
+                (status.send_sample, status.recv_sample),
+                (attached, attached)
+            );
+            assert_eq!((status.malformed, status.detach_failed), (0, 0));
+        }
+        drop(ready);
     }
 
     #[test]

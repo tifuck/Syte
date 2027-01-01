@@ -887,7 +887,7 @@ release_store_backup() {
 # known headers even in [updates]. After a possible multi-line string opener
 # there, a later header could be string content; do not trust it to authorize
 # settings.
-default_config=622fe4a6c9f4d27cca6ea4e3817980d165fa66e9d2a04e9e365d60e9bd6213d3
+default_config=0e104ba746092641b85185b99fdd7b5c4cde67ec9b587264e2934a1731f251ea
 [ "$(hash "$config")" = "$default_config" ] || die 'unknown default configuration'
 if ! absent "$root/$config"; then
 	[ "$(stat -c %s "$root/$config")" -le 65536 ] || die 'configuration too large'

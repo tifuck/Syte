@@ -107,14 +107,17 @@ impl Stats {
     }
 
     /// The counters by their `status` names.
-    pub(super) fn counters(&self) -> [(&'static str, u64); 9] {
+    pub(super) fn counters(&self) -> [(&'static str, u64); 8] {
         let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
         [
             ("alerts.first_seen_paths", load(&self.paths)),
             ("alerts.first_seen_learning", load(&self.learning)),
             ("alerts.first_seen_new", load(&self.new)),
-            ("alerts.first_seen_unverified", load(&self.unverified)),
-            ("alerts.first_seen_clock", load(&self.clock)),
+            // Both are execs about which nothing could be said.
+            (
+                "alerts.first_seen_unverified",
+                load(&self.unverified).saturating_add(load(&self.clock)),
+            ),
             ("alerts.first_seen_saturated", load(&self.saturated)),
             ("alerts.first_seen_full", load(&self.full)),
             ("alerts.first_seen_failed", load(&self.failed)),

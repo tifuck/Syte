@@ -26,25 +26,33 @@
 //! consumers in one step. [`NetworkControl::reload`] takes the configuration
 //! of the accepted file, also when nothing in it changed, since a reload is
 //! how the operator replaces indicators. It reads files for up to a second;
-//! never call it from a sensor, the consumer or the control thread. A refused
-//! reload changes nothing. `Network::set_udp_verified` stays with its owner:
+//! never call it from a sensor, the consumer or the control thread. A file
+//! that is valid but whose rules are refused changes nothing, with one
+//! exception: if it opts out of anything, call it then, before the rules are
+//! read. That scope is new, so its indicators are loaded for it; their own
+//! approval, not the refused rules, decides on them. `Network::set_udp_verified` stays with its owner:
 //! consumers notice the new generation themselves.
 //!
 //! # Shutdown
 //!
-//! 1. Stop the producers that are not pipeline sensors.
-//! 2. Shut the pipeline down: the consumer finishes detection first.
+//! 1. Stop the pipeline's sensors, then flush the feed into the worker and
+//!    the worker into both queues (`network::Feed::flush`), while the consumer
+//!    still runs: facts take another way than events and arrive later.
+//! 2. Close the event queue: the consumer finishes detection.
 //! 3. [`AlertService::shutdown`]: retained history uses what the alerts left
 //!    of the reserve.
 //! 4. `network::Worker::shutdown`, last, because it revokes every ticket
 //!    that is still queued. Stopping it earlier is safe and loses only those.
+//!
+//! Steps 1 and 2 end at [`others_deadline`], so the reserve stays with the
+//! `alerts` thread. Step 4 only joins a thread that has nothing left to do.
 //!
 //! # Priority
 //!
 //! The history has its own bounded queues. The `alerts` thread serves them
 //! only when no request is waiting, one batch at a time, never waits for
 //! another writer and gives all its rows up before an alert is refused for
-//! space: reported as lost, counted in `alerts.network_cleared` and logged
+//! space: reported as lost, counted in `alerts.network_store_lost` and logged
 //! once until a record is stored again. Detection takes evidence only while fewer than a quarter of
 //! [`WRITES_MAX`] writes are queued, so process and file alerts, then scans,
 //! keep their room. What is left behind is counted, never waited for.
@@ -132,7 +140,8 @@ struct Stats {
     stored: AtomicU64,
     /// Refused, expired in the queue, or given up for alert space.
     store_lost: AtomicU64,
-    /// Episodes without space beside the alerts, each logged once.
+    /// Episodes without space beside the alerts, each logged once. Not in
+    /// `status`: the records are in `store_lost`.
     cleared: AtomicU64,
     observed: AtomicU64,
     /// Expired or abandoned evidence, and lookups that could not tell.
@@ -212,6 +221,11 @@ impl Link {
         self.stats.detector.store(total, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
+    pub(super) fn cleared(&self) -> u64 {
+        self.stats.cleared.load(Ordering::Relaxed)
+    }
+
     /// The `alerts.network_*` counters; none unless history or detection was
     /// on at startup.
     pub(super) fn counters(&self) -> impl Iterator<Item = (&'static str, u64)> + use<> {
@@ -220,7 +234,6 @@ impl Link {
         let counters = [
             ("alerts.network_stored", load(&s.stored)),
             ("alerts.network_store_lost", load(&s.store_lost)),
-            ("alerts.network_cleared", load(&s.cleared)),
             ("alerts.network_observed", load(&s.observed)),
             (
                 "alerts.network_lost",

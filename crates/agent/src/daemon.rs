@@ -82,7 +82,10 @@
 //! and its feed (`network` module) before the sensors, and the process
 //! sensor attaches its optional socket hooks. `agent.udp_monitor`,
 //! `agent.dns_queries` and `agent.network_accounting` widen it. Without the
-//! first opt-in there is no thread, channel, hook or counter for it.
+//! first opt-in there is no thread, channel, hook or counter for it, and the
+//! history of an earlier run is removed. On shutdown the feed is flushed
+//! after the sensors and before the consumer, and the worker stops last
+//! (`alerts::network` module docs).
 //!
 //! # Namespaces and capabilities
 //!
@@ -100,6 +103,7 @@
 //! it, ADR-0011). It runs unprivileged too (tests, development); it says
 //! so once at warn level, and sensors that need root fail on their own.
 
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -114,11 +118,12 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use syte_common::{BootId, CONFIG_PATH, Config, EventStamper, LogLevel, RuleHealth, StoreConfig};
 use syte_engine::alert::AgentAlert;
-use syte_sensor_linux::exec::NetworkOptions;
+use syte_sensor_linux::exec::{ExecCounters, NetworkOptions};
 use syte_trusted_files::config_file::{self, LoadError, Origin};
 
 use crate::alerts::{
-    AlertPath, AlertService, HEALTH_INTERVAL, LiveRules, LocalActivity, retention,
+    AlertPath, AlertService, HEALTH_INTERVAL, LiveRules, LocalActivity, NetworkControl,
+    NetworkLink, retention,
 };
 use crate::control::manual::Manual;
 use crate::control::observe::Observer;
@@ -129,8 +134,12 @@ use crate::control::tap::{EventTap, Hub};
 use crate::control::{Limits, SUBSCRIBERS_MAX_BYTES, access};
 use crate::identity;
 use crate::logger;
-use crate::network::{Feed, Hooks, Inputs, Network, Sources, Tap};
-use crate::pipeline::{Pipeline, PipelineStats, SHUTDOWN_DEADLINE};
+#[cfg(test)]
+use crate::network::SocketCounters;
+use crate::network::{Feed, Hooks, Inputs, Network, Sources, Tap, log_lists};
+#[cfg(test)]
+use crate::pipeline::CounterSource;
+use crate::pipeline::{Pipeline, PipelineStats, SHUTDOWN_DEADLINE, ShutdownReport};
 use crate::policy::{self, Desk};
 use crate::probe;
 use crate::probe::features::FANOTIFY_CAPABILITY;
@@ -164,6 +173,9 @@ pub const EXIT_UNREADABLE: u8 = 5;
 
 /// The message logged once the agent runs.
 pub const READY: &str = "agent ready";
+
+/// The longest a shutdown waits for socket facts to reach their consumers.
+const FLUSH_MAX: std::time::Duration = std::time::Duration::from_secs(1);
 
 const USAGE: &str = "usage: syte-agent [--config <path>] [--check-config] [--version]";
 
@@ -282,7 +294,7 @@ pub(crate) fn live_consumer(
 }
 
 /// Observe, tap and evaluate in either mode. Only the output changes.
-fn tapped_consumer(
+pub(crate) fn tapped_consumer(
     path: Option<AlertPath>,
     hub: &Arc<Hub>,
     lineage: Lineage,
@@ -300,32 +312,80 @@ fn tapped_consumer(
     (Box::new(consumer), local)
 }
 
-/// The one place the network worker gets its history and detection consumers.
-/// Without them those opt-ins report `store_incomplete` and `no_detector`.
-fn network_hooks() -> Hooks {
-    Hooks::default()
+/// What [`start_network`] started, for the feed.
+pub(crate) struct Started {
+    network: Network,
+    worker: crate::network::Worker,
+    control: Option<NetworkControl>,
+    inputs: Inputs,
 }
 
-/// The network worker and its channels, only with `agent.network_monitor`.
-/// They must exist before the sensor and the consumer that write to them.
-fn start_network(
+impl Started {
+    /// Start the feed over these sources.
+    pub(crate) fn feed(
+        self,
+        exec: Option<Arc<ExecCounters>>,
+        datagrams: Option<Arc<datagrams::Datagrams>>,
+        host: bool,
+        proc_root: PathBuf,
+    ) -> std::io::Result<Feed> {
+        let sources = Sources {
+            exec,
+            datagrams,
+            control: self.control,
+            host,
+            proc_root,
+        };
+        Feed::start(self.network, self.worker, self.inputs, sources)
+    }
+}
+
+/// The network worker, its channels and its consumers on the alert path, only
+/// with `agent.network_monitor`. They must exist before the sensor and the
+/// event consumer that write to them. Call it without the opt-in too: an
+/// earlier run's history has to go. Without a store (`path`) the worker
+/// reports `store_incomplete` and `no_detector`. `prepare` is for tests.
+pub(crate) fn start_network(
     config: &Config,
     boot_id: BootId,
-) -> Option<(Network, crate::network::Worker, Inputs, SocketTap, Tap)> {
+    path: Option<&mut AlertPath>,
+    prepare: impl FnOnce(&mut NetworkLink),
+) -> Option<(Started, SocketTap, Tap)> {
     let agent = config.agent();
+    let (hooks, link) = match path.map(|path| path.connect_network(boot_id, config)) {
+        Some(Ok((hooks, link))) => (hooks, Some(link)),
+        Some(Err(e)) => {
+            log::error!("network history and detection unavailable: {e:?}");
+            (Hooks::default(), None)
+        }
+        None => (Hooks::default(), None),
+    };
     if !agent.network_monitor {
         return None;
     }
-    let (network, worker) = Network::start(boot_id, config, network_hooks())
+    let (network, worker) = Network::start(boot_id, config, hooks)
         .map_err(|e| log::error!("network monitoring unavailable: {e}"))
         .ok()?;
+    let control = link.map(|mut link| {
+        prepare(&mut link);
+        link.connect(network.clone())
+    });
+    if let Some(control) = &control {
+        log_lists(control.reload(config));
+    }
     let (inputs, facts, tap) = Inputs::new();
     let options = NetworkOptions {
         udp: agent.udp_monitor,
         accounting: agent.network_accounting,
         events: true,
     };
-    Some((network, worker, inputs, (options, facts), tap))
+    let started = Started {
+        network,
+        worker,
+        control,
+        inputs,
+    };
+    Some((started, (options, facts), tap))
 }
 
 /// The file sensor with its counters and health path; none in test-hook
@@ -638,10 +698,12 @@ impl Reloader<'_> {
         // An opt-out in a valid file must not wait for, or depend on, the
         // rules that come with it.
         let file = feed.and(loaded.as_ref().ok()).map(|(file, _)| file.clone());
+        let narrowed = Cell::new(false);
         let load_rules = |config: &Config, running: &rules::Rules| {
             if let (Some(feed), Some(file)) = (feed, &file)
-                && feed.restrict(file)
+                && feed.narrow(file)
             {
+                narrowed.set(true);
                 log::info!("network collection narrowed; opting in again needs a restart");
             }
             rules::load(config, Some(running), Path::new(access::PASSWD_FILE))
@@ -661,8 +723,8 @@ impl Reloader<'_> {
         if matches!(outcome, Outcome::Reloaded { .. }) && self.state.rules().has_skipped_local() {
             stats.raise_health(AgentAlert::LocalRulesSkipped);
         }
-        if let (Outcome::Reloaded { .. }, Some(feed)) = (&outcome, feed) {
-            feed.refresh();
+        if let (Outcome::Reloaded { .. }, Some(feed), Some(file)) = (&outcome, feed, &file) {
+            feed.reload(file, narrowed.get());
         }
         let text = match outcome {
             Outcome::Reloaded { .. } => format!("{status}; configuration reloaded"),
@@ -674,6 +736,35 @@ impl Reloader<'_> {
         notifier.ready(&text);
         outcome
     }
+}
+
+/// The end of every shutdown: the alerts thread stores what the consumer and
+/// the network worker queued, then the worker stops. Stopping it revokes
+/// whatever is still queued, so never earlier. Returns whether each ended.
+pub(crate) fn finish(
+    alerts: Option<AlertService>,
+    feed: Option<Feed>,
+    deadline: Instant,
+) -> (bool, bool) {
+    let stored = alerts.is_none_or(|alerts| alerts.shutdown(deadline));
+    (stored, feed.is_none_or(|feed| feed.finish(deadline)))
+}
+
+/// Stop the sensors and the consumer. Socket facts reach detection and
+/// history through the feed, not the queue, so flush it in between, bounded
+/// by [`FLUSH_MAX`]. Returns whether that finished.
+pub(crate) fn drain(
+    pipeline: Pipeline,
+    feed: Option<&mut Feed>,
+    deadline: Instant,
+) -> (ShutdownReport, bool) {
+    let mut flushed = true;
+    let report = pipeline.shutdown_after(deadline, || {
+        if let Some(feed) = feed {
+            flushed = feed.flush(deadline.min(Instant::now() + FLUSH_MAX));
+        }
+    });
+    (report, flushed)
 }
 
 fn run_pipeline(
@@ -720,7 +811,7 @@ fn run_pipeline(
             return EXIT_STARTUP;
         }
     };
-    let (alerts, path) = start_alerts(state_dir, config.store()).unzip();
+    let (alerts, mut path) = start_alerts(state_dir, config.store()).unzip();
     let capacity = config.pipeline().queue_capacity.get();
     let queue_bytes = config.pipeline().queue_bytes.get();
     let failure_tx = wake_tx.clone();
@@ -735,10 +826,8 @@ fn run_pipeline(
         euid == 0,
     );
     let namespaces = &host.namespaces;
-    let (network, sockets, tap) = match start_network(config, boot_id) {
-        Some((network, worker, inputs, sockets, tap)) => {
-            (Some((network, worker, inputs)), Some(sockets), Some(tap))
-        }
+    let (network, sockets, tap) = match start_network(config, boot_id, path.as_mut(), |_| ()) {
+        Some((started, sockets, tap)) => (Some(started), Some(sockets), Some(tap)),
         None => (None, None, None),
     };
     // The sensors of this build (`sensors` module): the process sensor
@@ -795,15 +884,10 @@ fn run_pipeline(
             datagrams::Datagrams::default()
         })
     });
-    let feed = network.and_then(|(network, worker, inputs)| {
-        let sources = Sources {
-            exec: exec.clone(),
-            datagrams: udp.clone(),
-            host: monitor_host,
-            proc_root: proc_root.clone(),
-        };
+    let mut feed = network.and_then(|started| {
         // The dropped channel also stops the sensor's socket hooks.
-        Feed::start(network, worker, inputs, sources)
+        started
+            .feed(exec.clone(), udp.clone(), monitor_host, proc_root.clone())
             .map_err(|e| log::error!("network monitoring unavailable: {e}"))
             .ok()
     });
@@ -832,12 +916,10 @@ fn run_pipeline(
                 socket.remove();
             }
             let deadline = Instant::now() + SHUTDOWN_DEADLINE;
-            if let Some(feed) = feed {
-                feed.shutdown(deadline);
+            if let Some(feed) = &mut feed {
+                feed.flush(deadline);
             }
-            if let Some(alerts) = alerts {
-                alerts.shutdown(deadline);
-            }
+            finish(alerts, feed, deadline);
             return EXIT_STARTUP;
         }
     };
@@ -1135,7 +1217,7 @@ fn run_pipeline(
     let scan_deadline = others.min(Instant::now() + std::time::Duration::from_secs(1));
     let scanner_finished = scanner_thread.is_none_or(|thread| thread.shutdown(scan_deadline));
     // Drain before closing control so subscribers get every event before `end`.
-    let report = pipeline.shutdown(others);
+    let (report, flushed) = drain(pipeline, feed.as_mut(), others);
     if (!report.consumer_finished || report.consumer_failed)
         && let Some(stats) = &alert_stats
     {
@@ -1145,10 +1227,7 @@ fn run_pipeline(
     let manual_finished = manual_thread.is_none_or(|thread| thread.shutdown(others));
     let observer_finished = observer_thread.is_none_or(|thread| thread.shutdown(others));
     let udp_finished = udp_worker.is_none_or(|worker| worker.shutdown(others));
-    // After its sources and readers, before the store its history goes to.
-    let network_finished = feed.is_none_or(|feed| feed.shutdown(others));
-    // Last: the consumer's queued alert writes are stored before it ends.
-    let alerts_finished = alerts.is_none_or(|alerts| alerts.shutdown(deadline));
+    let (alerts_finished, network_finished) = finish(alerts, feed, deadline);
     if let Some(activity) = local {
         activity.report();
     }
@@ -1174,6 +1253,7 @@ fn run_pipeline(
         && observer_finished
         && scanner_finished
         && udp_finished
+        && flushed
         && network_finished
         && alerts_finished
     {
@@ -1182,6 +1262,23 @@ fn run_pipeline(
         log::error!("unclean shutdown");
         EXIT_UNCLEAN
     }
+}
+
+/// The sources that `run_pipeline` can add to the process sensor's, the
+/// lineage's and the alert service's, each with every opt-in on. Keep it
+/// complete: the capacity test of `status` counts them.
+#[cfg(test)]
+pub(crate) fn optional_counters() -> Vec<Arc<dyn CounterSource>> {
+    let (_, files, _) = file::FileSensor::new(true).unwrap();
+    let (_, homes, _) = homes::sensor(true, true);
+    vec![
+        files,
+        homes,
+        Arc::new(datagrams::Datagrams::with_dns_answers()),
+        Arc::new(SocketCounters(Arc::default())),
+        #[cfg(feature = "preexec-lab")]
+        preexec::idle_counters(),
+    ]
 }
 
 #[cfg(test)]
@@ -1438,18 +1535,20 @@ mod tests {
     fn socket_monitoring_starts_nothing_without_its_own_opt_in() {
         let boot = BootId::from_bytes([1; 16]);
         for text in ["", "agent.udp_monitor = true\nagent.dns_queries = true"] {
-            assert!(start_network(&Config::from_toml_str(text).unwrap(), boot).is_none());
+            let config = Config::from_toml_str(text).unwrap();
+            assert!(start_network(&config, boot, None, |_| ()).is_none());
         }
         for (udp, accounting) in [(false, false), (true, false), (false, true)] {
             let text = format!(
                 "[agent]\nnetwork_monitor = true\nudp_monitor = {udp}\nnetwork_accounting = {accounting}"
             );
             let config = Config::from_toml_str(&text).unwrap();
-            let (.., worker, _inputs, (options, _facts), _tap) =
-                start_network(&config, boot).unwrap();
+            let (started, (options, _facts), _tap) =
+                start_network(&config, boot, None, |_| ()).unwrap();
             assert_eq!((options.udp, options.accounting), (udp, accounting));
             assert!(options.events);
-            assert!(worker.shutdown(Instant::now() + crate::test_support::WAIT));
+            let deadline = Instant::now() + crate::test_support::WAIT;
+            assert!(started.worker.shutdown(deadline));
         }
     }
 
@@ -1462,7 +1561,7 @@ mod tests {
         use syte_common::{HostId, Sha256};
 
         use crate::stage::CountingConsumer;
-        use crate::test_support::{TempDir, WAIT};
+        use crate::test_support::{TempDir, WAIT, wait_until};
 
         let tmp = TempDir::new("daemon-narrow");
         let put = |name: &str, text: &str| {
@@ -1497,15 +1596,17 @@ mod tests {
             let mode = fs::Permissions::from_mode(0o700);
             fs::set_permissions(tmp.path().join(dir), mode).unwrap();
         }
-        let write = |agent: &str| {
+        let write = |agent: &str, store: &str| {
             let rules = format!(
-                "[agent]\n{agent}\n[rules]\npackaged_dir = {:?}\nlocal_dir = {:?}\n",
+                "[agent]\n{agent}\n[rules]\npackaged_dir = {:?}\nlocal_dir = {:?}\n{store}",
                 tmp.path().join("pack"),
                 tmp.path().join("local")
             );
             put("agent.toml", &rules);
         };
-        write("network_monitor = true\nudp_monitor = true");
+        let all = "network_monitor = true\nudp_monitor = true\nnetwork_detection = true";
+        let kept = "[store]\nnetwork_history_ms = 60000\n";
+        write(all, kept);
         let options = Options {
             config: tmp.path().join("agent.toml"),
             explicit_config: true,
@@ -1516,15 +1617,15 @@ mod tests {
         let rules = rules::load(&config, None, Path::new(access::PASSWD_FILE)).unwrap();
         assert!(rules.pack().is_some());
         let boot = BootId::from_bytes([1; 16]);
-        let (network, worker, inputs, _sockets, _tap) = start_network(&config, boot).unwrap();
-        let sources = Sources {
-            exec: Some(Arc::default()),
-            datagrams: None,
-            host: true,
-            proc_root: "/proc".into(),
-        };
-        let exec = sources.exec.clone().unwrap();
-        let feed = Feed::start(network.clone(), worker, inputs, sources).unwrap();
+        let wanted = syte_common::NetworkCoverage::from(&config);
+        let kept_dir = tmp.path().join("state");
+        let (service, mut path) = AlertService::start(&kept_dir, crate::alerts::KEEP_ALL).unwrap();
+        let (started, _sockets, _tap) =
+            start_network(&config, boot, Some(&mut path), |_| ()).unwrap();
+        let network = started.network.clone();
+        let exec = Arc::<ExecCounters>::default();
+        let sensor = Some(Arc::clone(&exec));
+        let mut feed = started.feed(sensor, None, true, "/proc".into()).unwrap();
         let state = Arc::new(ConfigState::new(config, origin, rules));
         let reloader = Reloader {
             options: &options,
@@ -1546,28 +1647,73 @@ mod tests {
         };
         let udp = || network.page(Default::default()).unwrap().coverage.udp;
         assert!(udp());
+        let (at, wall) = crate::alerts::health_clock();
+        assert!(network.try_send(syte_common::NetworkFact {
+            at,
+            wall,
+            phase: syte_common::NetPhase::Attempt,
+            socket: None,
+            connection: syte_common::Connection {
+                protocol: syte_common::Protocol::Tcp,
+                direction: Some(syte_common::Direction::Outbound),
+                local: None,
+                remote: Some("192.0.2.4:443".parse().unwrap()),
+            },
+            peer_source: None,
+            process: None,
+            actor: syte_common::NetActor::Unknown,
+            cgroup: None,
+            ifindex: None,
+            started: None,
+            errno: None,
+            traffic: None,
+        }));
+        wait_until("the record is stored", || {
+            let counters = service.stats().counters();
+            counters
+                .iter()
+                .any(|c| c.name.as_str() == "alerts.network_stored" && c.value == 1)
+        });
 
         // Nothing narrows on a file the agent does not accept as valid.
-        write("udp_monitor = maybe");
+        write("udp_monitor = maybe", kept);
         assert!(matches!(reload(), Outcome::Refused(_)));
         assert!(udp() && !exec.udp().revoked);
 
-        write("network_monitor = true");
+        write("network_monitor = true", "");
         put("pack/pack.manifest", "#pack-manifest 1\n");
         assert!(matches!(reload(), Outcome::Refused(_)));
         assert!(state.current().agent().udp_monitor);
         assert!(!udp() && exec.udp().revoked);
+        // Both consumers on the alert path follow in the same step.
+        let coverage = network.page(Default::default()).unwrap().coverage;
+        assert!(!coverage.detection && coverage.history_ms == 0);
+        let rows = || {
+            syte_store::Store::open(&kept_dir)
+                .unwrap()
+                .list_network(
+                    &Default::default(),
+                    &wanted,
+                    crate::alerts::health_clock().1,
+                )
+                .unwrap()
+                .records
+        };
+        wait_until("the history is removed", || rows().items().is_empty());
 
         put("pack/pack.manifest", &manifest);
-        write("network_monitor = true\nudp_monitor = true");
+        write(all, kept);
         assert!(matches!(reload(), Outcome::Reloaded { .. }));
         assert!(!udp(), "opting in again needs a restart");
-        write("");
+        write("", "");
         assert!(matches!(reload(), Outcome::Reloaded { .. }));
         assert!(exec.tcp_status().revoked);
         assert!(!network.page(Default::default()).unwrap().coverage.enabled);
-        assert!(feed.shutdown(Instant::now() + WAIT));
-        assert!(pipeline.shutdown(Instant::now() + WAIT).is_clean());
+        let (report, flushed) = drain(pipeline, Some(&mut feed), Instant::now() + WAIT);
+        assert!(report.is_clean() && flushed);
+        drop(path);
+        assert!(service.shutdown(Instant::now() + WAIT));
+        assert!(feed.finish(Instant::now() + WAIT));
     }
 
     fn parse(args: &[&str]) -> Result<Options, String> {

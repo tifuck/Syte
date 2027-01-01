@@ -46,6 +46,11 @@ struct Attached {
     thread: JoinHandle<()>,
 }
 
+#[cfg(test)]
+pub(super) fn idle_counters() -> Arc<dyn CounterSource> {
+    Arc::<Stats>::default()
+}
+
 impl Controller {
     pub(super) fn new(alerts: Option<AlertClient>, output: ScanAlerts, host_ok: bool) -> Self {
         Self {

@@ -446,11 +446,15 @@ impl CounterSource for ProcessCounters {
             ("tcp.lost", lost),
             ("tcp.invalid", invalid),
             ("records.unknown_kind", life.unknown_kind),
-            ("fork.missing_creator", life.missing_creator),
-            ("fork.parent_differs", life.parent_differs),
             ("exit.last_thread_unknown", life.last_thread_unknown),
-            ("exit.duplicate", life.duplicate),
-            ("exit.status_unknown", life.status_unknown),
+            // Records kept with one fact unknown or in doubt.
+            (
+                "records.partial",
+                life.missing_creator
+                    .saturating_add(life.parent_differs)
+                    .saturating_add(life.duplicate)
+                    .saturating_add(life.status_unknown),
+            ),
             ("count_read_failed", life.count_read_failed),
         ] {
             push(out, name, value);
@@ -695,7 +699,7 @@ mod tests {
         );
         let counters = names(registered.counters[0].as_ref());
         assert_eq!(registered.exec.as_ref().unwrap().flow_counts(), [0; 7]);
-        assert_eq!(counters.len(), 55);
+        assert_eq!(counters.len(), 52);
         for gauge in [
             "attached",
             "fork.attached",
@@ -740,7 +744,7 @@ mod tests {
         let kinds = with.sensors[0].kinds();
         let connects = kinds.iter().filter(|k| **k == EventKind::NetConnect);
         assert_eq!(connects.count(), 1);
-        assert_eq!(names(with.counters[0].as_ref()).len(), 55);
+        assert_eq!(names(with.counters[0].as_ref()).len(), 52);
         drop(with);
         // The sensor held the only sender.
         assert!(matches!(
@@ -771,7 +775,7 @@ mod tests {
             assert_eq!(registered.counters.len(), 1);
             let counters = names(registered.counters[0].as_ref());
             assert!(registered.exec.is_none());
-            assert_eq!(counters.len(), 55, "{namespaces:?}");
+            assert_eq!(counters.len(), 52, "{namespaces:?}");
             assert_eq!(counters[0], ("sensor.process.built_in".to_owned(), 1));
             assert_eq!(counters[1], ("sensor.process.attached".to_owned(), 0));
             assert!(counters[1..].iter().all(|(_, v)| *v == 0), "{counters:?}");
