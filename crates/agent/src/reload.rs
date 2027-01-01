@@ -67,8 +67,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use syte_common::{
-    Change, CheckTimes, Config, Counter, Coverage, Ident, KeyReload, MonitorSettings, RELOAD,
-    Reload, RuleHealth,
+    Change, CheckTimes, Config, Counter, Coverage, Ident, KeyReload, MonitorSettings,
+    NetworkCoverage, RELOAD, Reload, RuleHealth,
 };
 use syte_engine::alert::AgentAlert;
 use syte_trusted_files::config_file::{LoadError, Origin};
@@ -93,6 +93,7 @@ struct Running {
     config: Arc<Config>,
     origin: Origin,
     requested: MonitorSettings,
+    requested_network: NetworkCoverage,
     rules: Arc<Rules>,
     rule_health: RuleHealth,
     reloads: u64,
@@ -128,6 +129,7 @@ impl ConfigState {
         let state = Self {
             running: Mutex::new(Running {
                 requested: monitors(&config),
+                requested_network: NetworkCoverage::from(&config),
                 config: Arc::new(config),
                 origin,
                 rules: Arc::new(rules),
@@ -192,6 +194,13 @@ impl ConfigState {
     /// reload.
     pub fn current(&self) -> Arc<Config> {
         Arc::clone(&self.lock().config)
+    }
+
+    /// Only an off-at-startup run can serve a policy-only network page.
+    /// Never mistake a failed worker for an opt-out in a later file.
+    pub(crate) fn network_without_worker(&self) -> Option<NetworkCoverage> {
+        let running = self.lock();
+        (!running.config.agent().network_monitor).then(|| running.requested_network.clone())
     }
 
     /// One immutable snapshot of behavior rules, [`Rules::ioc`] and
@@ -259,7 +268,7 @@ impl ConfigState {
     }
 
     /// Take a single publication, then build every list outside the lock
-    /// shared with the event consumer. Keep only four requested booleans.
+    /// shared with the event consumer. Keep only the requested monitor settings.
     pub(crate) fn status_with_successes(&self) -> (Vec<Counter>, RuleHealth, Coverage, CheckTimes) {
         let snapshot = self.lock().clone();
         let coverage = Coverage {
@@ -431,6 +440,7 @@ pub fn reload(
         rules.home_diagnostics().record(&mut running.rule_health);
         running.config = config;
         running.requested = requested;
+        running.requested_network = NetworkCoverage::from(&file);
         running.origin = origin;
         running.rules = rules;
         running.reloads = running.reloads.saturating_add(1);
