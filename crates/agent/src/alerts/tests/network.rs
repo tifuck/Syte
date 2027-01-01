@@ -1641,6 +1641,44 @@ fn new_peers_are_counted_and_never_alert() {
 }
 
 #[test]
+fn shared_tcp_close_after_connector_exit_keeps_detection_live() {
+    let mut rig = Rig::new("network-shared-close", DETECT, "", no_lists);
+    let mut start = fact(1, "127.0.0.1:443");
+    start.connection.local = Some("127.0.0.1:40000".parse().unwrap());
+    start.started = Some(start.at);
+    rig.event(connected(&start));
+    let (ts_mono_ns, ts_wall) = health_clock();
+    rig.event(SensorEvent {
+        ts_mono_ns,
+        ts_wall,
+        proc: start.process.map(ProcessRef::new),
+        payload: EventPayload::ProcessExit(syte_common::Exit::default()),
+    });
+    let (at, wall) = health_clock();
+    let close = NetworkFact {
+        at,
+        wall,
+        phase: NetPhase::Closed,
+        actor: NetActor::Originator,
+        ..start.clone()
+    };
+    assert!(rig.net.try_send(start));
+    assert!(rig.net.try_send(close));
+    rig.observe(2);
+    let page = rig.net.page(NetworkParams::default()).unwrap();
+    let detector = page
+        .coverage
+        .checks
+        .items()
+        .iter()
+        .find(|c| c.name.as_str() == "network_detection")
+        .unwrap();
+    assert_eq!(detector.reason.as_str(), "detector_poll");
+    assert_eq!(rig.counter("alerts.network_lost"), 0);
+    assert!(rig.finish().is_empty());
+}
+
+#[test]
 fn losing_the_detector_withdraws_activity_even_with_the_sender_alive() {
     let mut rig = Rig::new("network-disconnected", DETECT, "", no_lists);
     assert!(rig.net.try_send(fact(1, LISTED)));
