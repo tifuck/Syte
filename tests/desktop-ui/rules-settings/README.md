@@ -19,13 +19,13 @@ sh "$out/tests/desktop-ui/assemble.sh" --fixture > "$out/rules.html"
 Open `rules.html` locally. Capture both routes at 1280×800, 900×600 and 450 CSS
 pixels wide. Append `?case=NAME` to exercise the following cases:
 
-- Default: expand Pack & counters; check missing status counters, exact generation,
+- Default: expand Rule sources; check missing status counters, exact generation,
   matching override, policy `protect` but effective `audit`, and disabled and
   deprecated rules. Use Next/Previous. Search `TEST-65` before and after Load more;
   only the second read returns this local rule. Check title, source and technique
   searches, combined filters, no matches and Clear filters. From search use Down,
   Up, Home, End, Enter to inspect and Escape to return. Check Ctrl K separately.
-- Settings: check Auto, then change sort and the row limit. Open View rules.
+- Settings: expand **Rule list**, check Auto, then change sort and the row limit. Open View rules.
   Check order, limit and fit; fewer records fit in short windows.
   Preferences survive refresh and navigation, not reopening the document.
 - `rules-empty`, `rules-long`, `rules-off`: pack refused and skipped entries;
@@ -75,7 +75,7 @@ rules remain in audit. No response controls should appear.
 
 Open Rules in a fresh `rules.html?case=NAME` for each case below. Once the
 rows appear, run `window.checkRuleIpQuality()` in the console. It opens
-**Pack & counters** and returns `true` or throws. Verify all text fits by
+**Rule sources** and returns `true` or throws. Verify all text fits by
 scrolling the dialog at 450×300. Each case has 42 IP indicators and four
 local IOC skips across all types, independent of the loaded IP list count.
 
@@ -129,7 +129,7 @@ Compare `rules-invalid` alone: its invalid offset must not invalidate Settings.
 
 ## Late page focus checks (planned)
 
-At 1280×800, use `rules-focus`, Settings → Title, 8 per page → View rules. The first 64
+At 1280×800, use `rules-focus`, Settings → Rule list → Title, 8 per page → View rules. The first 64
 rules share a title. Load more waits for **F8**; `TEST-65` then sorts first.
 Release within 15 seconds to avoid the reader timeout. Reopen Rules for each
 row. Start Load more by keyboard. While **Loading…**,

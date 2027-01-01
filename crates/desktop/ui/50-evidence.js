@@ -27,7 +27,9 @@ const networkEvidence = (() => {
   const status = c => c.paused ? 'Paused' : c.enabled ? 'Monitoring enabled' : 'Monitoring off';
   const detail = (label, ...children) => {
     const box = el('details', 'shell-details');
-    box.append(el('summary', '', label), ...children);
+    const summary = el('summary');
+    summary.append(label);
+    box.append(summary, ...children);
     return box;
   };
 
@@ -163,9 +165,19 @@ const networkEvidence = (() => {
     const { fact: f, event, boot_id } = row;
     const c = f.connection;
     const name = imageName(f.process, row.executable, boot_id);
-    const actor = f.process ? `${f.actor} ${key(f.process)}${name ? ` · ${name}` : ''}` : 'unknown process';
-    const record = detail(`${stamp(f.wall)} · ${c.protocol.toUpperCase()} ${phases[f.phase]} · ${c.remote ?? (c.direction ? 'Unknown peer' : c.local ?? 'Unknown endpoint')}${f.peer_source === 'connected_socket' ? origin(c, f.peer_source) : ''} · ${actor}`,
-      el('p', 'mono', `${transport(c)} · ${endpoints(c, f.peer_source)}`),
+    const actor = f.process ? `${f.actor} ${key(f.process)}` : 'unknown process';
+    const endpoint = c.remote ?? (c.direction ? 'Unknown peer' : c.local ?? 'Unknown endpoint');
+    const hint = f.peer_source === 'connected_socket' ? origin(c, f.peer_source) : '';
+    const label = el('span', 'net-event');
+    const phase = `${c.protocol.toUpperCase()} ${phases[f.phase]}`;
+    if (name) label.append(el('strong', '', name), el('span', '', f.actor === 'originator' ? ' (original caller) · ' : ' · '));
+    const action = c.protocol === 'tcp' ? {
+      listen: 'Listening for connections', accept: 'Accepted a connection', attempt: 'Connection attempted',
+      established: 'Connection established', failed: 'Connection failed', closed: 'Socket closed', transfer: 'Traffic measured'
+    }[f.phase] : phase;
+    label.append(el('span', '', `${action} · ${endpoint}${hint}`), el('small', '', stamp(f.wall)));
+    const record = detail(label,
+      el('p', '', `${phase} · ${actor} · ${transport(c)} · ${endpoints(c, f.peer_source)}`),
       el('p', '', `Image ID ${row.executable ?? 'unknown'} · Cgroup ${f.cgroup ?? 'unknown'} · Interface index ${f.ifindex ?? 'unknown'}`),
       el('p', '', `Socket namespace ${f.socket?.netns ?? 'unknown'} · Lifetime ${f.socket?.lifetime ?? 'unknown'} · Errno ${f.errno ?? 'not reported'}`),
       el('p', 'mono', `Run ${boot_id} · Record ${row.seq} · Boot time ${f.at} ns`));
@@ -187,11 +199,15 @@ const networkEvidence = (() => {
   function dnsRow(d, { key, elapsed, page, link }) {
     const type = d.qtype === 1 ? 'A' : d.qtype === 28 ? 'AAAA' : `Type ${d.qtype}`;
     const box = el('article', 'net-name');
-    box.append(el('strong', 'mono', `${d.answer ? 'Matched answer' : 'Question'} · ${type} ${d.question}`),
+    const heading = el('header', 'net-line');
+    heading.append(el('strong', '', d.question));
+    if (d.requester) heading.append(link('View requester', 'processes', { ...d.requester, boot_id: page.boot_id }));
+    const info = detail('Lookup details', el('p', '', `${d.answer ? 'Matched answer' : 'Question'} · ${type} ${d.question}`),
       el('p', '', `${endpoints(d)} · Namespace ${d.netns ?? 'unknown'}`),
-      el('p', '', `Requester ${d.requester ? key(d.requester) : 'unknown'} · ${elapsed(BigInt(page.at) - BigInt(d.at))} before snapshot`));
-    if (d.answer) box.append(el('p', 'mono', `${d.answer} · TTL ${d.ttl_s} s · Link expires ${d.expires} ns after boot`));
-    if (d.requester) box.append(link('View requester', 'processes', { ...d.requester, boot_id: page.boot_id }));
+      el('p', '', `Requester ${d.requester ? key(d.requester) : 'unknown'}`));
+    if (d.answer) info.append(el('p', 'mono', `${d.answer} · TTL ${d.ttl_s} s · Link expires ${d.expires} ns after boot`));
+    const result = d.answer ? `Matched answer: ${d.answer}` : 'DNS lookup requested';
+    box.append(heading, el('p', '', `${result} · ${elapsed(BigInt(page.at) - BigInt(d.at))} before snapshot`), info);
     return box;
   }
 
@@ -200,12 +216,16 @@ const networkEvidence = (() => {
     const box = el('article', 'net-name');
     const name = imageName(a.process, a.executable);
     const periodic = a.kind === 'periodic';
-    box.append(el('strong', 'mono', `${periodic ? 'Similar intervals' : 'First seen'} · ${a.protocol.toUpperCase()} ${a.peer}${origin({ protocol: a.protocol, direction: 'outbound', remote: a.peer }, a.peer_source)}`),
-      el('p', '', `Process ${key(a.process)} · Image ${a.executable ?? 'unknown'}${name ? ` · ${name}` : ''} · Namespace ${a.netns}`),
-      el('p', '', `${stamp(a.wall)} · ${elapsed(BigInt(page.at) - BigInt(a.at))} before snapshot` + (periodic ?
+    const heading = el('header', 'net-line');
+    heading.append(el('strong', '', name || 'Unnamed application'), link('View process', 'processes', { ...a.process, boot_id: page.boot_id }));
+    const hint = origin({ protocol: a.protocol, direction: 'outbound', remote: a.peer }, a.peer_source);
+    box.append(heading, el('p', '', `${periodic ? 'Similar intervals' : 'First seen'} · ${a.protocol.toUpperCase()} ${a.peer}${hint}`),
+      el('p', 'muted', stamp(a.wall) + (periodic ?
         ` · About every ${elapsed(BigInt(a.interval_ns))} · ${a.samples} operations in ${elapsed(BigInt(a.at) - BigInt(a.started))}` : '')));
     if (more) box.append(el('p', 'muted', more));
-    box.append(link('View process', 'processes', { ...a.process, boot_id: page.boot_id }));
+    box.append(detail('Activity details',
+      el('p', 'mono', `Process ${key(a.process)} · Image ${a.executable ?? 'unknown'} · Namespace ${a.netns}`),
+      el('p', '', `${elapsed(BigInt(page.at) - BigInt(a.at))} before snapshot`)));
     return box;
   }
 
@@ -238,18 +258,17 @@ const networkEvidence = (() => {
     const { process, executable, traffic } = rows[0];
     const names = new Set(rows.map(b => imageName(b.process, b.executable)));
     const name = names.size === 1 && names.values().next().value;
-    heading.append(el('h3', '', name ? `${name} · ${label}` : label), el('span', 'muted', source(traffic)));
+    heading.append(name ? Desktop.tile(name) : Desktop.glyph('processes'), el('h3', '', name || (process ? 'Unnamed application' : 'Unattributed')), el('small', '', source(traffic)));
     if (process) {
       const history = button('Filter history', () => inspect(history, executable ?? key(process)), 'shell-link');
       heading.append(history);
     }
-    card.append(heading);
+    card.append(heading, el('p', '', `Sent ${total('sent')} · Received ${total('received')}`));
+    const list = detail(`Intervals and peers (${rows.length})`, graph, el('small', 'mono', label));
     if (executable) {
       const keys = [...new Set(rows.map(b => key(b.process)))];
-      card.append(el('small', 'mono', `PID ${keys.slice(0, 3).join(', ')}${keys.length > 3 ? ` and ${keys.length - 3} more` : ''}`));
+      list.append(el('small', 'mono', `PID ${keys.join(', ')}`));
     }
-    card.append(el('p', '', `Sent ${total('sent')} · Received ${total('received')}`));
-    const list = detail(`Intervals and peers (${rows.length}) · Exact counts`);
     for (const [i, group] of groups.entries()) {
       const { start, end } = group[0];
       const age = elapsed(BigInt(page.at) - BigInt(end));
@@ -276,7 +295,7 @@ const networkEvidence = (() => {
         list.append(peer);
       }
     }
-    card.append(graph, list);
+    card.append(list);
     return card;
   }
 
@@ -297,35 +316,36 @@ const networkEvidence = (() => {
       box.append(el('p', 'muted', reason ?? 'No matching groups. Filter by application or protocol, not peer.'));
       return box;
     }
-    title.textContent += ` · ${rows.length} of ${totals.length} groups`;
     const at = BigInt(page.at), since = BigInt(rows[0].since);
-    box.append(el('p', 'muted', `Across peers since ${since} ns after boot (${elapsed(at - since)} before snapshot). Measured bytes only, not wire totals. ` +
-      'The traffic window does not apply. Do not add sources, intervals or pages. Check coverage and gaps.'));
+    box.append(el('p', 'muted', `Measured over ${elapsed(at - since)} across remote addresses. The time filter applies only to recent traffic.`));
     const more = rows.length > 3 && detail(`Show ${rows.length - 3} more groups`);
     for (const [i, t] of rows.entries()) {
-      const row = el('article', 'net-total');
-      const caller = el('div');
+      const label = el('span', 'net-volume');
+      const caller = el('span');
       const name = imageName(t.process, t.executable);
-      caller.append(el('strong', '', t.process ? `${name ? `${name} · ` : ''}PID ${key(t.process)}` : 'Unassigned · No verified caller'),
-        el('p', '', `${t.protocol.toUpperCase()} · ${source(t)} · Namespace ${t.netns}`));
+      caller.append(el('strong', '', t.process ? name || 'Unnamed application' : 'Unassigned'),
+        el('small', '', `${t.protocol.toUpperCase()} · ${source(t)}${t.incomplete ? ' · Incomplete' : ''}`));
+      label.append(caller);
+      const row = detail(label);
+      row.classList.add('net-total');
+      if (t.incomplete) row.append(el('p', '', 'Some earlier counts may be missing because a storage or counting limit was reached.'));
+      const last = BigInt(t.last);
+      row.append(el('p', '', t.process ? `${name ? `${name} · ` : ''}PID ${key(t.process)} · Image ID ${t.executable ?? 'unknown'}` : 'No verified caller'),
+        el('p', '', `Namespace ${t.netns} · Last included ${last} ns after boot · ${elapsed(at - last)} before snapshot`));
+      for (const [field, direction] of [['sent', 'Sent'], ['received', 'Received']]) {
+        const bytes = t[field];
+        label.append(el('span', `net-${field}`, `${direction} ${byteSize(bytes)}`));
+        if (bytes !== undefined) row.append(el('p', 'mono', `${direction} ${BigInt(bytes)} bytes`));
+      }
       if (t.process) {
         const history = button('History for caller', () => inspect(history, key(t.process)), 'shell-link');
-        caller.append(el('p', '', `Image ID ${t.executable ?? 'unknown'}`), history);
-      }
-      const last = BigInt(t.last);
-      caller.append(el('small', '', `Last included ${last} ns after boot · ${elapsed(at - last)} before snapshot`));
-      if (t.incomplete) caller.append(el('p', 'shell-warning', 'Incomplete · Possible eviction or saturation.'));
-      row.append(caller);
-      for (const [field, label] of [['sent', 'Sent'], ['received', 'Received']]) {
-        const lane = el('div', `net-${field}`);
-        const bytes = t[field];
-        lane.append(el('strong', '', `${label} ${byteSize(bytes)}`));
-        if (bytes !== undefined) lane.append(el('small', 'mono', `${BigInt(bytes)} bytes`));
-        row.append(lane);
+        row.append(history);
       }
       (i < 3 ? box : more).append(row);
     }
     if (more) box.append(more);
+    box.append(detail('How totals are counted', el('p', '', `${rows.length} of ${totals.length} groups. Across peers since ${since} ns after boot. ` +
+      'Measured bytes only, not wire totals. Do not add sources, intervals or pages. Check coverage and gaps.')));
     return box;
   }
 
@@ -334,7 +354,7 @@ const networkEvidence = (() => {
     const panel = el('section', 'shell-page net-evidence');
     const top = el('header', 'net-line');
     const heading = el('h2', '', 'Traffic & history');
-    const state = el('p', 'muted');
+    const state = el('p', 'muted net-state');
     state.setAttribute('role', 'status');
     const follow = button('Follow traffic', () => {
       following = !following;
@@ -343,16 +363,28 @@ const networkEvidence = (() => {
       else draw();
     });
     const reload = button('Newest', () => load());
-    top.append(heading, follow, reload);
-    const report = el('div');
-    const controls = el('div', 'net-line');
-    const filters = el('div', 'net-line');
+    top.append(heading, state, follow, reload);
+    const report = el('div', 'net-report');
+    const controls = el('div', 'net-line net-tabs');
+    controls.setAttribute('role', 'group');
+    controls.setAttribute('aria-label', 'Network views');
+    const filters = el('div', 'net-line net-filters');
+    const options = el('div', 'net-line');
+    options.id = 'traffic-options';
+    options.hidden = true;
+    const refine = button('Filters', () => {
+      options.hidden = !options.hidden;
+      refine.setAttribute('aria-expanded', String(!options.hidden));
+    });
+    refine.setAttribute('aria-expanded', 'false');
+    refine.setAttribute('aria-controls', options.id);
+    filters.append(refine, options);
     const results = el('div', 'panel net-results');
     const paging = el('div', 'net-line');
     const older = button('Older records', () => load(true));
     const seek = button('Find older matches', () => load(true, true));
     paging.append(older, seek);
-    panel.append(top, state, report, controls, filters, results, paging);
+    panel.append(top, controls, report, filters, results, paging);
     root.append(panel);
     let page, started, tick, timer, expiry, onOlder = false, following = false, busy = false, stopped = false;
     let tab = 'Applications', names = new Map(), ageLimit, scanned = 0, expired = 0;
@@ -371,7 +403,7 @@ const networkEvidence = (() => {
       s.setAttribute('aria-label', label);
       for (const [value, name] of choices) s.append(new Option(name, value));
       s.addEventListener('change', draw);
-      filters.append(s);
+      options.append(s);
       return s;
     }
     const protocol = select('Protocol', [['', 'All protocols'], ['tcp', 'TCP'], ['udp', 'UDP']]);
@@ -381,9 +413,8 @@ const networkEvidence = (() => {
     const search = el('input');
     search.type = 'search';
     search.maxLength = 100;
-    search.setAttribute('aria-label', 'Filter by application name, image ID, PID, PID@start or peer');
     search.addEventListener('input', draw);
-    filters.append(search);
+    filters.prepend(search);
 
     function updateFollow() {
       clearTimeout(timer);
@@ -518,12 +549,17 @@ const networkEvidence = (() => {
       direction.hidden = dns || activity;
       kind.hidden = !activity;
       span.hidden = !app;
+      refine.hidden = dns;
+      const active = [protocol, direction, kind, span].filter(s => !s.hidden && s.selectedIndex > 0).length;
+      refine.textContent = active ? `Filters (${active})` : 'Filters';
       paging.hidden = tab !== 'History' || !page.next_before;
       seek.hidden = !search.value.trim() && !protocol.value && !direction.value;
-      search.placeholder = dns ? 'Requester PID or resolver' : 'Application, image ID, PID or peer';
+      search.placeholder = dns ? 'Requester PID or resolver' : 'App or address';
+      search.setAttribute('aria-label', dns ? 'Filter by requester PID or resolver' : 'Filter by application name, image ID, PID, PID@start or peer');
       const view = { ...helpers, page, ctx, link, inspect, imageName, usable, verify, fail };
       const body = [], charts = [];
-      let note, none = 'No matching evidence in this window. Check filters and coverage.';
+      let note, none, totals;
+      let message = '';
       if (app) {
         const groups = new Map();
         const since = span.value === '0' ? 0n : at - BigInt(span.value) * second;
@@ -537,13 +573,17 @@ const networkEvidence = (() => {
         for (const group of groups.values()) body.push(application(group.rows, group.label, view));
         if (c.accounting) {
           const current = expiring === true && results.querySelector('.net-totals');
-          charts.push(current || runningTotals(view, match, direction.value, protocol.value), el('h3', '', 'Window rates'));
+          totals = current || runningTotals(view, match, direction.value, protocol.value);
+          charts.push(el('h3', '', 'Recent traffic'));
         }
-        none = 'No matching evidence in the rate window. Check filters and coverage.';
+        none = c.accounting ? 'No matching evidence in this time range. Check the filters or choose Newest to refresh.' :
+          'Traffic measurement is off. An administrator can enable it.';
         note = c.accounting ? 'Window subtotals only, not wire totals. Up to 64 intervals ending in the last 60 s. Rates use whole reported intervals only. Bars share a scale within each group. Direction is the connection or operation direction.' :
           'Accounting off. An administrator can enable agent.network_accounting.';
       } else if (dns) {
         for (const d of page.dns) if (match(d, d.requester)) body.push(dnsRow(d, view));
+        if (c.dns) charts.push(el('p', 'muted', 'DNS lookups show names requested, not websites visited.'));
+        none = c.dns ? 'No matching lookups in this snapshot. Check the filter or choose Newest to refresh.' : 'DNS collection is off. An administrator can enable it.';
         note = c.dns ? 'Transient questions and matched answers, not visits. A resolver may represent many clients. Encrypted DNS names are not visible.' :
           'DNS off. Requires separate UDP and DNS opt-ins.';
       } else if (activity) {
@@ -558,7 +598,9 @@ const networkEvidence = (() => {
         }
         note = 'Informational patterns, not alerts or threat verdicts. First seen means first by this process, in this namespace, while the detector remembers it: ' +
           'since the agent started, up to 30 minutes. Not the first contact ever on this host. Polling and keepalives also produce similar intervals.';
-        none = !c.detection ? 'Audit detection off. An administrator can enable agent.network_detection.' :
+        if (!c.detection) note += ' Audit detection off. An administrator can enable agent.network_detection.';
+        if (body.length) charts.push(el('p', 'muted', 'These patterns are for reference, not alerts. First seen covers up to 30 minutes for each process.'));
+        none = !c.detection ? 'Activity tracking is off. An administrator can enable it to show new and repeating contacts.' :
           !page.activity ? 'Activity unavailable. This agent does not report it.' :
           page.activity.length ? 'No matching activity. Check filters.' : 'Nothing seen yet in the detector memory. Check coverage and gaps.';
       } else {
@@ -574,27 +616,28 @@ const networkEvidence = (() => {
           }
           body.push(node);
         }
-        if (rows.length) charts.push(historyPlot(rows));
+        if (rows.length) charts.push(detail('Activity over time', historyPlot(rows)));
         note = `${onOlder ? 'Older page' : 'Newest page'} by admission. Attempts do not establish success. An originator is not a current owner. A UDP bind is neither a listener nor inbound traffic. Missing outcomes are unknown.`;
         note += ' Retention is an upper bound. TCP transfer samples are transient. Repeated UDP operations may be sampled. History is not a complete packet ledger.';
-        if (scanned) note += ` Checked ${scanned} older pages. Showing the last page only.`;
-        if (expired) note += ` ${expired} expired since this read.`;
+        if (onOlder) message = 'Older records. ';
+        if (scanned) message = `Checked ${scanned} older pages. Showing the last page only. `;
+        if (expired) message += `${expired} expired since this read.`;
         if (!seek.hidden) note += ' Exact image IDs and PID@start match this run only. Find older matches checks up to four more pages.';
         none = 'No matching records on this page. Check filters, retention and gaps.';
       }
-      if (!dns && unavailable) note += ' Image labels unavailable on this CLI.';
+      if (!dns && unavailable) message += ' Image labels unavailable on this CLI.';
       const focused = document.activeElement;
       const inside = results.contains(focused);
-      const explanation = el('p', 'muted', note);
-      if (app) results.replaceChildren(...charts, explanation, ...body);
-      else results.replaceChildren(explanation, ...charts, ...body);
+      report.querySelector('.net-limits').textContent = note;
+      if (tab === 'History') results.replaceChildren(...body, ...charts);
+      else results.replaceChildren(...charts, ...body);
+      if (message) results.prepend(el('p', 'muted', message));
+      if (!body.length) results.append(el('p', 'net-empty', none));
+      if (totals) results.append(totals);
       if (inside && focused.isConnected) focused.focus({ preventScroll: true });
       else if (inside) tabs.find(t => t.textContent === tab).focus();
-      if (!body.length && !(app && !c.accounting) && !(dns && !c.dns)) {
-        results.append(el('p', '', none));
-      }
       if (tab === 'History' && !page.next_before) results.append(el('small', '', 'No older continuation reported.'));
-      state.textContent = `${stamp(page.wall)} · ${retention(c)} · ${app ? 'Rate groups' : tab}: ${body.length} shown${following ? ' · Following every 5 s' : ''}`;
+      state.textContent = `${app ? 'Recent traffic' : tab}: ${body.length} shown${following ? ' · Following every 5 s' : ''}`;
     }
 
     function fail(error) {
@@ -648,7 +691,7 @@ const networkEvidence = (() => {
           const c = result.coverage;
           if (!c.enabled || c.paused) {
             stop(status(c), c.paused ? 'Evidence is unavailable while paused.' : 'An administrator can enable agent.network_monitor.');
-            report.prepend(scope(result));
+            report.prepend(detail('Network coverage and limits', scope(result)));
             return;
           }
           let labels = new Map();
@@ -684,8 +727,9 @@ const networkEvidence = (() => {
         onOlder = olderPage;
         const losses = Object.values(page.gaps).some(v => typeof v === 'string' && v !== '0');
         const review = losses || !c.checks.length || c.checks.some(r => !['live', 'off'].includes(r.state));
-        const summary = detail(`Scope & gaps${losses ? ' · Losses reported' : review ? ' · Check coverage' : ''}`, scope(page));
-        if (review) summary.classList.add('shell-warning');
+        const summary = detail(review ? 'Coverage · Some activity may be missing' : 'Coverage and limits',
+          el('p', 'net-limits'), scope(page));
+        if (losses) summary.append(el('p', '', 'Losses reported in this snapshot.'));
         report.replaceChildren(summary);
         controls.hidden = filters.hidden = results.hidden = false;
         busy = false;

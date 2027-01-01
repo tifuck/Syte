@@ -97,7 +97,8 @@ deterministically as unverified.
   with the [new wake-ups](../../crates/ctl/README.md#status-indicator).
   Isolate the helper's status read under pressure and on restart. Require
   agreement after settlement, not just eventual convergence.
-- **Wayland accessibility.** For the [450×300 Overview
+- **Wayland accessibility.** Recheck the redesigned lists, disclosure
+  controls and alert-history notices in the installed WebKit window. For the [450×300 Overview
   check](../../tests/desktop-ui/overview/README.md), verify the exact last
   section bounds and selected range via AT-SPI. Confirm foreground focus
   during dialog and keyboard navigation, accessible labels and full screen

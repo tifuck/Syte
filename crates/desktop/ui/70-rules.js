@@ -24,100 +24,105 @@ function checkRuleSnapshot(status, snapshot, first) {
   const count = n => Number.isSafeInteger(n) && n >= 0;
   const counter = s => typeof s === 'string' && /^\d{1,20}$/.test(s) && BigInt(s) <= 18446744073709551615n;
 
+  const capitalize = value => value[0].toUpperCase() + value.slice(1);
+  const modeName = value => value === 'audit' ? 'Report only' : 'Off';
+
   function facts(pairs) {
     const list = el('dl');
-    for (const [name, value] of pairs) list.append(el('dt', '', name), el('dd', 'mono', value));
+    for (const [name, value, style] of pairs) list.append(el('dt', '', name), el('dd', style, value));
     return list;
+  }
+
+  function details(label, ...content) {
+    const box = el('details', 'shell-details');
+    box.append(el('summary', '', label), ...content);
+    return box;
   }
 
   function generation(page, status) {
     const line = el('div', 'rules-line rules-pack');
-    const expand = button('Pack & counters', () => Desktop.modal('Pack & counters', body));
-    expand.append(icon('right', 14));
-    line.append(expand);
-    if (page.pack_refused) line.append(el('span', 'rules-warning', 'Pack refused'));
-    if (page.local_skipped) line.append(el('span', 'rules-warning', `${page.local_skipped} local entries skipped`));
-    if (page.diagnostics) line.append(el('span', 'rules-warning', `Diagnostics: ${page.diagnostics}`));
     const body = el('div', 'rules-generation');
+    const expand = button('Rule sources', () => Desktop.modal('Rule sources', body));
+    expand.setAttribute('aria-haspopup', 'dialog');
+    const issue = page.pack_refused ? 'Pack refused' : page.local_skipped ? 'Entries skipped' : page.diagnostics ? 'Diagnostics' : '';
+    if (issue) line.append(el('span', 'rules-warning', issue));
+    line.append(expand);
     const { pack } = page;
     const quality = items(status.rule_health?.ip_quality);
     const ip = key => quality.find(row => row?.name === `ioc.ip.local.${key}`)?.value;
     const lists = ip('lists');
     const skipped = items(status.rule_health?.content).find(row => row?.name === 'ioc.local_skipped')?.value;
     const reported = value => counter(value) ? value : 'Not reported';
-    const load = facts([
-      ['Generation', page.generation], ['Configured mode', page.configured_mode],
-      ['Boot ID', page.boot_id], ['Active pack', pack ? `${text(pack.id)} · v${text(pack.version)}` : 'None · local only'],
-      ...(pack ? [['Manifest SHA-256', text(pack.manifest_sha256)]] : []),
+    body.append(facts([
+      ['Active pack', pack ? `${text(pack.id)} · v${text(pack.version)}` : 'None · local only'],
+      ['Configured mode', capitalize(page.configured_mode)], ['Loaded overrides', page.overrides],
       ['Pack refused', page.pack_refused ? 'Yes' : 'No'], ['Local rule entries skipped', page.local_skipped],
-      ['Diagnostics', page.diagnostics], ['Loaded overrides', page.overrides],
+      ['Diagnostics', page.diagnostics]
+    ]), el('p', 'muted', 'Some overrides may not match a rule. Only the number of diagnostic messages is available.'));
+    const local = details('Local indicator lists', facts([
       ['Local IP lists loaded', reported(lists)], ['Local IOC skips (all types)', reported(skipped)]
-    ]);
-    body.append(load);
+    ]));
     const undated = ip('undated'), future = ip('future'), stale = ip('stale');
     if ([lists, undated, future, stale].some(value => counter(value) && BigInt(value) > 0n)) {
       const info = el('div');
-      info.append(el('h3', '', 'Generation dates of loaded local IP lists'),
+      info.append(el('h3', '', 'Dates on loaded IP lists'),
         facts([['Missing or unusable date', reported(undated)], ['Future date', reported(future)], ['Older than 30 UTC days', reported(stale)]]),
         el('p', 'muted', 'Dates are advisory. They do not establish trust or expire lists.'));
-      body.append(info);
+      local.append(info);
     }
-    if (status.rule_health?.ip_quality?.truncated) body.append(el('p', 'rules-warning', 'Local IP list counters truncated.'));
-    const health = el('div');
-    health.append(el('h3', '', 'Agent counters since startup'));
-    health.append(facts([
+    if (status.rule_health?.ip_quality?.truncated) local.append(el('p', 'rules-warning', 'Local IP list counters truncated.'));
+    const health = details('Processing totals since startup', facts([
       ['Home inputs dropped', 'homes_dropped'], ['Homes unresolved', 'homes_unresolved'],
       ['Home read failures', 'home_read_failures'], ['Evaluations exhausted', 'evaluations_exhausted']
     ].map(([label, key]) => {
       const value = status.rule_health?.[key];
       return [label, reported(value)];
     })));
-    health.append(el('p', 'muted', 'Override counts include entries without a matching rule. Diagnostic messages are not published here.'));
-    body.append(health);
+    body.append(local, health, details('Technical identifiers', facts([
+      ['Generation', page.generation, 'mono'], ['Boot ID', page.boot_id, 'mono'],
+      ...(pack ? [['Manifest SHA-256', text(pack.manifest_sha256), 'mono']] : [])
+    ])));
     return line;
   }
 
   function inspect(panel, rule, back) {
-    const tags = el('div', 'rules-line');
-    tags.append(el('span', 'rules-tag', rule.source), el('span', 'rules-tag', rule.status));
     const title = el('h2', '', text(rule.title));
     title.tabIndex = -1;
     const heading = el('header');
-    heading.append(tags, title, el('p', 'mono muted', text(rule.id)));
-    const policy = el('div');
-    const audit = rule.effective_mode === 'audit';
-    policy.append(facts([
-      ['Policy mode', rule.policy_mode], ['Effective mode', rule.effective_mode],
-      ['Base severity', rule.base_severity], ['Alert severity', rule.severity]
-    ]), el('p', audit ? 'rules-warning' : 'muted', audit ?
-      'Audit only. Matches are reported, not stopped automatically.' : 'Off. This rule is not evaluated.'));
-    const description = el('div');
-    const techniques = items(rule.techniques).map(text).join(', ');
     // YAML block scalars end with a line break; escape only what remains.
     const trim = s => s.replace(/(?:\r?\n)+$/, '');
     const about = typeof rule.description === 'string' ? trim(rule.description) :
       typeof rule.description?.str === 'string' ? { ...rule.description, str: trim(rule.description.str) } : rule.description;
-    description.append(el('h3', '', 'Description'), el('p', '', text(about) || 'No description provided.'),
-      facts([['ATT&CK', (techniques || 'None listed') + (rule.techniques.truncated ? ' … (truncated)' : '')]]));
-    const override = el('div');
-    const local = rule.overrides;
-    override.append(el('h3', '', 'Local override'), local ? facts([
-      ['Mode', text(local.mode ?? 'Not set')], ['Severity', text(local.severity ?? 'Not set')],
-      ['Min. confidence', text(local.min_confidence ?? 'Not set')], ['Response replaced', local.response_replaced ? 'Yes' : 'No']
-    ]) : el('p', 'muted', 'No matching override.'));
-    const backButton = button('Back to list', back);
-    backButton.prepend(icon('right', 14));
+    heading.append(title, el('p', 'muted', text(about) || 'This rule has no description.'));
     const nav = el('div', 'rules-line rules-back');
-    nav.append(backButton, el('span', 'muted', 'Read only'));
-    panel.replaceChildren(heading, nav, policy, description, override);
+    nav.append(button('Back to list', back), el('small', '', 'Read only'));
+    const policy = el('div', 'rules-policy');
+    policy.append(el('strong', '', modeName(rule.effective_mode)), el('p', '', rule.effective_mode === 'audit' ?
+      'Syte reports matches without stopping the activity.' : 'Syte does not check for matches to this rule.'));
+    const local = rule.overrides;
+    const summary = facts([
+      ['Alert severity', capitalize(rule.severity)], ['Status', capitalize(rule.status)],
+      ['Source', capitalize(rule.source)], ['Local override', local ? 'Yes' : 'None']
+    ]);
+    const techniques = items(rule.techniques).map(text).join(', ');
+    const technical = details('Technical details', facts([
+      ['Rule ID', text(rule.id), 'mono'],
+      ['ATT&CK', (techniques || 'None listed') + (rule.techniques.truncated ? ' … (truncated)' : ''), 'mono'],
+      ['Policy mode', rule.policy_mode], ['Effective mode', rule.effective_mode], ['Base severity', rule.base_severity]
+    ]));
+    if (local) technical.append(el('h3', '', 'Local override'), facts([
+      ['Mode', text(local.mode ?? 'Not set')], ['Severity', text(local.severity ?? 'Not set')],
+      ['Minimum confidence', text(local.min_confidence ?? 'Not set')], ['Response replaced', local.response_replaced ? 'Yes' : 'No']
+    ]));
+    panel.replaceChildren(heading, nav, policy, summary, technical);
     panel.scrollTop = 0;
   }
 
   function filter(key, label, values, update) {
     const select = el('select');
-    select.setAttribute('aria-label', label);
+    select.setAttribute('aria-label', key === 'mode' ? 'Filter by effective mode' : 'Filter by rule status');
     select.append(new Option(label, ''));
-    for (const value of values) select.append(new Option(value, value));
+    for (const value of values) select.append(new Option(key === 'mode' ? modeName(value) : capitalize(value), value));
     select.value = filters[key];
     select.addEventListener('change', () => {
       filters[key] = select.value;
@@ -129,13 +134,11 @@ function checkRuleSnapshot(status, snapshot, first) {
   function row(rule, select) {
     const item = button('', select, 'rules-row');
     const name = el('span');
-    name.append(el('strong', '', text(rule.title)), el('small', 'mono', text(rule.id)));
-    const severity = el('span', 'rules-tag', rule.severity);
-    if (['high', 'critical'].includes(rule.severity)) severity.classList.add('rules-high');
-    if (rule.severity === 'medium') severity.classList.add('rules-medium');
-    const mode = el('span', rule.effective_mode === 'audit' ? 'rules-warning' : 'muted', rule.effective_mode);
-    mode.prepend(el('span', 'sr-only', 'Effective mode: '));
-    item.append(name, severity, el('span', 'rules-status muted', rule.status), mode, icon('right', 15));
+    name.append(el('strong', '', text(rule.title)));
+    item.title = [text(rule.title), text(rule.id), capitalize(rule.severity), capitalize(rule.status)].join(' · ');
+    const mode = el('span', rule.effective_mode === 'audit' ? 'rules-mode pill rules-audit' : 'rules-mode pill muted', modeName(rule.effective_mode));
+    const tone = rule.effective_mode !== 'audit' ? '' : ['high', 'critical'].includes(rule.severity) ? 'hot' : rule.severity === 'medium' ? 'warm' : '';
+    item.append(Desktop.glyph('shield', tone), name, mode, el('span', 'sr-only', `Rule ID: ${text(rule.id)}`));
     return item;
   }
 
@@ -169,7 +172,7 @@ function checkRuleSnapshot(status, snapshot, first) {
 
   register('rules', async (root, ctx) => {
     const view = el('div', 'rules-view');
-    const progress = el('p', 'muted', 'Reading published rules…');
+    const progress = el('p', 'muted', 'Loading rules…');
     progress.setAttribute('role', 'status');
     view.append(progress);
     root.append(view);
@@ -194,11 +197,11 @@ function checkRuleSnapshot(status, snapshot, first) {
     }
     if (ctx.signal.aborted) return;
     const pack = generation(first, ctx.status);
-    view.replaceChildren(pack);
     if (!first.total) {
       const empty = el('section', 'panel rules-notice');
-      empty.append(el('h2', '', 'No rules loaded'), el('p', 'muted', 'Check the pack and counters for this generation.'));
-      view.append(empty);
+      empty.append(el('h2', '', 'No rules loaded'),
+        el('p', 'muted', 'Check Rule sources to see which pack the agent used and whether it skipped any local rules.'), pack);
+      view.replaceChildren(empty);
       announce('No rules loaded');
       return;
     }
@@ -233,12 +236,12 @@ function checkRuleSnapshot(status, snapshot, first) {
     function filterOptions() {
       const box = el('div', 'rules-options');
       box.append(filter('status', 'All statuses', ['stable', 'experimental', 'disabled', 'deprecated'], update),
-        filter('mode', 'Effective mode', ['audit', 'off'], update));
+        filter('mode', 'All modes', ['audit', 'off'], update));
       return box;
     }
-    const options = filterOptions();
     const refine = button('Filters', () => Desktop.modal('Filter rules', filterOptions()), 'rules-refine');
-    controls.append(label, options, refine);
+    refine.setAttribute('aria-haspopup', 'dialog');
+    controls.append(label, refine);
     const list = el('div', 'rules-list');
     list.setAttribute('role', 'group');
     list.setAttribute('aria-label', 'Matching rules. Use arrow keys to select and Enter to inspect.');
@@ -305,10 +308,8 @@ function checkRuleSnapshot(status, snapshot, first) {
           [r.title, r.id, r.source, ...items(r.techniques)].some(s => text(s).toLowerCase().includes(needle))));
       const index = matches.indexOf(selected);
       if (index < 0) detail.hidden = true;
-      options.children[0].value = filters.status;
-      options.children[1].value = filters.mode;
       refine.textContent = filters.status || filters.mode ? 'Filtered' : 'Filters';
-      coverage.textContent = `${loaded.length} of ${first.total} loaded`;
+      coverage.textContent = next === null ? `${first.total} ${first.total === 1 ? 'rule' : 'rules'} loaded` : `${loaded.length} of ${first.total} loaded`;
       more.hidden = next === null;
       pages.reset(matches.length, Math.max(0, index));
       if (!matches.length) {

@@ -36,8 +36,10 @@ document.addEventListener('DOMContentLoaded', () => {
     };
     window.checkUpdateStatus = async () => {
       const assert = (ok, message) => { if (!ok) throw new Error(message); };
-      const box = [...document.querySelectorAll('.settings-view section')].find(node => node.querySelector('h3')?.textContent === 'Updates');
-      assert(box?.querySelector('details') && box.scrollWidth <= box.clientWidth + 1, 'Open Settings and wait for Updates');
+      const box = [...document.querySelectorAll('.settings-group')].find(node => node.querySelector('h3')?.textContent === 'Updates');
+      assert(box && !box.open && box.querySelector('summary')?.offsetHeight, 'Missing Updates disclosure');
+      box.querySelector('summary').click();
+      assert(box.open && box.querySelector('details') && box.scrollWidth <= box.clientWidth + 1, 'Open Settings and wait for Updates');
       assert(!/example\.com|\/srv\/|<detail>|up to date/.test(box.textContent) && !box.querySelector('detail'), 'Unsafe update output');
       const status = await Agent.updateStatus().catch(error => error);
       if (['invalid', 'no-manifest', 'no-time', 'read-failure'].includes(variant)) {

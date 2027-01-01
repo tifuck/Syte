@@ -377,7 +377,9 @@ Linux-specific interfaces behind shared types.
 - `ctl`, the session helper and the desktop app are clients. Closing
   them does not stop monitoring. The [desktop list pager](../../crates/desktop/ui/README.md#list-pages)
   partitions the already loaded records in the window. Resize and page turns
-  never request another agent batch or widen the read bounds.
+  never request another agent batch or widen the read bounds. The desktop
+  presents the alert window limit beside alert results. Opening the process
+  map or monitoring details reveals data from the same snapshot.
 - [Desktop acknowledgement](DESKTOP-ACK.md) proposes a separately supervised
   [desktop-only helper](../decisions/0022-desktop-ack-helper.md) for one
   polkit-authorized change. Neither service activates or depends on the

@@ -14,10 +14,13 @@
     const value = row.scope === 'lineage' && typeof raw === 'string' ?
       raw.split('\0').map(s => text(s)).join(' → ') + (row.value.truncated ? ' … (truncated)' : '') : text(row.value);
     return {
-      choice: row.scope, title: `Entry #${row.id}`, value, expiry,
+      choice: row.scope,
+      symbol: { path: 'files', hash: 'shield', lineage: 'processes', user: 'host', rule: 'rules' }[row.scope], title: `${RecordViews.labels[row.scope]} exception`, value,
+      expiry: row.expires === null ? expiry : RecordViews.timestamp(row.expires),
+      technical: [['Entry', `#${row.id}`], ['Scope', row.scope]],
       badge: expired ? 'Expired at snapshot' : '',
       facts: [
-        ['Scope', row.scope], ['Value', value], ['Rule filter', row.rule === null ? 'None' : text(row.rule)],
+        ['Value', value], ['Rule filter', row.rule === null ? 'None' : text(row.rule)],
         ['Added', wall(row.added)], ['Expires', expiry], ['Added by', user || 'Unavailable'],
         ['Reason', text(row.reason)]
       ]
@@ -26,9 +29,9 @@
 
   register('allowlist', (root, ctx) => RecordViews.browse(root, ctx, filters, {
     name: 'allowlist', read: Desktop.allowlist, collection: 'entries', source: 'Stored entries',
-    filter: 'scopes', choices: Agent.recordScopes, project: entry,
-    columns: ['Stored value', 'Scope', 'Expiry (UTC)', 'Entry'],
-    context: el('small', '', 'Stored entries, not effective policy.'),
+    filter: 'types', choices: Agent.recordScopes, project: entry,
+    columns: ['Exception', 'Type', 'Expires (UTC)'],
+    context: el('small', '', 'Saved exceptions may have expired or no longer apply.'),
     note: 'Entries can expire or be excluded by the engine. This client cannot add or remove entries. Read-only access hides operator names and notes.'
   }));
 })();

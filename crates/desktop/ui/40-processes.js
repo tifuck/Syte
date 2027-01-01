@@ -1,6 +1,6 @@
 (() => {
   'use strict';
-  const { register, el, button, icon, text, items, announce } = Desktop;
+  const { register, el, button, icon, tile, text, items, announce } = Desktop;
   const state = { query: '', filter: 'All', view: 'List', group: '', choice: null, inspecting: false };
   let session, request, saved;
 
@@ -28,11 +28,14 @@
   function inventory(data, ctx) {
     const rows = new Map();
     let chainTruncated = false;
+    const binaries = new Map();
     for (const p of data.processes) {
       const id = key(p.key);
       if (!id || rows.has(id)) throw Object.assign(new Error('Invalid or duplicate process key.'), { title: 'Invalid snapshot' });
-      const name = text(p.name ?? p.exe);
+      const name = text(p.name ?? p.exe ?? 'Unnamed process') || 'Unnamed process';
       const binary = text(p.exe);
+      if (!binaries.has(name)) binaries.set(name, binary);
+      else if (binaries.get(name) !== binary) binaries.set(name, null);
       const uid = text(p.uid);
       const unit = text(p.unit);
       const tty = p.tty != null || p.has_tty === true;
@@ -40,8 +43,12 @@
       rows.set(id, { id, p, name, binary, unit, uid, tty, search, children: [], links: [] });
     }
     for (const row of rows.values()) {
+      row.sameName = binaries.get(row.name) === null;
       const parent = rows.get(key(row.p.parent));
-      if (parent && parent !== row) parent.children.push(row);
+      if (parent && parent !== row) {
+        row.parent = parent;
+        parent.children.push(row);
+      }
     }
     for (const alert of ctx.allAlerts) {
       if (alert.activity) continue;
@@ -73,15 +80,31 @@
   function groupsFor(rows) {
     const groups = new Map();
     for (const row of rows) {
-      const parent = key(row.p.parent);
-      const label = {
-        Service: row.unit, Binary: row.binary, 'User ID': `UID ${row.uid}`,
-        Parent: parent ? `Parent ${parent}` : 'Parent not reported'
+      // Two parent processes with the same name must still have separate groups.
+      const id = {
+        Service: row.p.unit == null ? null : row.unit, Binary: row.p.exe == null ? null : row.binary,
+        'User ID': row.uid, Parent: key(row.p.parent)
       }[state.group];
-      if (!groups.has(label)) groups.set(label, []);
-      groups.get(label).push(row);
+      if (!groups.has(id)) groups.set(id, []);
+      groups.get(id).push(row);
     }
-    return [...groups].sort((a, b) => b[1].length - a[1].length);
+    return [...groups.values()].sort((a, b) => b.length - a.length);
+  }
+
+  function groupLabel(row) {
+    if (state.group === 'User ID') return `User ID ${row.uid}`;
+    if (state.group === 'Parent') {
+      if (row.parent) return `Parent: ${row.parent.name}`;
+      return key(row.p.parent) ? 'Parent not listed' : 'Parent not reported';
+    }
+    if (state.group === 'Service') return row.p.unit != null ? row.unit : 'Service not reported';
+    return row.p.exe != null ? row.binary : 'Program not reported';
+  }
+
+  function context(row) {
+    if (state.group === 'User ID') return groupLabel(row);
+    if (row.p.unit != null && (state.group !== 'Binary' || row.p.exe == null)) return row.unit;
+    return row.p.exe != null ? row.binary : '';
   }
 
   function svg(name, attrs = {}) {
@@ -118,19 +141,25 @@
     return map;
   }
 
-  function listRow(row, label, count, unavailable) {
+  function matchLabel(row) {
+    return row.links.length === 1 ? '1 possible alert' : `${row.links.length} possible alerts`;
+  }
+
+  function listRow(row) {
     const cell = el('button', 'proc-row');
     const name = el('span', 'proc-name');
-    const group = el('small');
-    const value = el('bdi', '', label);
-    value.dir = 'ltr';
-    group.append(value);
-    group.title = `${label} · ${count} observed`;
-    name.append(el('strong', '', row.name), group);
-    const matches = el('span', 'proc-matches muted', unavailable ? 'Unknown' : '—');
-    if (row.links.length) matches.replaceChildren(icon('alerts', 15), String(row.links.length));
-    cell.append(name, el('span', 'proc-pid', row.p.key.pid), el('span', 'proc-uid', row.uid),
-      matches, icon('right', 15));
+    name.append(el('strong', '', row.name));
+    const byParent = state.group === 'Parent';
+    const source = byParent ? groupLabel(row) : context(row);
+    if (source && source !== row.name && (state.group !== 'Binary' || row.binary !== source || row.sameName)) {
+      const subtitle = el('small');
+      const value = el('bdi', '', source);
+      value.dir = 'ltr';
+      subtitle.append(value);
+      name.append(subtitle);
+    }
+    cell.append(tile(row.name), name);
+    if (row.links.length) cell.append(el('span', 'proc-matches pill', matchLabel(row)));
     return cell;
   }
 
@@ -144,31 +173,30 @@
   function alertSection(row, ctx) {
     const section = el('section');
     section.append(el('h3', '', 'Possible alert matches'));
+    if (!ctx.alertError && (ctx.partial || ctx.truncated)) section.append(el('p', 'muted', 'Only part of the alert history is loaded.'));
     if (ctx.alertError || !row.links.length) {
-      section.append(el('p', 'muted', ctx.alertError ? 'Alerts unavailable.' : 'No matching keys in loaded alerts.'));
+      section.append(el('p', 'muted', ctx.alertError ? 'Could not check alerts for this process.' : 'No matches in the loaded alerts.'));
       return section;
     }
     for (const { alert, role, evidence } of row.links) {
       const open = button('', () => Desktop.go('alerts', alert.id), 'proc-link');
       open.dataset.focus = `alert-${alert.id}`;
-      const label = el('span', '', alert.title);
-      label.append(el('small', '', `${role} · ${alert.severity} · ${alert.state}`));
-      open.append(label, icon('right', 14));
+      open.append(el('span', '', alert.title), el('small', '', `${role} · ${alert.severity} severity · ${alert.state}`));
       section.append(open);
-      if (evidence.processes?.truncated) section.append(el('p', 'proc-warning', 'Process chain truncated.'));
+      if (evidence.processes?.truncated) section.append(el('p', 'proc-warning', 'This alert shows only part of the process chain.'));
       const files = items(evidence.files);
       const connections = items(evidence.connections);
       const truncated = evidence.files?.truncated || evidence.connections?.truncated;
       if (!files.length && !connections.length && !truncated) continue;
       const details = el('details');
       details.dataset.disclosure = alert.id;
-      details.append(el('summary', '', 'Files and connections in this alert'),
-        el('p', 'muted', 'Alert evidence, not live activity or proof of writes.'));
+      details.append(el('summary', '', 'Files and connections'),
+        el('p', 'muted', 'Recorded in the alert. This does not show live activity or confirm file writes.'));
       for (const f of files) details.append(el('p', 'mono', text(f?.path)));
       for (const c of connections) {
         details.append(el('p', 'mono', `${text(c?.protocol)} · Local ${text(c?.local)} · Remote ${text(c?.remote)}`));
       }
-      if (truncated) details.append(el('p', 'muted', 'Evidence truncated.'));
+      if (truncated) details.append(el('p', 'muted', 'Only part of the evidence is shown.'));
       section.append(details);
     }
     return section;
@@ -191,53 +219,63 @@
       if (choice?.reason) {
         const returned = choice.reason === 'Process not in snapshot' && rows.has(choice.previous);
         header.append(el('h2', '', returned ? 'Process key reappeared' : choice.reason),
-          el('p', 'muted', `Selection cleared for ${choice.previous}. Choose an observation to continue.`));
+          el('p', 'muted', 'Select a process again to see its details.'));
       } else if (choice) {
         header.append(el('h2', '', 'Selection hidden by filters'),
-          el('p', 'muted', `Clear filters to see ${choice.id} or select another observation.`));
+          el('p', 'muted', 'Clear the filters to see your selection or choose another process.'));
       } else header.append(el('h2', '', 'No selection'));
       return;
     }
-    const { p, links } = row;
-    header.append(el('h2', '', row.name), el('p', 'muted', `PID ${p.key.pid}`),
-      el('p', 'proc-key-note muted', 'Links use boot, PID and start tick. Same-tick PID reuse can match another process. Verify identity before acting.'));
-    const facts = el('dl');
-    const identifiers = el('dl');
-    function fact(label, value, list = facts) {
-      const dd = el('dd', 'mono');
-      dd.append(value);
-      list.append(el('dt', '', label), dd);
+    const { p, links, parent, children } = row;
+    header.append(tile(row.name), el('h2', '', row.name));
+    if (p.unit != null) header.append(el('p', 'muted', row.unit));
+    if (p.exe != null && row.binary !== row.name) header.append(el('p', 'muted', row.binary));
+    if (links.length || parent || children.length) {
+      header.append(el('p', 'proc-note muted', 'Links may point to a different process if Linux reused its ID.'));
     }
-    const parent = rows.get(key(p.parent));
-    const target = other => {
-      const b = button(`${other.name} · ${other.id}`, () => follow(other), 'proc-relative mono');
-      b.dataset.focus = `relative-${other.id}`;
-      return b;
-    };
+    const identifiers = el('dl');
+    function fact(label, value) {
+      identifiers.append(el('dt', '', label), el('dd', 'mono', value));
+    }
+    fact('Process ID', p.key.pid);
     fact('User ID', row.uid);
-    fact('Parent', parent && parent !== row ? target(parent) : key(p.parent) ? `${key(p.parent)} (not listed)` : 'Not reported');
     fact('Service', row.unit);
-    fact('Binary', row.binary);
+    fact('Executable', row.binary);
     fact('Terminal', p.tty != null ? text(p.tty) : p.has_tty === true ? 'Present' : p.has_tty === false ? 'None' : 'Unavailable');
-    fact('Key', row.id, identifiers);
-    fact('Boot ID', ctx.status.boot_id, identifiers);
-    fact('Observed', typeof p.observed_ns === 'string' && /^\d{1,20}$/.test(p.observed_ns) ? `${p.observed_ns} ns` : 'Unavailable', identifiers);
+    fact('Process key', row.id);
+    fact('Parent key', key(p.parent) || 'Not reported');
+    fact('Boot ID', ctx.status.boot_id);
+    fact('Observed', typeof p.observed_ns === 'string' && /^\d{1,20}$/.test(p.observed_ns) ? `${p.observed_ns} ns` : 'Unavailable');
     const identity = el('details');
     identity.dataset.disclosure = 'identity';
-    identity.append(el('summary', '', 'Process identity'), identifiers);
-    const children = el('section');
-    children.append(el('h3', '', `Children · ${row.children.length} observed`));
+    identity.append(el('summary', '', 'Technical details'), identifiers,
+      el('p', 'proc-key-note muted', 'Links use the boot ID, process ID and start tick. Same-tick PID reuse can match another process. Verify identity before acting.'),
+      el('p', 'muted', 'This snapshot does not include CPU, memory, live connections or file writes.'));
+    const family = el('section');
+    family.append(el('h3', '', 'Related processes'));
+    const target = (other, label) => {
+      const b = button('', () => follow(other), 'proc-relative');
+      b.dataset.focus = `relative-${other.id}`;
+      b.title = `${other.name} · ${other.id}`;
+      b.setAttribute('aria-label', `${label}: ${b.title}`);
+      b.append(el('small', '', label), el('span', '', other.name));
+      return b;
+    };
+    if (parent) family.append(target(parent, 'Parent'));
+    else if (key(p.parent)) family.append(el('p', 'muted', 'No matching parent was found in this snapshot.'));
+    else if (!children.length) family.append(el('p', 'muted', 'No parent or child processes were reported.'));
     const extra = el('details');
     extra.dataset.disclosure = 'children';
-    extra.append(el('summary', '', `Additional children (${row.children.length - 3})`));
-    row.children.forEach((child, i) => (i < 3 ? children : extra).append(target(child)));
-    if (row.children.length > 3) children.append(extra);
-    const unavailable = el('section', 'muted', 'CPU, memory, live connections and file writes are not reported by this snapshot.');
+    children.forEach((child, i) => (i < 3 ? family : extra).append(target(child, 'Child')));
+    if (children.length > 3) {
+      extra.prepend(el('summary', '', `${children.length - 3} more ${children.length === 4 ? 'child' : 'children'}`));
+      family.append(extra);
+    }
     const footer = el('footer');
     if (links.length) footer.append(button(links.length === 1 ? 'Open alert' : 'Open latest alert',
       () => Desktop.go('alerts', links[0].alert.id), 'shell-link'));
     footer.append(button(`Find in ${state.view.toLowerCase()}`, locate));
-    panel.append(facts, alertSection(row, ctx), children, identity, unavailable);
+    panel.append(alertSection(row, ctx), family, identity);
     for (const item of panel.querySelectorAll('details')) item.firstElementChild.dataset.focus = `toggle-${item.dataset.disclosure}`;
     footer.lastElementChild.dataset.focus = 'locate';
     if (links.length) footer.firstElementChild.dataset.focus = `open-${links[0].alert.id}`;
@@ -295,11 +333,11 @@
       else if (state.choice.observation !== observation(row.p)) clearChoice('Process observation changed');
     }
     const warnings = [];
-    if (changed) warnings.push('Host or boot changed. Previous selection cleared.');
-    if (data.seeding) warnings.push('Startup collection pending.');
-    if (data.incomplete) warnings.push('Process coverage incomplete.');
-    if (data.truncated) warnings.push('Snapshot truncated.');
-    if (chainTruncated) warnings.push('Some alert process chains are truncated. Matches may be missing.');
+    if (changed) warnings.push('The host or boot changed. Your previous selection was cleared.');
+    if (data.seeding) warnings.push('Syte is still collecting processes at startup.');
+    if (data.incomplete || data.truncated) warnings.push('Some processes may be missing.');
+    if (chainTruncated) warnings.push('Some alerts have incomplete process chains. Matches may be missing.');
+    if (ctx.newerError) warnings.push('Alert matches are unavailable until the alert list refreshes.');
 
     const tools = el('div', 'proc-tools');
     const field = el('label');
@@ -307,8 +345,8 @@
     search.type = 'search';
     search.maxLength = 128;
     search.value = state.query;
-    search.placeholder = 'Filter processes';
-    search.title = 'Filter processes by name, binary, UID, PID, key, service or terminal';
+    search.placeholder = 'Find a process';
+    search.title = 'Filter by name, program, user ID, process ID, key, service or terminal';
     search.setAttribute('aria-label', search.title);
     field.append(icon('search', 14), search);
     const group = el('select');
@@ -316,7 +354,8 @@
     const available = ['Binary', 'User ID', 'Parent'];
     if (all.some(row => row.p.unit != null)) available.unshift('Service');
     if (!available.includes(state.group)) state.group = available[0];
-    for (const name of available) group.add(new Option(`Group by ${name === 'User ID' ? 'UID' : name.toLowerCase()}`, name));
+    const groupNames = { Service: 'service', Binary: 'program', 'User ID': 'user ID', Parent: 'parent' };
+    for (const name of available) group.add(new Option(`Group by ${groupNames[name]}`, name));
     group.value = state.group;
     const filters = el('div', 'proc-filters');
     filters.setAttribute('role', 'group');
@@ -364,10 +403,6 @@
     aside.append(detail);
     page.classList.add('paged-route');
     page.replaceChildren(tools, chart, aside);
-    const header = el('header', 'proc-columns proc-row muted');
-    const count = el('span');
-    header.append(count, el('span', 'proc-pid', 'PID'), el('span', 'proc-uid', 'UID'),
-      el('span', 'proc-matches', 'Possible alerts'));
     const status = el('div', 'proc-status');
     const body = el('div', 'proc-body');
     const mapInfo = el('div', 'proc-map-info');
@@ -376,7 +411,7 @@
     mapInfo.append(caption, legend);
     const cells = new Map();
     let selected, cursor, ids;
-    chart.append(status, header, body);
+    chart.append(status, body);
     const pages = Desktop.pager(body, ctx.signal, {
       label: 'Processes', onTurn(start) { tabStop(ids[start]); }
     });
@@ -385,19 +420,21 @@
       All: () => true, 'With TTY': row => row.tty, 'Has children': row => row.children.length,
       Alerts: row => row.links.length
     };
+    const filterNames = {
+      All: 'All', 'With TTY': 'With terminal', 'Has children': 'With children',
+      Alerts: ctx.alertError ? 'Alerts unavailable' : 'Alert matches'
+    };
     for (const name of Object.keys(tests)) {
-      const b = button(name, () => {
+      const b = button(filterNames[name], () => {
         state.filter = name;
         draw();
-        if (toggle.offsetWidth) {
-          expand(false);
-          toggle.focus();
-        }
+        expand(false);
+        toggle.focus();
       });
       if (name === 'Alerts') {
         b.disabled = Boolean(ctx.alertError);
-        b.textContent += b.disabled ? ' unavailable' : ` ${all.filter(tests.Alerts).length}`;
-        b.title = 'Possible process key matches in all loaded alerts, including chain and target';
+        b.title = b.disabled ? 'Alerts unavailable' :
+          `Processes with possible matches in all loaded alerts, including the chain and target: ${all.filter(tests.Alerts).length}`;
       }
       b.dataset.focus = name;
       filters.append(b);
@@ -407,7 +444,10 @@
 
     const describe = row => `${row.name} · PID ${row.p.key.pid}`;
     function preview(row) {
-      caption.textContent = row ? describe(row) : 'Select an observation';
+      caption.textContent = row ? row.name : 'Select a cell to see process details';
+      if (!row) return;
+      const hint = row.links.length ? matchLabel(row) : context(row);
+      if (hint && hint !== row.name) caption.append(` · ${hint}`);
     }
     function tabStop(id) {
       cells.get(cursor)?.setAttribute('tabindex', '-1');
@@ -454,14 +494,18 @@
       inspector(detail, row, rows, ctx, follow, locate, close);
       status.replaceChildren();
       if (warnings.length) status.append(el('span', 'proc-warning', warnings.join(' ')));
-      if (!row && state.choice) status.append(el('span', 'proc-reason', detail.querySelector('h2').textContent));
+      if (!row && state.choice && (cells.size || state.choice.reason)) {
+        const reason = el('span', 'proc-reason', detail.querySelector('h2').textContent);
+        reason.title = state.choice.previous ?? state.choice.id;
+        status.append(reason);
+      }
       if (!row && (state.query.trim() || state.filter !== 'All') && (!cells.size || state.choice?.id)) {
         const clear = button('Clear filters', () => {
           resetFilters();
           search.focus();
         });
         clear.dataset.focus = 'clear';
-        status.append(clear);
+        (cells.size ? status : body.querySelector('.proc-empty')).append(clear);
       }
     }
     function resetFilters() {
@@ -481,8 +525,11 @@
     function bind(cell, row, groupLabel) {
       cell.classList.add('proc-cell', badge(row));
       cell.dataset.focus = `row-${row.id}`;
-      cell.setAttribute('aria-label', `${row.name}, ${row.id}, UID ${row.uid}, ${groupLabel}` +
-        (ctx.alertError ? ', alerts unavailable' : `, ${row.links.length} possible alert matches`));
+      cell.setAttribute('aria-label', `${row.name}, ${groupLabel}` +
+        (row.parent && state.group !== 'Parent' ? `, parent ${row.parent.name}` : '') +
+        (row.children.length ? `, children: ${row.children.length}` : '') +
+        (ctx.alertError ? ', alerts unavailable' : `, ${matchLabel(row)}`) + `, ${row.id}, user ID ${row.uid}`);
+      if (state.view === 'List') cell.title = `${describe(row)} · ${groupLabel}`;
       cell.setAttribute('aria-pressed', 'false');
       cell.setAttribute('tabindex', '-1');
       const index = cells.size;
@@ -523,27 +570,29 @@
       const result = all.filter(row => tests[state.filter](row) && row.search.includes(needle));
       const map = state.view === 'Map';
       const unavailable = ctx.alertError && state.filter === 'Alerts';
-      count.textContent = `${unavailable || result.length === all.length ? '' : `${result.length} of `}${all.length} observed`;
-      header.hidden = map || !result.length;
+      const count = `${unavailable || result.length === all.length ? '' : `${result.length} of `}${all.length} observed`;
       mapInfo.hidden = !map || !result.length;
-      legend.textContent = `${count.textContent}. Brighter means observed later. ` +
-        (ctx.alertError ? 'Alerts unavailable.' : 'Marks show possible matches in loaded alerts.');
-      toggle.replaceChildren(state.filter === 'All' ? 'Filters' : state.filter, icon('down', 14));
-      toggle.setAttribute('aria-label', `Filters: ${state.filter}. Group by ${state.group}`);
+      legend.textContent = `${count}. Brighter blue cells were seen later.` +
+        (ctx.alertError ? ' Alerts unavailable.' : ' A mark means a possible alert.');
+      toggle.textContent = state.filter === 'All' ? 'Filters' : filterNames[state.filter];
+      toggle.setAttribute('aria-label', `Filters: ${filterNames[state.filter]}. Group by ${groupNames[state.group]}`);
       for (const mode of modes.children) mode.setAttribute('aria-pressed', String(mode.title === state.view));
       for (const b of filters.children) b.setAttribute('aria-pressed', String(b.dataset.focus === state.filter));
       body.classList.toggle('proc-list', !map);
-      body.setAttribute('aria-label', `Process ${state.view.toLowerCase()}. Arrow keys to browse.`);
+      body.setAttribute('aria-label', `Observed processes, ${state.view.toLowerCase()} view. Arrow keys to browse.`);
       body.setAttribute('role', 'group');
       body.replaceChildren();
       cells.clear();
       const cluster = map ? el('div', 'proc-hive') : document.createDocumentFragment();
       const radius = Math.min(25, Math.max(13, 176 / Math.sqrt(result.length)));
-      for (const [label, groupRows] of groupsFor(result)) {
-        const bindRow = (cell, row) => bind(cell, row, `${label} group, ${groupRows.length} observed`);
+      for (const groupRows of groupsFor(result)) {
+        const label = groupLabel(groupRows[0]);
+        const parentKey = state.group === 'Parent' && key(groupRows[0].p.parent);
+        const description = parentKey ? `${label} · ${parentKey}` : label;
+        const bindRow = (cell, row) => bind(cell, row, `${description} group, ${groupRows.length} observed`);
         if (!map) {
           for (const row of groupRows) {
-            const cell = listRow(row, label, groupRows.length, ctx.alertError);
+            const cell = listRow(row);
             bindRow(cell, row);
             cluster.append(cell);
           }
@@ -555,14 +604,25 @@
         const value = el('bdi', '', label);
         value.dir = 'ltr';
         name.append(value);
-        name.title = label;
+        name.title = description;
         h.append(name, el('span', '', groupRows.length));
         section.append(h, hive(groupRows, radius, bindRow));
         cluster.append(section);
       }
       if (result.length) body.append(cluster);
-      else body.append(el('p', 'proc-empty muted', unavailable ? 'Alert filter unavailable.' :
-        all.length ? 'No matching processes.' : 'No processes returned.'));
+      else {
+        const empty = el('div', 'proc-empty');
+        if (unavailable) {
+          empty.append(el('h3', '', 'Cannot check for alerts'),
+            el('p', 'muted', 'Refresh to try again or clear the filters to see all processes.'));
+        } else if (all.length) {
+          empty.append(el('h3', '', 'No matching processes'), el('p', 'muted',
+            state.choice?.id ? 'Your selection is hidden by the filters.' : 'Try another name or clear the filters.'));
+        } else {
+          empty.append(el('h3', '', 'No processes reported'), el('p', 'muted', 'Refresh to check again.'));
+        }
+        body.append(empty);
+      }
       ids = [...cells.keys()];
       const shown = cells.has(state.choice?.id) ? rows.get(state.choice.id) : null;
       select(shown);
@@ -571,7 +631,7 @@
       body.scrollTop = body.scrollLeft = 0;
       if (map) cells.get(cursor)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       const notice = shown || !state.choice ? '' : detail.querySelector('h2').textContent;
-      announce(`Process ${state.view.toLowerCase()}, ${count.textContent}. ${notice} ${warnings.join(' ')}`);
+      announce(`Process ${state.view.toLowerCase()}, ${count}. ${notice} ${warnings.join(' ')}`);
     }
     draw(saved?.cursor);
     search.dataset.focus = 'query';

@@ -8,6 +8,9 @@ window.Desktop = (() => {
   const overlay = byId('overlay');
   const content = byId('overlay-body');
   const range = byId('range');
+  const notice = byId('notice');
+  const historyInfo = byId('history-info');
+  const noticeText = byId('notice-text');
   const badge = el('span', 'badge');
   const groups = {
     Monitor: { overview: 'Overview', alerts: 'Alerts', processes: 'Processes', network: 'Network', files: 'Files' },
@@ -144,7 +147,8 @@ window.Desktop = (() => {
     if (problems?.length) {
       const list = el('ul');
       for (const reason of problems) list.append(el('li', '', text(reason)));
-      box.append(list);
+      box.append(el('p', 'muted', 'Some activity may be missing from this device’s reports.'),
+        disclosure(`Monitoring issues (${problems.length})`, list));
     }
     return box;
   }
@@ -167,10 +171,10 @@ window.Desktop = (() => {
 
   function host() {
     const s = snapshot.status;
-    modal('Local host', facts([
+    modal('This device', facts([
       ['Last read', new Date(snapshot.now).toLocaleString()],
       ['Agent version', text(s.agent_version)], ['Uptime', uptime(s.uptime_ns)]
-    ]), health(s), el('p', '', 'Connection status does not indicate sensor health or protection.'),
+    ]), health(s), el('p', '', 'Connected means Syte can read this device. Some monitoring may still be limited.'),
     button('Refresh snapshot', refresh, 'shell-link'), disclosure('Host identity', facts([
       ['Schema', s.schema_version], ['Host ID', s.host_id], ['Boot ID', s.boot_id]
     ])));
@@ -187,7 +191,7 @@ window.Desktop = (() => {
       item.open = name === mode;
       return item;
     });
-    modal('Response mode', el('strong', '', byId('effective').textContent),
+    modal('Response mode', el('strong', '', byId('effective').textContent), el('small', '', byId('configured').textContent),
       el('p', '', 'Definitions only. Changing policy requires administrator access outside this window.'),
       ...definitions, button('View settings', () => go('settings')));
   }
@@ -197,13 +201,23 @@ window.Desktop = (() => {
     row.dataset.result = key;
     const label = el('span', '', title);
     if (detail) label.append(el('small', '', detail));
-    row.append(icon(symbol), label, icon('right', 14));
+    row.append(icon(symbol, 18), label);
     return row;
   }
 
   const isOpen = a => a.state === 'open' || a.state === 'reopened';
   const summary = a => `${a.severity} · ${a.activity ? 'Activity' : a.state} · ${new Date(a.lastSeen).toLocaleString()}`;
   const alertRow = a => result('alerts', a.title, summary(a), () => go('alerts', a.id), a.id);
+
+  function historyScope() {
+    const notes = [];
+    if (snapshot?.partial) notes.push('Newer alerts may be missing.');
+    if (snapshot?.truncated) {
+      notes.push('History truncated. Syte keeps up to 200 records here, giving alerts priority over routine activity.');
+      if (!snapshot.partial) notes.push('Some alerts may be missing.');
+    }
+    return notes.join(' ');
+  }
 
   function alertList(openOnly) {
     const list = el('div', 'shell-results');
@@ -212,7 +226,7 @@ window.Desktop = (() => {
       list.append(el('p', '', `${alertError.title}. ${alertError.message}`), button('Retry', refresh));
       return list;
     }
-    if (snapshot.partial || snapshot.truncated) list.append(el('p', '', 'Partial alert history. Some alerts may be missing.'));
+    if (snapshot.partial || snapshot.truncated) list.append(el('p', '', historyScope()));
     const rows = openOnly ? findings.filter(isOpen) : findings;
     if (openOnly) list.append(el('p', '', `Open and reopened alerts · ${range.selectedOptions[0].textContent}`));
     if (openOnly && findings.some(a => a.state === 'unknown')) list.append(el('p', '', 'Alerts with unknown state are excluded.'));
@@ -246,14 +260,14 @@ window.Desktop = (() => {
     function update() {
       const focused = document.activeElement.dataset.result;
       const commands = Object.entries(titles).map(([id, title]) =>
-        [id, title, !routes.has(id) && missing[id] ? 'View availability' : 'Go to section', () => go(id)]);
+        [id, title, !routes.has(id) && missing[id] ? 'View availability' : '', () => go(id)]);
       if (!loading) commands.push(['refresh', problem ? 'Reconnect' : 'Refresh', 'Read local data', refresh]);
       if (!loading && snapshot?.newerError?.blocked) commands.push(['refresh', 'Read alerts from start',
         'Replace the loaded window with the earliest retained changes', () => {
           overlay.close();
           readSnapshot(false, true);
         }]);
-      if (snapshot) commands.push(['host', 'Local host', 'Agent details', host], ['bell', 'Notifications', 'Open alerts', notifications]);
+      if (snapshot) commands.push(['host', 'Local host', 'This device', host], ['bell', 'Notifications', 'Open alerts', notifications]);
       for (const mode of Object.keys(modes)) commands.push(['info', `${mode} mode`, 'View definition', () => describe(mode)]);
       const key = input.value;
       const needle = key.trim().toLowerCase();
@@ -386,6 +400,7 @@ window.Desktop = (() => {
     const root = byId('screen');
     const tools = byId('screen-tools');
     const scroll = keepScroll ? main.scrollTop : 0;
+    if (root.contains(notice)) main.prepend(notice);
     root.classList.toggle('enter', !keepScroll && byId('screen-title').textContent !== titles[route]);
     root.replaceChildren();
     tools.replaceChildren();
@@ -396,6 +411,7 @@ window.Desktop = (() => {
     }
     byId('screen-title').textContent = titles[route];
     byId('range-control').hidden = !['overview', 'alerts'].includes(route);
+    placeNotice();
     if (loading && !snapshot) {
       root.append(message('refresh', 'Reading local data…', 'Checking the agent and loading alert records.'));
     } else if (problem) {
@@ -403,16 +419,28 @@ window.Desktop = (() => {
     } else {
       const render = routes.get(route) || basic;
       try {
-        await render(root, { ...snapshot, selected, entering, signal, tools });
+        const pending = render(root, { ...snapshot, selected, entering, signal, tools });
+        placeNotice();
+        await pending;
         if (!signal.aborted) main.scrollTop = scroll;
       } catch (error) {
         if (signal.aborted) return;
         tools.replaceChildren();
+        if (root.contains(notice)) main.prepend(notice);
         root.replaceChildren(message('info', error?.title || 'View unavailable',
           error?.title ? error.message : 'Could not display this response.', button('Retry', refresh)));
         announce(`${titles[route]} unavailable`);
       }
     }
+  }
+
+  // A bounded alert list is local context, not a device-wide failure.
+  function placeNotice() {
+    const limited = !historyInfo.hidden;
+    const review = limited && route === 'overview' && main.querySelector('.ov-review');
+    notice.hidden = !noticeText.textContent || (limited && !review && route !== 'alerts');
+    if (review && notice.parentElement !== review) review.append(notice);
+    else if (!review && notice.parentElement !== main) main.prepend(notice);
   }
 
   function showStatus() {
@@ -427,15 +455,19 @@ window.Desktop = (() => {
       const error = snapshot.newerError;
       notes.push(`Partial alert history: ${error.title}. ${error.blocked ? `${error.message} ` : ''}Use Load newer alerts to retry.`);
       if (error.blocked) notes.push('To reset, use Ctrl K: Read alerts from start.');
-    } else if (snapshot?.partial) notes.push('Newer alert changes may be missing.');
-    if (snapshot?.truncated) notes.push(`History truncated. Up to ${snapshot.allAlerts.length} records retained, alerts before activity.`);
-    if ([s?.pipeline, s?.sensors, s?.capabilities, s?.coverage?.checks].some(list => list?.truncated)) notes.push('Agent status truncated.');
-    byId('notice-text').textContent = notes.join(' ');
+    }
+    if ([s?.pipeline, s?.sensors, s?.capabilities, s?.coverage?.checks].some(list => list?.truncated)) notes.push('Some monitoring details are unavailable.');
+    const scope = historyScope();
+    historyInfo.hidden = notes.length > 0 || !scope;
+    const parent = historyInfo.hidden ? notice : historyInfo;
+    if (noticeText.parentElement !== parent) parent.append(noticeText);
+    noticeText.textContent = notes.join(' ') || scope;
+    if (scope) notes.push(scope);
     const newer = byId('newer');
     if (!snapshot?.partial && document.activeElement === newer) main.focus();
     newer.hidden = !snapshot?.partial;
     newer.setAttribute('aria-disabled', String(loading));
-    byId('notice').hidden = !notes.length;
+    placeNotice();
     const failures = [problem, snapshot?.alertError, snapshot?.newerError, snapshot?.configError, viewError].filter(Boolean);
     const error = failures.find(e => e.title === 'Disconnected') || failures[0];
     const state = error?.title || (stale ? 'Stale snapshot' : loading ? 'Connecting…' : 'Connected');
@@ -444,7 +476,7 @@ window.Desktop = (() => {
     const running = snapshot?.config;
     const current = running && !stale && !loading && !['Disconnected', 'Stale snapshot'].includes(error?.title) &&
       items(s.pipeline).some(row => row.name === 'config.reloads' && row.value === running.generation);
-    const effective = current ? (running.effective_mode === 'audit' ? 'Rules: Audit' : 'Default: Off') : 'Not reported';
+    const effective = current ? (running.effective_mode === 'audit' ? 'Report only' : 'Default: Off') : 'Not reported';
     byId('effective').textContent = effective;
     byId('configured').textContent = current ? `Configured: ${running.configured_mode}` : 'Response mode';
     byId('modes').setAttribute('aria-label', `Response mode: ${effective}. ${byId('configured').textContent}. View definitions`);
@@ -454,7 +486,9 @@ window.Desktop = (() => {
     badge.setAttribute('aria-label', `${open} loaded open alerts`);
     for (const id of ['watcher', 'host']) byId(id).classList.toggle('connected', connected);
     for (const id of ['watcher', 'bell']) byId(id).classList.toggle('attention', Boolean(open));
-    byId('bell').setAttribute('aria-label', open ? `Notifications, ${open} loaded open alerts` : 'Notifications');
+    const bellLabel = open ? `Notifications, ${open} loaded open alerts` : 'Notifications';
+    byId('bell').title = scope ? `${bellLabel}. Limited alert history` : bellLabel;
+    byId('bell').setAttribute('aria-label', bellLabel);
     byId('refresh').setAttribute('aria-disabled', String(loading));
     byId('host').disabled = byId('bell').disabled = !s;
     range.disabled = !s || Boolean(snapshot.alertError);
@@ -578,7 +612,7 @@ window.Desktop = (() => {
   document.addEventListener('DOMContentLoaded', () => {
     for (const [group, entries] of Object.entries(groups)) {
       const section = byId('sections');
-      section.append(el('h2', '', group));
+      section.append(el('h2', 'sr-only', group));
       for (const [id, label] of Object.entries(entries)) {
         const node = button(label, () => go(id));
         node.prepend(icon(id, 18));
@@ -597,11 +631,11 @@ window.Desktop = (() => {
     byId('modes').prepend(icon('shield', 18));
     byId('modes').addEventListener('click', () => describe());
     for (const [id, name, run] of [
-      ['host', 'down', host], ['refresh', 'refresh', refresh], ['bell', 'bell', notifications],
+      ['host', 'info', host], ['refresh', 'refresh', refresh], ['bell', 'bell', notifications],
       ['close', 'close', () => overlay.close()], ['close-nav', 'close', () => menu.close()],
       ['menu', 'menu', () => { menu.append(byId('sidebar')); menu.showModal(); byId('close-nav').focus(); }]
     ]) {
-      byId(id).append(icon(name));
+      byId(id).append(icon(name, id === 'host' ? 16 : 18));
       byId(id).addEventListener('click', run);
     }
     menu.addEventListener('close', () => byId('console').prepend(byId('sidebar')));

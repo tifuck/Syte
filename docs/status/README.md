@@ -175,7 +175,7 @@ See [guest evidence](#network-guest-evidence) and [open gates](REMAINING.md#wave
   separate packet and outbound flow view above.
 - **What happened?** `agent.network_monitor = true` adds **Traffic & history**
   and [syte-ctl network](../../crates/ctl/README.md#network-evidence) evidence.
-  Check **Settings → Check network scope**, source checks and gaps before
+  Check **Settings → Monitoring → Network monitoring → Check network scope**, source checks and gaps before
   interpreting an empty page. Off at startup returns `coverage.enabled=false`
   with no records, even if a new opt-in awaits restart. A missing worker
   on an enabled run is `unavailable`. Older agents may lack `network.list`.
@@ -656,7 +656,9 @@ and restore, kills and firewall actions [remain unverified live](REMAINING.md#3-
   log, rules and settings. Overview and Settings share the CLI's health
   assessment and show coverage, delivery and the last manual scan summary.
   Startup probes mark required capabilities and show reported details.
-  Groups navigation and the Atlas overview lead to
+  Overview puts alerts before expandable history, process map and monitoring
+  details. Filters and Settings groups open on demand. Processes and Network lead with names when available; exact
+  keys remain in details. The sidebar links to
   [eight adaptive lists](../../crates/desktop/ui/README.md#list-pages). Page
   controls stay visible as the list resizes, independently of agent batches.
   Settings pairs each configured and effective mode label with its value.

@@ -1,6 +1,6 @@
 (() => {
   'use strict';
-  const { register, go, refresh, announce, show, el, button, text, items, icon, pager, ackSupport, acknowledge } = window.Desktop;
+  const { register, go, refresh, announce, show, el, button, text, items, icon, glyph, pager, ackSupport, acknowledge } = window.Desktop;
   const open = a => !a.activity && (a.state === 'open' || a.state === 'reopened');
   const filters = [
     ['All', a => !a.activity],
@@ -45,6 +45,7 @@
   const activityKind = row => row.body.alert.payload.category === 'integrity' ? 'Integrity' : 'First-seen';
   const tone = severity => ['high', 'critical'].includes(severity) ? 'hot' : severity === 'medium' ? 'warm' : '';
   const iso = ms => new Date(ms).toISOString();
+  const day = new Intl.DateTimeFormat('en', { timeZone: 'UTC', month: 'short', day: 'numeric', year: 'numeric' });
   const wall = ns => typeof ns === 'string' && /^\d{1,20}$/.test(ns) ?
     iso(Number(BigInt(ns) / 1000000n)).slice(0, 23).replace('T', ' ') : 'Unavailable';
   const integer = n => Number.isSafeInteger(n) && n >= 0 ? String(n) : 'Unavailable';
@@ -168,22 +169,18 @@
       return;
     }
     function emptyMessage(name) {
-      if (ctx.partial || ctx.truncated) {
-        const kind = name === 'Activity' ? 'activity' : name === 'All' ? 'alerts' : `${name.toLowerCase()} alerts`;
-        return `No ${kind} in the loaded records for this range. History is incomplete.`;
-      }
-      if (!ctx.allAlerts.length) return 'The agent returned no alerts or activity.';
-      if (name === 'Activity') return 'No activity in this range.';
-      if (!ctx.alerts.length) return 'No alerts in this range. Try All loaded.';
-      if (ctx.alerts.every(a => a.activity)) return 'No alerts in this range. Select Activity for first-seen paths and file content changes.';
-      return 'No matches. Select All to see other alert states.';
+      const kind = name === 'Activity' ? 'activity' : name === 'All' ? 'alerts' : `${name.toLowerCase()} alerts`;
+      const heading = `No ${kind} in this range`;
+      if (ctx.partial || ctx.truncated) return [`No ${kind} in the loaded records`, 'The history for this range may be incomplete.'];
+      if (!ctx.allAlerts.length) return ['No records to show', 'Syte returned no alerts or activity. Refresh to check again.'];
+      if (!ctx.alerts.length) return [heading, 'Choose All loaded to see records outside this time range.'];
+      if (name === 'Activity') return [heading, 'First-seen program paths and informational file changes appear here.'];
+      if (ctx.alerts.every(a => a.activity)) return [heading, 'Select Activity to see first-seen program paths and file changes.'];
+      return [heading, 'Select All to see alerts in other states.'];
     }
     const controls = el('div', 'alert-filters');
     controls.setAttribute('role', 'group');
     controls.setAttribute('aria-label', 'Alerts and activity');
-    const columns = el('div', 'alert-columns');
-    columns.setAttribute('aria-hidden', 'true');
-    for (const label of ['Finding', 'Severity', 'State', 'Last seen (UTC)']) columns.append(el('span', '', label));
     const list = el('div', 'alert-rows');
     list.setAttribute('role', 'group');
     let rows;
@@ -196,7 +193,7 @@
     }
     const pages = pager(list, ctx.signal, { label: 'Alerts', onTurn: move });
     arrowKeys(list, move);
-    rail.append(controls, columns, list, pages.footer);
+    rail.append(controls, list, pages.footer);
     for (const [name, matches] of filters) {
       const count = ctx.alerts.filter(matches).length;
       const choice = button(name, () => {
@@ -207,14 +204,15 @@
           go('alerts', null, { keepFilter: true });
           document.querySelector('.alert-filters [aria-pressed="true"]')?.focus();
         } else populate();
-        announce(!count ? emptyMessage(name) : name === 'Activity' ?
+        announce(!count ? emptyMessage(name).join('. ') : name === 'Activity' ?
           `${count} activity records loaded in this range` : `${name} alerts loaded in this range: ${count}`);
       });
       if (name === 'Activity') choice.title = 'First-seen executable paths and informational file content changes';
       choice.append(' ', el('span', '', count));
       controls.append(choice);
     }
-    controls.append(el('small', '', 'Latest first · Ctrl K for full ID'));
+    const timeLabel = el('small', '', 'Last seen · UTC');
+    controls.append(timeLabel);
     const today = iso(ctx.now).slice(0, 10);
     function populate() {
       const index = filters.findIndex(([name]) => name === filter);
@@ -223,10 +221,15 @@
       list.setAttribute('aria-label', `${label} by latest change. Use up and down arrows to browse. Times in UTC.`);
       pages.footer.setAttribute('aria-label', `${label} pages`);
       rows = ctx.alerts.filter(filters[index][1]);
+      timeLabel.hidden = !rows.length;
       const anchor = Math.max(0, rows.findIndex(row => row.id === queueId));
       list.replaceChildren();
-      columns.hidden = !rows.length;
-      if (!rows.length) list.append(note(emptyMessage(filter)));
+      if (!rows.length) {
+        const [heading, hint] = emptyMessage(filter);
+        const empty = el('div', 'alert-empty');
+        empty.append(icon('info', 22), el('h3', '', heading), note(hint));
+        list.append(empty);
+      }
       for (const [i, row] of rows.entries()) {
         const item = button('', () => {
           if (row.id === ctx.selected) move(i);
@@ -235,22 +238,29 @@
           if (active?.offsetWidth) active.focus();
           else document.querySelector('.alert-back')?.focus();
         }, 'alert-row');
+        if (row.state === 'acknowledged') item.classList.add('alert-reviewed');
         const when = iso(row.lastSeen);
         const date = when.slice(0, 10);
         const time = el('time');
         time.dateTime = when;
-        time.title = `${when.slice(0, 19).replace('T', ' ')} UTC`;
-        time.append(el('span', date === today ? 'alert-extended' : '', `${date} `),
-          el('span', date !== today ? 'alert-extended' : '', when.slice(11, 16)));
+        time.title = `Last seen ${when.slice(0, 19).replace('T', ' ')} UTC`;
+        time.setAttribute('aria-label', time.title);
+        if (date !== today) time.append(el('span', '', day.format(row.lastSeen)), ' ');
+        time.append(when.slice(11, 16));
         const attempt = connectionAttempt(row.body.alert);
         const object = findingObject(row, attempt);
         const title = findingTitle(row, attempt);
         const primary = row.activity && object ? object[1] : title;
-        const secondary = !object ? row.rule : row.activity ? `${row.rule} · ${title}` : `${object[1]} · ${row.rule}`;
-        if (object) item.title = `${object[0]}: ${object[1]} · ${title}`;
-        item.append(el('strong', '', primary), el('small', 'mono', secondary),
-          el('span', `alert-tag ${tone(row.severity)}`, titleCase(row.severity) || 'Unknown'),
-          el('span', 'alert-state', row.activity ? activityKind(row) : titleCase(row.state)), time);
+        item.title = [title, object && `${object[0]}: ${object[1]}`, row.rule].filter(Boolean).join(' · ');
+        const meta = el('small');
+        const state = row.state === 'unknown' ? 'State unknown' : titleCase(row.state);
+        const severity = el('span', `alert-tag ${tone(row.severity)}`, titleCase(row.severity) || 'Unknown');
+        severity.append(el('span', '', ' severity'));
+        meta.append(el('span', 'sr-only', `${row.rule} · `), severity,
+          el('span', 'alert-state', row.activity ? activityKind(row) : state));
+        if (object && !row.activity) meta.append(el('span', 'alert-target', object[1]));
+        const symbol = !row.activity ? 'alerts' : activityKind(row) === 'Integrity' ? 'files' : 'processes';
+        item.append(glyph(symbol, row.state === 'acknowledged' ? '' : tone(row.severity)), el('strong', '', primary), meta, time);
         item.tabIndex = i === anchor ? 0 : -1;
         if (row.id === ctx.selected) item.setAttribute('aria-current', 'true');
         list.append(item);
@@ -282,22 +292,18 @@
       }
     });
     copy.setAttribute('aria-label', row.activity ? 'Copy activity ID' : 'Copy alert ID');
-    bar.append(el('span', `alert-tag ${tone(row.severity)}`, titleCase(row.severity) || 'Severity unknown'),
+    bar.append(el('span', `alert-tag pill ${tone(row.severity)}`, titleCase(row.severity) || 'Severity unknown'),
       el('span', 'alert-state', row.activity ? 'Activity' : titleCase(row.state)));
-    const info = el('p', 'muted', `Last seen ${wall(evt.payload.evidence.last_seen ?? evt.ts_wall)} UTC · Rule `);
+    const when = wall(evt.payload.evidence.last_seen ?? evt.ts_wall);
+    const info = el('p', 'muted', `${when} UTC · Rule `);
     info.append(el('code', '', row.rule));
     identity.append(id, copy, feedback);
-    const context = el('div', 'alert-context');
-    context.id = 'alert-context';
-    context.append(info, identity);
-    const toggle = button('', () => {
-      toggle.setAttribute('aria-expanded', String(toggle.getAttribute('aria-expanded') !== 'true'));
-    }, 'alert-more');
-    toggle.setAttribute('aria-expanded', 'false');
-    toggle.setAttribute('aria-controls', context.id);
-    toggle.append(icon('right'), el('span', '', `${row.activity ? 'Activity' : 'Alert'} #${text(evt.event_id)}`),
-      el('small', 'mono', row.rule), el('span', '', row.activity ? 'Details' : 'ID & review'));
-    detail.append(el('h2', '', title), toggle, context);
+    const context = el('details', 'alert-context');
+    const toggle = el('summary');
+    toggle.append(el('span', '', `Last seen ${day.format(row.lastSeen)} at ${when.slice(11, 16)} UTC`),
+      el('span', '', row.activity ? 'Record ID' : 'ID & review'));
+    context.append(toggle, info, identity);
+    detail.append(el('h2', '', title), context);
     return context;
   }
 
@@ -357,10 +363,10 @@
   function processNode(proc, role) {
     const snap = proc?.snapshot;
     const pid = integer(proc?.key?.pid);
-    const name = snap?.name != null ? text(snap.name) : snap?.exe != null ? text(snap.exe) : 'Process';
+    const name = snap?.name != null ? text(snap.name) : snap?.exe != null ? text(snap.exe) : 'Name not recorded';
     const args = items(proc?.argv).slice(0, 256).map(arg => JSON.stringify(text(arg))).join(' ');
     return {
-      role, name, label: `PID ${pid}`,
+      role, name, label: `PID ${pid}`, icon: 'processes',
       fields: [['Process', name], ['PID', pid], ['Start (ns)', text(proc?.key?.start_ns)],
         ['Executable', text(snap?.exe)], ['Effective UID', snap?.creds && text(snap.creds.euid)],
         ['Parent', snap?.parent && `${integer(snap.parent.pid)}@${text(snap.parent.start_ns)}`],
@@ -380,13 +386,13 @@
     const unconfirmed = !attempt && networkRule(evt.payload.rule_id);
     const role = attempt ? 'Connection attempt' : unconfirmed ? 'Network evidence' : 'Connection';
     for (const conn of items(ev.connections).slice(0, 16)) {
-      related.push({ role, name: text(conn?.remote ?? conn?.local),
+      related.push({ role, name: text(conn?.remote ?? conn?.local), icon: 'network',
         label: attempt ? 'TCP attempt · outbound' : [text(conn?.protocol), !unconfirmed && conn?.direction && text(conn.direction)].filter(Boolean).join(' · '),
         fields: [[attempt ? 'Attempted destination' : 'Remote', text(conn?.remote)], ['Local', text(conn?.local)],
           ['Protocol', text(conn?.protocol)], ['Direction', text(conn?.direction)]] });
     }
     for (const file of items(ev.files).slice(0, 16)) {
-      related.push({ role: 'File', name: text(file?.path), label: 'File',
+      related.push({ role: 'File', name: text(file?.path), label: 'File', icon: 'files',
         fields: [['Path', text(file?.path)], ['File ID', text(file?.id)], ['SHA-256', text(file?.sha256)]] });
     }
     return { lineage, related };
@@ -396,13 +402,6 @@
     const node = document.createElementNS('http://www.w3.org/2000/svg', name);
     for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
     return node;
-  }
-
-  function mark() {
-    const svg = svgElement('svg', { viewBox: '0 0 36 36', 'aria-hidden': true });
-    svg.append(svgElement('path', { d: 'M18 2 32 10V26L18 34 4 26V10Z' }),
-      svgElement('circle', { cx: 18, cy: 18, r: 3 }));
-    return svg;
   }
 
   // Branches connect evidence to the finding, not inferred children or socket owners.
@@ -416,14 +415,13 @@
     return svg;
   }
 
-  function graph({ lineage, related }, severity) {
-    const heading = lineage.length ? `${lineage.length} in lineage` : 'No lineage reported';
-    const section = card('Process lineage', related.length ? `${heading} · ${related.length} related` : heading);
+  function graph({ lineage, related }) {
+    const section = card(lineage.length ? 'Process lineage' : 'Related evidence');
     if (!lineage.length && !related.length) {
       section.append(note('No process, connection or file evidence was supplied.'));
       return section;
     }
-    const view = el('div', `alert-chain ${tone(severity)}`);
+    const view = el('div', 'alert-chain');
     const diagram = el('div', 'alert-diagram');
     const inspector = el('div', 'alert-inspector');
     inspector.hidden = true;
@@ -448,8 +446,10 @@
       choice.setAttribute('aria-pressed', 'false');
       if (node.role === 'Process') choice.classList.add('subject');
       const label = el('span');
-      label.append(el('strong', '', node.name), el('small', 'mono', node.label));
-      choice.append(el('small', 'alert-role', node.role), mark(), label);
+      choice.title = `${node.role}: ${node.name} · ${node.label}`;
+      label.append(el('strong', '', node.name), el('small', '', node.role));
+      if (node.label !== node.role) label.append(el('span', 'sr-only', node.label));
+      choice.append(icon(node.icon, branch ? 20 : 24), label);
       return choice;
     }
     for (const proc of lineage) diagram.append(inspect(proc, false));
@@ -461,18 +461,22 @@
     }
     view.append(diagram);
     section.append(view, inspector);
-    section.append(note(related.length ? 'Branches show related evidence, not ownership. Select a node to inspect it.' :
-      'Select a process to inspect its recorded details.'));
+    if (related.length && lineage.length) section.append(note('Branches show related evidence, not ownership. Select an item for details.'));
+    else if (lineage.length !== 1) section.append(note('Select an item for its recorded details.'));
     return section;
   }
 
   function tree({ lineage, related }) {
-    const section = card('Process tree', 'Recorded at detection · oldest ancestor first');
+    const section = card('Process tree', 'At the time of detection');
+    section.classList.add('alert-tree');
     if (!lineage.length) section.append(note('No process lineage was recorded.'));
+    else if (lineage.length > 1) section.append(note('Oldest ancestor first.'));
     for (const node of [...lineage, ...related]) {
+      if (node === related[0]) section.append(el('h3', '', 'Related evidence'));
       const item = el('details');
       const summary = el('summary');
-      summary.append(icon('right'), el('small', '', node.role), el('strong', '', node.name), el('small', 'mono', node.label));
+      summary.title = `${node.name} · ${node.label}`;
+      summary.append(icon(node.icon, 18), el('strong', '', node.name), el('small', '', node.role));
       item.append(summary, facts(node.fields));
       section.append(item);
     }
@@ -525,23 +529,26 @@
     const evt = alert.body.alert;
     const ev = evt.payload.evidence;
     const headerDate = wall(ev.last_seen ?? evt.ts_wall).slice(0, 10);
-    const section = card('Timeline', sequence ? 'Observation times · UTC · evidence order' : 'UTC · evidence order');
+    const section = card(compact ? 'What happened' : 'Timeline', 'In evidence order · UTC');
     if (sequence) {
       section.classList.add('alert-sequence');
       section.append(sequence.issue ? warning(sequence.issue) : el('p', '', sequence.summary));
     }
-    const severity = tone(alert.severity);
-    if (severity) section.classList.add(severity);
     const list = el('ol');
-    function add(ns, label, extra, highlighted = false) {
+    const sources = [];
+    function add(ns, label, extra, source, highlighted = false) {
       const item = el('li', highlighted ? 'alert-match' : '');
       const date = wall(ns);
-      const stamp = el('time', 'mono', date === 'Unavailable' ? 'No time' : date.slice(11));
+      const stamp = el('time', '', date === 'Unavailable' ? 'No time' : date.slice(11));
       if (date !== 'Unavailable' && (!compact || date.slice(0, 10) !== headerDate)) {
         stamp.prepend(el('small', '', date.slice(0, 10)));
       }
       const content = el('div', '', label);
-      if (extra) content.append(el('small', 'mono', compact && !sequence && !attempt && extra.length > 84 ? `${extra.slice(0, 80)}…` : extra));
+      if (extra) content.append(el('small', '', compact && !sequence && !attempt && extra.length > 84 ? `${extra.slice(0, 80)}…` : extra));
+      if (source) {
+        if (compact) sources.push([label, source]);
+        else content.append(el('small', 'mono', source));
+      }
       item.append(stamp, content);
       list.append(item);
     }
@@ -549,73 +556,80 @@
     let hasFileActor = false;
     for (const { ref, event } of visible) {
       if (!event) {
-        add(null, 'Cited event unavailable', `${text(ref?.boot_id)}/${text(ref?.event_id)}`);
+        add(null, 'Cited event unavailable', null, `${text(ref?.boot_id)}/${text(ref?.event_id)}`);
         continue;
       }
-      const context = event.payload?.path ?? event.payload?.remote ?? event.proc?.snapshot?.name;
       const key = event.proc?.key;
-      const file = typeof event.kind === 'string' && event.kind.startsWith('file.');
-      let actor = event.proc && `PID ${integer(key?.pid)}`;
-      if (file) {
-        const known = window.Agent.processKey(key);
+      const snap = event.proc?.snapshot;
+      const known = window.Agent.processKey(key);
+      const source = [`${text(event.kind)} · #${text(event.event_id)}`];
+      const who = known ? `PID ${key.pid}, start ${key.start_ns} ns` : 'Process unknown';
+      if (typeof event.kind === 'string' && event.kind.startsWith('file.')) {
         hasFileActor ||= known;
-        actor = known ? `File actor: PID ${key.pid}, start ${key.start_ns} ns` : 'File actor unknown';
+        source.push(known ? `File actor: ${who}` : 'File actor unknown');
+      } else if (event.proc || sequence || attempt) source.push(who);
+      let context = event.payload?.path ?? event.payload?.remote ?? snap?.name;
+      let label = text(event.kind);
+      switch (event.kind) {
+        case 'process.exec':
+          label = 'Program executed';
+          context = snap?.exe ?? (sequence ? null : snap?.name);
+          source.push(`Executable ID ${text(snap?.exe_id)}`);
+          break;
+        case 'net.connect':
+          label = attempt ? 'Connection attempted' : 'Network event';
+          context = event.payload?.remote;
+          source.push(text(event.payload?.protocol), text(event.payload?.direction));
+          break;
+        case 'file.create':
+        case 'file.rename_to':
+        case 'file.write_close':
+          label = event.kind === 'file.create' ? 'File appeared at this path' :
+            event.kind === 'file.rename_to' ? 'Rename observed · destination' : 'Write-close observed';
+          context = event.payload?.path;
+          source.push(`File ID ${text(event.payload?.id)}`);
+          break;
       }
-      if (sequence || attempt) {
-        const snap = event.proc?.snapshot;
-        const who = window.Agent.processKey(key) ? `PID ${key.pid}, start ${key.start_ns} ns` : 'Process unknown';
-        const source = `${text(event.kind)} · #${text(event.event_id)}`;
-        if (event.kind === 'process.exec') {
-          add(event.ts_wall, 'Program executed', `${text(snap?.exe)} · Executable ID ${text(snap?.exe_id)} · ${who} · ${source}`);
-          continue;
-        }
-        if (event.kind === 'net.connect') {
-          const peer = event.payload;
-          add(event.ts_wall, attempt ? 'Connection attempted' : 'net.connect',
-            `${text(peer?.remote)} · ${text(peer?.protocol)} · ${text(peer?.direction)} · ${who} · ${source}`);
-          continue;
-        }
-        if (event.kind === 'file.write_close' || event.kind === 'file.rename_to') {
-          const label = event.kind === 'file.rename_to' ? 'Rename observed · destination' : 'Write-close observed';
-          add(event.ts_wall, label, `${text(event.payload?.path)} · File ID ${text(event.payload?.id)} · ${who} · ${source}`);
-          continue;
-        }
-      }
-      add(event.ts_wall, text(event.kind), [actor, context != null && text(context),
-        !compact && `#${text(event.event_id)}`].filter(Boolean).join(' · '));
+      add(event.ts_wall, label, context != null && text(context), source.join(' · '));
     }
-    if (visible.length < cited.length) section.append(note(`Showing 4 of ${cited.length} citations. Open Timeline for all.`));
+    add(ev.first_seen ?? evt.ts_wall, 'First match', compact ? null : alert.rule, null, true);
+    if ((Number.isSafeInteger(evt.payload.count) && evt.payload.count > 1) ||
+      (ev.last_seen && ev.last_seen !== (ev.first_seen ?? evt.ts_wall))) {
+      add(ev.last_seen ?? evt.ts_wall, 'Last match', null, null, true);
+    }
+    section.append(list);
+    if (visible.length < cited.length) section.append(note(`Showing 4 of ${cited.length} events. Open Timeline for all.`));
     if (!cited.length) section.append(note('No source events cited.'));
     if (alert.rule === 'LNX-PERSIST-0005') {
       section.append(note('A file report can arrive after the process starts another program. These observations do not identify the writer or the exact time of the change.'));
-    } else if (hasFileActor) section.append(note('The file actor is the process observed for that event, not necessarily the writer.'));
-    add(ev.first_seen ?? evt.ts_wall, 'First match', alert.rule, true);
-    if ((Number.isSafeInteger(evt.payload.count) && evt.payload.count > 1) ||
-      (ev.last_seen && ev.last_seen !== (ev.first_seen ?? evt.ts_wall))) {
-      add(ev.last_seen ?? evt.ts_wall, 'Last match', null, true);
-    }
-    section.append(list);
+    } else if (hasFileActor) section.append(note('The process recorded with a file event may not have written the file.'));
     const state = alert.body.state;
     if (state?.acknowledged) {
       const ack = state.acknowledged;
       section.append(note(`Acknowledged by ${user(ack.by)} at ${wall(ack.at)} UTC.`));
-    } else if (alert.state === 'reopened') section.append(note('Reopened after another match following acknowledgement.'));
-    else if (!state) section.append(note('The agent did not report acknowledgement state.'));
+    } else if (alert.state === 'reopened') section.append(note('A new match reopened this alert after it was acknowledged.'));
+    else if (!state) section.append(note('Syte did not report whether this alert was acknowledged.'));
     if (!compact && state) {
       const history = items(state.history);
-      section.append(el('h3', '', 'Audit history · store order'));
+      section.append(el('h3', '', 'Review history'));
+      if (history.length > 1) section.append(note('Shown in the order recorded.'));
       if (state.history?.truncated || history.length > 16) section.append(warning('Earlier audit records omitted.'));
-      if (!history.length) section.append(note('No audit records returned.'));
+      if (!history.length) section.append(note('Syte returned no review records for this alert.'));
       const audit = el('ol');
       for (const record of history.slice(-16)) {
         const line = el('li');
         const who = record?.user ? `${text(record.actor)} · ${user(record.user)}` : text(record?.actor);
-        line.append(el('time', 'mono', wall(record?.at)), el('span', '', `${text(record?.action)} · ${who}`));
+        const action = record?.action === 'alert.acknowledge' ? 'Acknowledged' :
+          record?.action === 'alert.reopen' ? 'Reopened' : text(record?.action);
+        const entry = el('div', '', action);
+        entry.append(el('small', '', who));
+        if (action !== text(record?.action)) entry.append(el('small', 'mono', text(record.action)));
+        line.append(el('time', '', wall(record?.at)), entry);
         audit.append(line);
       }
       section.append(audit);
     }
-    return section;
+    return { section, sources };
   }
 
   function guidance(row, object, attempt) {
@@ -625,24 +639,24 @@
     switch (p.rule_id) {
       case 'fim:content-changed':
         if (p.category !== 'integrity') return;
-        return 'Content changed between observations of this path. The previous file ID is unknown. Compare the change with expected updates or maintenance. It does not establish who wrote the contents or whether they are malicious.';
+        return 'Content changed at this path since the last check. Was there an update or planned maintenance? This does not tell us who made the change or whether it was harmful.';
       case 'LNX-EXEC-0009':
-        return 'After its 24-hour learning period, Syte saw a program run at a path it had not recorded on this host. First seen does not mean the file is new or malicious. Check for a recent update or build and look at the parent process.';
+        return 'After 24 hours of learning, Syte saw a program run from a path it hadn’t seen on this device. This does not mean the file is new or harmful. Check for a recent update or build and look at what started the program.';
       case 'LNX-EXEC-0001':
-        return 'Network sockets on both shell input and output can allow remote control. Check whether the parent service normally starts a shell this way. The match does not show that commands arrived.';
+        return 'The shell can receive input and send output over the network. This can allow remote control, but doesn’t show that commands arrived. Check whether the service normally starts a shell this way.';
       case 'LNX-EXEC-0004':
         return 'Bash received a script path in /dev/shm, a shared writable area. Check the arguments and parent for a build or maintenance job. The arguments do not show that the script ran.';
       case 'LNX-EXEC-0008':
         return 'Programs rarely run from /dev/shm, a shared writable area. Check the executable and parent against expected builds or tests. The path alone does not establish malicious content.';
       case 'LNX-C2-0001':
         if (!attempt) return 'The cited events do not confirm an outbound attempt. Check the process, destination and rule context.';
-        return 'The destination IP matched an indicator list. The attempt does not prove contact or data transfer. Check the process, destination and port. Verify that the list entry is current.';
+        return 'The destination is on a list of IP addresses to watch. Check the program, address and port, and verify that the list entry is current. The attempt does not prove contact or data transfer.';
       case 'LNX-C2-0002':
         if (!attempt) return 'Check the cited events before linking the process to network activity.';
-        return 'The destination falls outside the rule’s excluded ranges but may still be on this host. The attempt does not prove contact or malware. Check the process, parent and destination against expected builds or tests.';
+        return 'Check the program, what started it and the destination against expected builds or tests. The address falls outside the rule’s excluded ranges but may still be on this host. The attempt does not prove contact or malware.';
       case 'LNX-C2-0003':
         if (!attempt) return 'Check the cited executable ID, fileless marker and network event before linking these observations.';
-        return 'Check the parent and destination against expected updates or sandbox activity. A process can switch programs. The attempt does not prove contact, identify which program made it or establish malware.';
+        return 'Check for expected updates or sandbox activity. Compare what started the process and where it tried to connect. A process can switch programs. The attempt does not prove contact, identify which program made it or establish malware.';
       case 'LNX-PERSIST-0006':
         return 'Compare this system shell startup or crontab path with planned package and administrator updates. The event does not identify the writer or show that a command ran.';
       case 'LNX-PERSIST-0007':
@@ -673,22 +687,37 @@
     if (p.rule_id.startsWith('yara:')) return 'A YARA rule matched file content. Check the rule and file source. A match alone does not show the file ran.';
   }
 
-  function explanation(row) {
+  function explanation(row, { sequence, attempt }) {
+    const object = sequence && !attempt ? null : findingObject(row, attempt);
+    const advice = guidance(row, object, attempt);
+    const count = row.body.alert.payload.count;
+    const matches = Number.isSafeInteger(count) && count > 0 ? `${count} ${count === 1 ? 'match' : 'matches'}` : null;
+    const section = card(row.activity ? `${activityKind(row)} activity` : 'What to review', matches);
+    if (object) {
+      const path = el('p', 'alert-object');
+      path.append(el('span', 'muted', `${object[0]}: `), el('code', '', object[1]));
+      section.append(path);
+    }
+    section.append(el('p', 'alert-guidance', advice || 'Compare the time and any programs or files listed here with what you were doing on this device.'));
+    if (matches && count > 1) section.append(note('The evidence describes the first match.'));
+    return section;
+  }
+
+  function matchDetails(row, sources) {
     const p = row.body.alert.payload;
     const ev = p.evidence;
-    const section = card(row.activity ? `${activityKind(row)} activity` : 'Why it alerted');
-    const rule = el('p', '', 'Rule ');
-    rule.append(el('code', '', text(p.rule_id)), Number.isSafeInteger(p.count) && p.count > 0 ?
-      ` matched ${p.count === 1 ? 'once' : `${p.count} times`}.` : ' matched.');
-    if (Number.isSafeInteger(p.count) && p.count > 1) rule.append(' Evidence reflects the first match.');
-    const entries = [['Category', text(p.category)], ['Confidence', text(p.confidence)], ['User', user(ev.user)],
+    const details = el('details', 'alert-facts');
+    const entries = [['Rule', row.rule], ['Category', text(p.category)], ['Confidence', text(p.confidence)], ['User', user(ev.user)],
       ['Login from', ev.login_ip && text(ev.login_ip)], ['ATT&CK', items(p.attack).slice(0, 16).map(text).join(', ') || 'Not reported']];
     const labels = p.rule_id === 'fim:content-changed' && p.category === 'integrity' ? integrityFields : null;
     for (const part of items(ev.dedupe?.object).slice(0, 4)) {
       entries.push([labels?.get(part?.field) ?? text(part?.field), text(part?.value)]);
     }
-    section.append(rule, facts(entries), note('No numeric score reported. Response mode and administrator actions are unavailable here.'));
-    return section;
+    if (labels) entries.push(['Previous file ID', 'Unknown']);
+    details.append(el('summary', '', 'Rule and evidence details'), facts(entries));
+    if (sources.length) details.append(facts(sources));
+    details.append(note('No numeric score reported. Response mode and administrator actions are unavailable here.'));
+    return details;
   }
 
   function raw(evt, cited) {
@@ -773,20 +802,13 @@
       }
       panel.setAttribute('aria-labelledby', strip.children[index].id);
       if (index === 0) {
-        const history = timeline(data.alert, review, true);
-        const pair = el('div', 'alert-pair');
-        if (!sequence) pair.append(history);
-        pair.append(explanation(data.alert));
-        panel.replaceChildren(graph(nodes, data.alert.severity), pair);
-        const object = sequence && !attempt ? null : findingObject(data.alert, attempt);
-        const advice = guidance(data.alert, object, attempt);
-        if (advice) panel.prepend(el('p', 'alert-guidance', advice));
-        if (sequence) panel.prepend(history);
-        if (object) {
-          const path = el('p', 'alert-object');
-          path.append(el('span', 'muted', `${object[0]}: `), el('code', '', object[1]));
-          panel.prepend(path);
-        }
+        const { section, sources } = timeline(data.alert, review, true);
+        const details = matchDetails(data.alert, sources);
+        panel.replaceChildren(explanation(data.alert, review));
+        if (sequence) panel.prepend(section);
+        else if (cited.length) panel.append(section);
+        else details.append(section);
+        panel.append(graph(nodes), details);
         const subject = panel.querySelector('.alert-node.subject');
         if (subject) {
           const view = subject.closest('.alert-chain');
@@ -798,7 +820,7 @@
           view.scrollTop = subject.offsetTop + subject.offsetHeight / 2 - view.clientHeight / 2;
         }
       } else if (index === 1) panel.replaceChildren(tree(nodes));
-      else if (index === 2) panel.replaceChildren(timeline(data.alert, review, false));
+      else if (index === 2) panel.replaceChildren(timeline(data.alert, review, false).section);
       else panel.replaceChildren(raw(evt, cited));
       if (scrolled) panel.scrollIntoView({ block: 'start' });
     }
@@ -847,7 +869,6 @@
       const row = root.querySelector('.alert-row[tabindex="0"]');
       (row || root.querySelector('.alert-filters [aria-pressed="true"]') || root.querySelector('.alert-rail button'))?.focus();
     }, 'alert-back');
-    back.prepend(icon('right'));
     bar.append(back);
     article.append(bar, detail);
     page.append(article);

@@ -8,7 +8,7 @@ The window neither starts nor stops the agent. See [ADR-0021](../../docs/decisio
 This guide describes the 0.1.6 client in the pack v12 source tree.
 The `v0.1.5` tag uses pack v10. Use matching client and CLI builds.
 
-The bundled app is read-only. Use the Groups sidebar for Overview (Atlas),
+The bundled app is read-only. Use the sidebar for Overview,
 Alerts, Processes, Network, Files, Quarantine, Allowlist, Response log,
 Rules or Settings. **Respond** groups records, not actions. Mode buttons
 explain policy; rule list preferences affect only this window. There is no
@@ -28,6 +28,12 @@ ordinary Ctrl+K search and bell use records retained in this window, not
 a query of the whole store. The badge and bell count open and reopened
 alerts in range, not Activity, unknown states or incidents.
 
+Overview shows monitoring status and up to three open alerts. Choose an alert
+or expand **Alert history** to investigate a time period. Open **Process map** for
+observed programs grouped by parent, or **Monitoring details** for startup
+checks, sensor totals and gaps. Use the plus and minus controls to show or
+hide details. The status is not a guarantee that the device is safe.
+
 In Alerts, choose **Activity** to inspect low-confidence first-seen paths
 and informational `fim:content-changed` integrity records separately from
 **All**, **Open** and **Acknowledged**. A first-seen path need not be a new
@@ -36,7 +42,9 @@ was malicious. Other integrity alerts still count for review. A refresh
 makes up to four list requests, starting at 100 changes per page. It
 continues past full Activity pages while time permits and retries oversized
 pages with smaller limits. It retains up to 200 records, alerts first.
-**Load newer alerts** advances through changes, oldest first. An unreadable
+**Limited alert history** explains the window on Overview and Alerts.
+Notifications also show limits and offer **Load newer alerts** when the
+last page filled. This advances through changes, oldest first. An unreadable
 record or broken cursor stops catch-up before that page. Retry explicitly;
 for a blocked continuation, Ctrl+K → **Read alerts from start** replaces
 the window from the earliest retained changes. **All loaded** removes the
@@ -73,12 +81,13 @@ expected activity. These events do not prove connection success, enablement
 or malware.
 
 **Connected** describes reads, not health or complete coverage. Check
-**Local host** for the snapshot time. A failed status refresh hides the
+**This device** for the snapshot time. A failed status refresh hides the
 snapshot; reconnect rather than treating it as an offline view. A failed
 alert continuation can leave previous records visible with a warning.
 Refresh stale or partial results; a missing count is not zero.
 
-Overview and Settings show required and optional **Coverage checks**.
+Open **Monitoring details** on Overview or **Monitoring → Coverage and alert delivery**
+in Settings for required and optional **Coverage checks**.
 **Last successful check** names the [operation](../../docs/architecture/OVERVIEW.md#last-successful-checks)
 when its age is known. This is history at the snapshot, not current health
 or proof that a notification appeared.
@@ -90,7 +99,8 @@ losses since startup; recovery cannot account for earlier gaps.
 **Last manual scan** reports matches and gaps, not file names. A complete
 scan can include matches. Queued findings do not confirm stored alerts.
 
-In **Network**, open **Recent activity** and choose **TCP outcomes** or
+In **Network**, expand the sample details or limits next to **Filters**
+for **IP checks** and **Recent activity**. Choose **TCP outcomes** or
 **UDP / DNS**. When reported, **Drop sources** and **Failed stats reads**
 show [gaps since startup](../../docs/architecture/LINUX-SENSORS.md#udp-gaps),
 not counts for the displayed packets. The **UDP** filter in the main list
@@ -105,7 +115,12 @@ For `LNX-C2-0002` (shared-memory path) and
 with expected builds or updates. Check each rule's effective mode separately.
 Neither confirms when an executable was unlinked.
 
-**Processes** lists observed lifetimes, not a complete inventory. Possible
+**Filters** reveals sorting and grouping on Processes, Network and Files
+where available. On Rules it opens status and mode filters.
+
+**Processes** lists observed lifetimes, not a complete inventory. Look for
+a program name, then open **Technical details** for the process ID and
+start key. Names alone cannot identify a process. Possible
 alert links use all retained non-Activity alerts for this host and boot,
 not just the selected range. **Files** lists sampled executable metadata per
 process, not a disk inventory or a file-change log. Network and Files may
@@ -115,7 +130,9 @@ reuse a cached sample. Check its age and coverage separately from status.
 it cannot list vault contents. **Allowlist** shows stored entries, not
 necessarily effective policy.
 
-Network shows sampled holders. **Established** and **Pending (SYN)**
+Network shows sampled holders by executable name when available, falling
+back to the reported service or an unnamed application. Select a row for
+full addresses, process identity and other details. **Established** and **Pending (SYN)**
 filter TCP states, not event outcomes. UDP has no TCP state. A peer does
 not establish direction, data transfer or history. Samples trigger no
 alerts or actions. Holders are not joined to `net.connect` attempts.
@@ -130,10 +147,10 @@ not establish whether monitoring is active.
 
 ### Network → Traffic & history
 
-This is a separate, read-only `network.list` snapshot. **Socket holders**
+This is a separate, read-only `network.list` snapshot. **Network sample**
 returns to the sampled connections and listeners even when an older agent
 or CLI cannot serve this request. No holder or legacy packet count is
-used to fill in missing evidence. **Settings → Check network scope** shows
+used to fill in missing evidence. **Settings → Monitoring → Network monitoring → Check network scope** shows
 only the policy, checks, reasons, ages and losses from a fresh network read.
 No option changes collection. An administrator controls `agent.network_monitor`,
 `agent.network_accounting`, `agent.network_detection`, `agent.udp_monitor`,
@@ -150,7 +167,7 @@ a restart. Opt-ins do not prove a working sensor.
   have no connection or operation direction. The traffic window does
   not affect them. Never add these numbers across pages, sources or
   intervals. **History for caller** filters by the exact process lifetime.
-- **Window rates** groups the measured deltas by verified caller image ID, or
+- **Recent traffic** groups the measured deltas by verified caller image ID, or
   exact PID@start when the image is unknown. Unattributed deltas stay
   separate. Socket counters are never assigned to the original connector.
   Sent and received here are window subtotals for whole reported intervals
@@ -206,7 +223,7 @@ a restart. Opt-ins do not prove a working sensor.
   DNS names are not visible. Names and address context are not stored
   in this history. Paging history never pages the traffic or DNS windows.
 
-Review **Scope & gaps** before comparing totals. On a reported pause,
+Expand **Coverage** above the results before comparing totals. On a reported pause,
 disable, scope change, lost cursor or failed read the previous results are
 cleared. Hiding the window or reaching the one-minute snapshot limit also
 clears this view. Refresh to check current access. Pausing does not mean

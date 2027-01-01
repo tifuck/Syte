@@ -1,49 +1,47 @@
-.settings-view {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--gap);
-  padding: 20px var(--gutter);
-  max-width: 1320px;
-  margin: auto;
-}
-.settings-view header { grid-column: 1 / -1; }
-.settings-view header h2 { margin-bottom: 4px; }
-.settings-view .settings-stack { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
-.settings-view section { padding: 16px; }
-.settings-view section > * + * { margin-top: 12px; }
-.settings-view h3 {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 0 16px 12px;
-  margin: 0 -16px;
-  border-bottom: 1px solid var(--line2);
-}
-.settings-view h3 .icon, .settings-view dt { color: var(--muted); }
-.settings-view details p { margin: 6px 0; }
-.settings-view p, .settings-view .mono, .settings-view dt { font-size: 13px; line-height: 1.55; }
-.settings-view dl { display: grid; grid-template-columns: minmax(0, 40%) minmax(0, 1fr); gap: 12px; }
-.settings-view .settings-mode {
-  place-self: center start;
-  background: var(--raise);
+.settings-view section { padding: 20px; }
+.settings-view section > * + * { margin-top: 14px; }
+.settings-view p.muted, .settings-view .mono { font-size: 13px; }
+.settings-view .shell-details > :not(summary) { margin-bottom: 14px; }
+.settings-view .shell-details > :empty { margin-bottom: 0; }
+.settings-view h4 { margin: 18px 0 0; font-weight: 600; }
+.settings-view .net-scope p + p { margin-top: 8px; }
+.settings-view dl { display: grid; grid-template-columns: minmax(0, 48%) minmax(0, 1fr); gap: 10px 14px; align-items: baseline; }
+.settings-view dt { color: var(--muted); }
+.settings-mode, .settings-configured { text-transform: capitalize; }
+.settings-mode {
+  justify-self: start;
   padding: 3px 12px;
   border-radius: 99px;
-  font-weight: 600;
+  background: var(--raise);
+  font-weight: 550;
 }
-.settings-view .settings-audit { color: var(--mid); }
-.settings-view .settings-mode.settings-audit { background: rgb(242 179 61 / 12%); }
-.settings-view label {
+.settings-group > summary:hover { color: var(--text); }
+.settings-audit { color: var(--mid); }
+.settings-view label, .settings-actions {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px 12px;
 }
-.settings-view select { width: 150px; }
-.settings-view button .icon { margin-left: 6px; }
-@media (max-width: 960px) {
+.settings-view label { justify-content: space-between; }
+.settings-view select { width: 160px; }
+.settings-open { color: var(--accent); background-color: var(--tint); border-color: transparent; font-weight: 550; }
+.settings-view { max-width: var(--content-width); margin: auto; padding: 8px var(--gutter) var(--gutter); }
+.settings-group { margin-bottom: 12px; padding-inline: 20px; background: var(--panel); border-radius: 20px; }
+.settings-group > summary { min-height: 84px; gap: 16px; }
+.settings-group > summary::before { order: 1; }
+.settings-group > summary small { margin-left: auto; text-align: right; }
+.settings-group > :not(summary) { margin-bottom: 18px; }
+.settings-group > details { margin-bottom: 0; }
+.settings-view h3 { display: flex; align-items: center; gap: 16px; font-size: 16px; }
+.settings-view h3 .icon { box-sizing: content-box; padding: 11px; color: var(--muted); background: var(--raise); border-radius: 12px; }
+@media (max-width: 1020px) {
+  .settings-view section { padding: 16px; }
   .settings-view select { width: 136px; }
+  .settings-view dl:has(.settings-mode) { grid-template-columns: minmax(0, 1fr) auto; }
+  .settings-view section > * + * { margin-top: 12px; }
 }
-@media (max-width: 939px) {
-  .settings-view { grid-template-columns: minmax(0, 1fr); }
+@media (max-height: 650px) {
+  .settings-view { padding-block: 10px; }
 }
+@media (max-height: 499px) { .settings-group > summary { min-height: 58px; } }

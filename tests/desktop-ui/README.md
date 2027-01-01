@@ -34,13 +34,13 @@ These exercise synthetic replies, not an installed service or desktop.
 
 ## Agent health and startup probes
 
-Use the shared fixture without a supplement. Check Overview, the Local host
+Use the shared fixture without a supplement. Check Overview, the This device
 menu and Settings at 1280×800, 900×600 and 450×300. Refresh each case. The
 fixture supplies the native bridge's `health_problems`; Rust tests cover its
 derivation, not the browser.
 
 - Default: `Agent health: ok` despite `bpf.lsm` being unavailable. Expand
-  Startup capabilities in Local host, then compare Settings. Only `kernel.btf`
+  Startup capabilities in This device, then compare Settings. Only `kernel.btf`
   is required. The unavailable probe has a reason. Check the same rows in
   Overview with `empty` or `alerts-denied`.
 - `degraded`: Connected, but `Agent health: degraded`. Check both reasons in
