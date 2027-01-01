@@ -220,10 +220,12 @@ const agentCoverage = (() => {
 
   const expandedSections = new Set();
 
-  function section(label, symbol) {
+  function section(label, hint, symbol) {
     const details = el('details', 'ov-section');
-    const summary = el('summary', '', label);
-    summary.prepend(icon(symbol, 18));
+    const summary = el('summary');
+    const name = el('span');
+    name.append(el('strong', '', label), el('small', '', hint));
+    summary.append(Desktop.glyph(symbol), name);
     details.append(summary);
     details.open = expandedSections.has(label);
     details.addEventListener('toggle', () => {
@@ -359,19 +361,18 @@ const agentCoverage = (() => {
   function finding(a, now) {
     const row = button('', () => focusAlert(a), 'ov-finding');
     const tone = ['high', 'critical'].includes(a.severity) ? 'ov-threat' : a.severity === 'medium' ? 'ov-warn' : '';
-    const when = el('small', '', age(now, a.lastSeen));
+    const when = el('span', '', age(now, a.lastSeen));
     when.title = new Date(a.lastSeen).toLocaleString();
     const subject = el('span', 'ov-subject');
     const process = a.body.alert.proc?.snapshot;
-    const meta = [];
-    if (process?.name || process?.exe) meta.push(processName(process));
-    if (a.state === 'reopened') meta.push('Reopened');
-    subject.append(el('strong', '', a.title));
-    if (meta.length) subject.append(el('small', 'ov-meta', meta.join(' · ')));
     const severity = a.severity.charAt(0).toUpperCase() + a.severity.slice(1);
-    const priority = el('small', `ov-priority ${tone}`, `${severity} priority`);
-    row.title = [a.title, ...meta, a.rule].join(' · ');
-    row.append(subject, priority, when, el('span', 'sr-only', a.rule));
+    const meta = el('small');
+    meta.append(el('span', tone, `${severity} priority`), ' · ', when);
+    if (a.state === 'reopened') meta.append(' · Reopened');
+    subject.append(el('strong', '', a.title), meta);
+    if (process?.name || process?.exe) subject.append(el('small', '', processName(process)));
+    row.title = [a.title, a.rule].join(' · ');
+    row.append(Desktop.glyph('alerts', tone === 'ov-threat' ? 'hot' : tone === 'ov-warn' ? 'warm' : ''), subject, el('span', 'sr-only', a.rule));
     return row;
   }
 
@@ -381,7 +382,16 @@ const agentCoverage = (() => {
     return row;
   }
 
-  function review(ctx, open) {
+  // The product mark at full size. Color follows the alert and monitoring state.
+  function emblem() {
+    const art = svg('svg', { class: 'ov-emblem', viewBox: '-24 -24 48 48', 'aria-hidden': true });
+    for (const r of [14, 22.5]) art.append(svg('circle', { r, class: 'ov-orbit' }));
+    for (let i = 0; i < 6; i++) art.append(svg('circle', { cx: 14, r: 2.7, transform: `rotate(${60 * i})` }));
+    art.append(svg('circle', { r: 5.6, class: 'ov-eye' }), svg('circle', { r: 2.2 }));
+    return art;
+  }
+
+  function review(ctx, open, status) {
     const incomplete = ctx.partial || ctx.truncated;
     const unknown = ctx.findings.some(a => a.state === 'unknown');
     const count = `${open.length} open${incomplete ? ' in loaded records' : ''}`;
@@ -389,14 +399,25 @@ const agentCoverage = (() => {
       `${open.length} alert${open.length === 1 ? '' : 's'} to review` :
       unknown ? 'Some alerts have no status' : incomplete ? 'No open alerts in this view' : 'No open alerts in this range';
     const action = ctx.alertError ? button('Retry', refresh, 'shell-link') :
-      button('View alerts', () => go('alerts'), 'ov-more');
-    const box = panel(heading, 'ov-review', el('small', 'sr-only', ctx.alertError ? 'Unavailable' : count), action);
-    for (const a of open.slice(0, 3)) box.append(finding(a, ctx.now));
+      button(open.length ? 'Review alerts' : 'View alerts', () => go('alerts'), 'shell-link');
+    const state = open.some(a => ['high', 'critical'].includes(a.severity)) ? 'hi' :
+      open.length || ctx.alertError || unknown || incomplete ? 'mid' : 'ok';
+    const box = el('section', `ov-review ov-state-${state}`);
+    const hero = el('header', 'ov-hero');
+    const lead = el('div', 'ov-lead');
+    lead.append(el('small', 'sr-only', ctx.alertError ? 'Unavailable' : count), status, el('h2', '', heading), action);
+    hero.append(lead, emblem());
+    box.append(hero);
+    if (open.length) {
+      const cards = el('div', 'ov-cards');
+      for (const a of open.slice(0, 3)) cards.append(finding(a, ctx.now));
+      box.append(cards);
+    }
     return box;
   }
 
   function history(ctx) {
-    const box = section('Alert history', 'history');
+    const box = section('Alert history', `${ctx.findings.length} in this view`, 'history');
     if (ctx.findings.length) box.append(activity(ctx));
     const others = ctx.findings.filter(a => !isOpen(a));
     if (others.length) box.append(el('h3', '', 'Other alerts'), ...others.slice(0, 3).map(alertLink));
@@ -715,14 +736,14 @@ const agentCoverage = (() => {
     title.setAttribute('aria-live', 'polite');
     const map = panel('Grouped by parent', 'ov-map', title, button('Process list', () => go('processes'), 'ov-browse'));
     map.append(el('p', 'ov-note', 'Reading observed processes…'));
-    const programs = section('Process map', 'processes');
+    const programs = section('Process map', 'What is running', 'processes');
     programs.append(map);
     const problems = ctx.status.health_problems;
     const state = !problems ? 'Status unavailable' : problems.length ? 'Monitoring limited' : 'Monitoring active';
     const status = el('div', `ov-status${problems?.length ? ' ov-warn' : problems ? ' ov-active' : ''}`, state);
     status.prepend(icon('pulse', 18));
     status.append(el('small', '', `Updated ${clock.format(ctx.now)}`));
-    const diagnostic = section('Monitoring details', 'settings');
+    const diagnostic = section('Monitoring details', 'Sensors and coverage', 'pulse');
     const health = Desktop.health(ctx.status);
     const read = el('div', 'ov-read');
     read.append(health, el('small', '', `Running for ${uptime(ctx.status.uptime_ns)}`));
@@ -731,7 +752,7 @@ const agentCoverage = (() => {
     probes.append(el('summary', '', 'Startup capabilities'), Desktop.capabilityRows(ctx.status.capabilities));
     read.append(bar, probes);
     diagnostic.append(read);
-    page.append(status, review(ctx, open));
+    page.append(review(ctx, open, status));
     if (!ctx.alertError && ctx.alerts.length) page.append(history(ctx));
     page.append(programs, diagnostic);
     root.append(page);

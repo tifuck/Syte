@@ -6,13 +6,6 @@
   white-space: pre;
   unicode-bidi: isolate;
 }
+.records-allowlist .records-row > .records-tag { justify-self: start; }
 .records-allowlist dd { white-space: pre-wrap; unicode-bidi: isolate; }
-@container (max-width: 589px) {
-  .records-allowlist .records-row {
-    grid-template-areas: 'value scope' 'expiry expiry';
-    align-content: center;
-  }
-  .records-allowlist .records-value { grid-area: value; }
-  .records-allowlist .records-tag { grid-area: scope; }
-  .records-allowlist .records-expiry { grid-area: expiry; text-align: left; }
-}
+@container (max-width: 589px) { .records-allowlist .records-row > .records-tag { justify-self: end; } }

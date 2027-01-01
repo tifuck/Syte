@@ -1,6 +1,6 @@
 (() => {
   'use strict';
-  const { register, go, refresh, announce, show, el, button, text, items, icon, pager, ackSupport, acknowledge } = window.Desktop;
+  const { register, go, refresh, announce, show, el, button, text, items, icon, glyph, pager, ackSupport, acknowledge } = window.Desktop;
   const open = a => !a.activity && (a.state === 'open' || a.state === 'reopened');
   const filters = [
     ['All', a => !a.activity],
@@ -259,7 +259,8 @@
         meta.append(el('span', 'sr-only', `${row.rule} · `), severity,
           el('span', 'alert-state', row.activity ? activityKind(row) : state));
         if (object && !row.activity) meta.append(el('span', 'alert-target', object[1]));
-        item.append(el('strong', '', primary), meta, time);
+        const symbol = !row.activity ? 'alerts' : activityKind(row) === 'Integrity' ? 'files' : 'processes';
+        item.append(glyph(symbol, row.state === 'acknowledged' ? '' : tone(row.severity)), el('strong', '', primary), meta, time);
         item.tabIndex = i === anchor ? 0 : -1;
         if (row.id === ctx.selected) item.setAttribute('aria-current', 'true');
         list.append(item);

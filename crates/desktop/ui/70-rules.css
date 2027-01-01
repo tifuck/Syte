@@ -36,12 +36,12 @@
   padding: 0 var(--row-inset);
   text-align: left;
   border: none;
-  border-radius: 8px;
+  border-radius: 16px;
 }
-.rules-row > span:first-child { min-width: 0; }
+.rules-row > .tile + span { flex: 1; min-width: 0; }
 .rules-row strong { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .rules-mode { flex: none; font-size: 13px; }
-.rules-audit { color: var(--accent); }
+.rules-audit { color: var(--text); }
 .rules-columns:has(.rules-inspector:not([hidden])) .rules-row[aria-current] { background: var(--picked); }
 .rules-inspector {
   flex: 0 0 clamp(310px, 39%, 460px);

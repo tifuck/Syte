@@ -10,11 +10,11 @@
 }
 .paged-route {
   --search-width: clamp(320px, 33vw, 440px);
-  --row-inset: 16px;
+  --row-inset: 14px;
   flex: 1;
   min-width: 0;
   min-height: 0;
-  padding: clamp(10px, 3vh, 32px) var(--gutter);
+  padding: 8px var(--gutter) 16px;
   width: 100%;
   max-width: var(--content-width);
   margin-inline: auto;
@@ -36,16 +36,10 @@
   margin: 0;
   flex: none;
 }
-.page-list > button:where(:not([aria-pressed="true"])) { background: transparent; }
-.page-list > button:not([hidden]) + button::before {
-  content: '';
-  position: absolute;
-  inset: 0 var(--row-inset) auto;
-  height: 1px;
-  background: var(--line2);
-}
-.page-list > button strong { font-weight: 500; }
-.page-list > button:hover:not(:disabled) { background-color: var(--raise); }
+.page-list > button { background: transparent; border: 0; border-radius: 16px; }
+.page-list > button[aria-pressed="true"] { background: var(--raise); color: var(--text); }
+.page-list > button strong { font-size: 15px; font-weight: 550; letter-spacing: -.01em; }
+.page-list > button:hover:not(:disabled) { background-color: var(--panel); }
 @media (max-height: 700px) { .page-list { --page-row: 56px; } }
 .page-list > button:focus-visible { outline-offset: -3px; }
 .page-footer {
@@ -56,7 +50,6 @@
   gap: 6px;
   padding: 8px var(--row-inset);
   min-height: 48px;
-  border-top: 1px solid var(--line);
   color: var(--muted);
   font-size: 13px;
   white-space: nowrap;
@@ -67,7 +60,7 @@
 .page-footer button { color: var(--text); background: transparent; border-color: transparent; }
 .page-footer button:disabled { opacity: .5; cursor: default; }
 .page-footer button:first-of-type svg { transform: rotate(180deg); }
-.page-footer input { width: 5.5ch; padding: 0 4px; text-align: center; color: var(--text); background: var(--panel); border-color: var(--line); }
+.page-footer input { width: 5.5ch; padding: 0 4px; text-align: center; color: var(--text); background: var(--panel); }
 .page-footer input:disabled { color: var(--muted); border-color: transparent; background: transparent; }
 @container (max-width: 290px) {
   .page-footer .page-range { font-size: 12px; }

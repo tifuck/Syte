@@ -1,6 +1,6 @@
 (() => {
   'use strict';
-  const { register, el, button, icon, text, items, announce } = Desktop;
+  const { register, el, button, icon, tile, text, items, announce } = Desktop;
   const state = { query: '', filter: 'All', view: 'List', group: '', choice: null, inspecting: false };
   let session, request, saved;
 
@@ -158,8 +158,8 @@
       subtitle.append(value);
       name.append(subtitle);
     }
-    cell.append(name);
-    if (row.links.length) cell.append(el('span', 'proc-matches', matchLabel(row)));
+    cell.append(tile(row.name), name);
+    if (row.links.length) cell.append(el('span', 'proc-matches pill', matchLabel(row)));
     return cell;
   }
 
@@ -227,7 +227,7 @@
       return;
     }
     const { p, links, parent, children } = row;
-    header.append(el('h2', '', row.name));
+    header.append(tile(row.name), el('h2', '', row.name));
     if (p.unit != null) header.append(el('p', 'muted', row.unit));
     if (p.exe != null && row.binary !== row.name) header.append(el('p', 'muted', row.binary));
     if (links.length || parent || children.length) {

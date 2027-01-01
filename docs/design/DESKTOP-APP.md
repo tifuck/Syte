@@ -30,29 +30,30 @@ and [coverage](../status/README.md#install-and-use-the-desktop).
   [tray states](../../crates/ctl/README.md#status-indicator).
 - Minimum size: 16 px. Below 24 px use the mark without the app icon tile.
 
-## Tokens (Slate)
+## Tokens (Graphite)
 
-Slate surfaces separate navigation from content. Periwinkle marks actions
-and selected controls. Reserve red, amber and mint for status.
+A rounded graphite workspace floats on a near-black canvas. Primary buttons
+and active filters are white. Reserve red, amber and mint for status. Program
+tiles derive their hue from the name; the hue carries no meaning.
 
 | Token | Value | Use |
 | --- | --- | --- |
-| `bg` | `#111318` | window background |
-| `side` | `#0D0F14` | sidebar |
-| `panel` | `#191C23` | surfaces |
-| `raise` | `#222630` | hover surfaces |
-| `picked` | `#282E42` | selected records |
-| `line` | `#2D323E` | surface borders |
-| `line2` | `#242833` | dividers |
-| `edge` | `#383F4D` | fields and dialogs |
-| `text` | `#F0F2F8` | primary text and actions |
-| `muted` | `#A7AFC1` | secondary text |
+| `bg` | `#131417` | window background |
+| `side` | `#08090A` | sidebar |
+| `panel` | `#1B1C20` | surfaces |
+| `raise` | `#25262B` | hover surfaces |
+| `picked` | `#303138` | selected records |
+| `line` | `#2A2B31` | surface borders |
+| `line2` | `#232429` | dividers |
+| `edge` | `#3A3B43` | fields and dialogs |
+| `text` | `#F6F6F8` | primary text and actions |
+| `muted` | `#A3A4AE` | secondary text |
 | `dim` | `#77849E` | decoration only |
-| `accent` | `#B9C1FF` | links, active controls and focus |
-| `tint` | `#252B42` | selected navigation and filters |
-| `hi` | `#FF979B` | high severity, attention |
-| `mid` | `#F4C080` | medium severity, warnings |
-| `ok` | `#75DBBB` | connected, not a protection guarantee |
+| `accent` | `#8FB8FF` | links, active controls and focus |
+| `tint` | `#2A2B31` | selected navigation and filters |
+| `hi` | `#FF8A80` | high severity, attention |
+| `mid` | `#FFC46B` | medium severity, warnings |
+| `ok` | `#5FE3B0` | connected, not a protection guarantee |
 
 Soft fills for chips and tags mix the state color at 10 to 16% into the
 background. A light theme can be added later from the same token names.
@@ -62,13 +63,13 @@ background. A light theme can be added later from the same token names.
 - Geist or Inter for text; Geist Mono for paths, hashes, addresses, process IDs and
   command lines. All three use SIL Open Font License 1.1. Use local fonts only,
   with system sans-serif and monospace fallbacks. No Google Fonts requests.
-- Sizes: 14 px body, 13 px secondary, 16 px section headings, 22 px route
-  title, 22 to 32 px Overview heading. Use tabular figures for numbers.
-- Match field, select and button heights (38 px, 34 px in short
+- Sizes: 14 px body, 13 px secondary, 16 px section headings, 28 px route
+  title, 28 to 60 px Overview heading. Use tabular figures for numbers.
+- Match field, select and button heights (40 px, 34 px in short
   windows and 44 px for coarse pointers).
   Keep native select behavior but draw the same box and chevron across engines.
-- Spacing: 12 to 32 px gutters, 12 to 18 px between panels, 12 px panel
-  radius, 9 px control radius. Select with neutral fill, not an edge stripe.
+- Spacing: 12 to 32 px gutters, 12 to 18 px between panels, 20 px panel
+  radius, pill-shaped controls. Select with neutral fill, not an edge stripe.
 - Use short transitions for navigation, disclosures and dialogs; no transition
   delays input. Respect `prefers-reduced-motion` including while refreshing.
 
@@ -77,12 +78,13 @@ background. A light theme can be added later from the same token names.
 **Sidebar and workspace.** Group Monitor (Overview, Alerts, Processes,
 Network, Files), Respond (Quarantine, Allowlist, Response log) and Configure
 (Rules, Settings) above device and response status. Mode explanations are not
-switches (ADR-0006). The 216 px sidebar becomes 188 px below 1060 px, and a
+switches (ADR-0006). The 232 px sidebar becomes 200 px below 1060 px, and a
 drawer at 760 px or less or below 500 px tall. The toolbar holds the title,
 command search (Ctrl K), applicable alert range, refresh and notifications.
 
-Overview uses one column for monitoring status and up to three open alerts.
-Keep the last-seen chart, parent map and monitoring details one expansion
+Overview opens with a large status panel tinted by alert and monitoring state.
+Mint requires active monitoring, complete history and no open alerts. Up to
+three open alerts follow as cards. Keep the last-seen chart, parent map and monitoring details one expansion
 away. Settings shows a single line per group until opened. Show routine
 history limits beside alerts, not as device-wide errors.
 

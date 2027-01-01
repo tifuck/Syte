@@ -391,7 +391,7 @@ const observationScreen = (() => {
       'This path match does not establish ownership of the running executable or files inside a container. ' +
       'The comparison uses the checksum recorded by dpkg. A match does not establish trust, and a difference alone does not show malware.'));
     technical.append(el('p', 'muted', screen.note), owner);
-    body.append(heading, el('p', 'muted', row.description),
+    body.append(Desktop.tile(row.title), heading, el('p', 'muted', row.description),
       facts([...row.overview, ['Service', row.service || 'Not reported']]), technical);
     panel.replaceChildren(head, body, actions);
     return heading;
@@ -402,7 +402,7 @@ const observationScreen = (() => {
     const main = el('span', 'obs-main');
     const service = row.service || 'No service reported';
     const primary = group ? service : row.title;
-    main.append(el('strong', '', primary));
+    main.append(Desktop.tile(primary), el('strong', '', primary));
     if (group && row.title !== primary) main.append(el('small', '', row.title));
     const extra = el('span', 'obs-extra', row.file ? row.usage || '' : row.subtitle);
     if (row.peer) extra.append(el('small', '', ` ${row.peer}`));

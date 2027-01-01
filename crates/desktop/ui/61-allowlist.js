@@ -14,7 +14,8 @@
     const value = row.scope === 'lineage' && typeof raw === 'string' ?
       raw.split('\0').map(s => text(s)).join(' → ') + (row.value.truncated ? ' … (truncated)' : '') : text(row.value);
     return {
-      choice: row.scope, title: `${RecordViews.labels[row.scope]} exception`, value,
+      choice: row.scope,
+      symbol: { path: 'files', hash: 'shield', lineage: 'processes', user: 'host', rule: 'rules' }[row.scope], title: `${RecordViews.labels[row.scope]} exception`, value,
       expiry: row.expires === null ? expiry : RecordViews.timestamp(row.expires),
       technical: [['Entry', `#${row.id}`], ['Scope', row.scope]],
       badge: expired ? 'Expired at snapshot' : '',

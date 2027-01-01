@@ -79,9 +79,9 @@
   padding: 0 var(--row-inset);
   text-align: left;
 }
-.obs-view .obs-columns { flex: none; height: 44px; color: var(--muted); font-size: 13px; border-bottom: 1px solid var(--line2); }
+.obs-view .obs-columns { flex: none; height: 44px; color: var(--muted); font-size: 13px; }
 .obs-view .obs-tag { text-align: right; color: var(--muted); }
-.obs-view .obs-record { border: 0; border-radius: 8px; }
+.obs-view .obs-record { border: 0; border-radius: 16px; }
 .obs-view .obs-browser:has(.obs-detail[hidden]) .obs-record[aria-pressed="true"]:not(:hover) { background: transparent; color: var(--text); }
 .obs-view .obs-record > span, .obs-view .obs-record span > * {
   display: block;
@@ -106,7 +106,8 @@
 .obs-view .obs-detail footer { padding: 12px 20px; border-top: 1px solid var(--line2); }
 .obs-view .obs-facts { container-type: inline-size; flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 20px; scroll-padding: 20px; }
 .obs-view .obs-facts:focus-visible, .obs-view .obs-notes:focus-visible { outline-offset: -3px; }
-.obs-view .obs-facts h2 { font-size: 18px; line-height: 1.4; }
+.obs-view .obs-facts h2 { font-size: 22px; line-height: 1.3; }
+.obs-view .obs-facts > .tile { width: 52px; height: 52px; margin-bottom: 14px; border-radius: 16px; font-size: 21px; }
 .obs-view .obs-facts dl { display: grid; grid-template-columns: 32% minmax(0, 1fr); gap: 12px; margin-top: 16px; }
 .obs-view .obs-facts dt { color: var(--muted); }
 .obs-view .obs-facts dd, .obs-view .obs-facts h2 { white-space: pre-wrap; unicode-bidi: isolate; }
@@ -125,6 +126,9 @@
   .obs-view .obs-columns { display: none; }
   .obs-view .obs-record { gap: 0 10px; padding-inline: 12px; grid-template-columns: 1fr 1.25fr auto; font-size: 13px; }
 }
+.obs-view .obs-record .obs-main { display: grid; grid-template-columns: auto minmax(0, 1fr); align-content: center; align-items: center; column-gap: 16px; }
+.obs-view .obs-record .tile { display: grid; grid-row: 1 / 3; align-self: center; }
+.obs-view .obs-record .tile:has(+ :last-child) { grid-row: 1; }
 @media (max-width: 959px), (max-height: 499px) {
   .obs-view .obs-bar .obs-full { display: none; }
   .obs-view .obs-bar .obs-brief { display: inline; }

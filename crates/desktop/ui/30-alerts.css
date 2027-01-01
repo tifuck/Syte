@@ -20,7 +20,6 @@
 .alert-page .alert-filters, .alert-page .alert-bar {
   flex: none;
   padding: 12px;
-  border-bottom: 1px solid var(--line2);
 }
 .alert-page .alert-filters small { margin: 0 8px 0 auto; }
 .alert-page :where(.alert-filters button, .alert-tabs button, .alert-back) {
@@ -46,17 +45,15 @@
 .alert-page .alert-empty .icon { color: var(--accent); margin-bottom: 6px; }
 .alert-page .alert-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-content: center;
-  gap: 4px 16px;
+  gap: 3px 16px;
   text-align: left;
   padding-inline: var(--row-inset);
   background: transparent;
   border: none;
-  border-radius: 8px;
+  border-radius: 16px;
 }
-.alert-page .alert-row[aria-current] { background: var(--tint); }
-.alert-page .alert-row[aria-current] strong { color: var(--accent); }
 .alert-page .alert-row strong, .alert-page .alert-row small > span, .alert-page summary strong,
 .alert-page .alert-diagram strong, .alert-page .alert-diagram small {
   display: block;
@@ -71,7 +68,7 @@
 .alert-page .alert-row .alert-tag span { display: none; }
 .alert-page .alert-row .alert-target { flex: 1; }
 .alert-page .alert-row time {
-  grid-area: 1 / 2 / 3;
+  grid-area: 1 / 3 / 3;
   align-self: center;
   text-align: right;
   color: var(--muted);
@@ -94,6 +91,11 @@
   .alert-page .alert-filters button { flex: 1 0 auto; padding-inline: 3px; }
   .alert-page .alert-filters button span { position: absolute; clip-path: inset(50%); }
 }
+.alert-page .alert-row[aria-current] { background: var(--raise); }
+.alert-page .alert-row .tile { grid-row: 1 / 3; align-self: center; }
+.alert-page .alert-diagram button { border-radius: 14px; }
+.alert-page .alert-filters { padding-inline: 0; }
+.alert-page :is(.alert-filters, .alert-tabs) button { border-radius: 99px; }
 @media (max-width: 859px), (max-height: 499px) {
   .alert-page.selected { grid-template-columns: minmax(0, 1fr); }
   .alert-page.selected .alert-rail { display: none; }
@@ -133,7 +135,7 @@
 .alert-page .alert-ack button:first-child:hover:not([aria-disabled="true"]) { background: var(--text); }
 .alert-page .alert-ack button[aria-disabled="true"] { background: var(--line2); color: var(--muted); }
 .alert-page .alert-tabs { margin: 6px 0 var(--gap); padding: 8px 0; background: var(--panel); }
-.alert-page .alert-tabs [aria-selected="true"] { color: var(--accent); background: var(--tint); }
+.alert-page .alert-tabs [aria-selected="true"] { color: var(--side); background: var(--text); }
 @media (min-height: 550px) {
   .alert-page .alert-body { padding-top: 0; scroll-padding-top: calc(var(--tab-height, var(--control)) + 28px); }
   .alert-page .alert-body > :first-child { margin-top: 20px; }

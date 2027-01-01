@@ -84,12 +84,12 @@
 .processes-route .proc-empty button { margin-top: 12px; }
 .processes-route .proc-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   gap: 16px;
   align-items: center;
   padding: 0 var(--row-inset);
   border: none;
-  border-radius: 8px;
+  border-radius: 16px;
   text-align: left;
 }
 .processes-route:not(.proc-inspecting) .proc-row[aria-pressed=true]:not(:hover) { background: transparent; color: var(--text); }
@@ -162,7 +162,8 @@
 .processes-route .proc-detail:focus-visible { outline-offset: -4px; }
 .processes-route .proc-detail header, .processes-route .proc-detail section { padding: var(--gap); }
 .processes-route .proc-detail > :not(header) { border-top: 1px solid var(--line2); }
-.processes-route .proc-detail h2 { font-size: 18px; }
+.processes-route .proc-detail h2 { font-size: 22px; }
+.processes-route .proc-detail header .tile { width: 52px; height: 52px; margin-bottom: 14px; border-radius: 16px; font-size: 21px; }
 .processes-route .proc-detail header p { margin-top: 4px; }
 .processes-route .proc-detail header .proc-note { margin-top: 12px; font-size: 13px; }
 .processes-route .proc-detail h3 { margin-bottom: 6px; }
@@ -201,3 +202,5 @@
   .processes-route .proc-status button { min-height: 32px; }
   .processes-route .proc-map-info, .processes-route .proc-inspector footer { padding: 4px 12px; }
 }
+.processes-route .proc-detail :is(.proc-link, .proc-relative) { padding: 9px 12px; margin-inline: -12px; width: calc(100% + 24px); background: transparent; border-radius: 12px; }
+.processes-route .proc-detail :is(.proc-link, .proc-relative):hover { background: var(--raise); }

@@ -1,19 +1,5 @@
-.settings-view {
-  padding: clamp(28px, 8vh, 88px) var(--gutter);
-  max-width: 780px;
-  margin: auto;
-}
 .settings-view section { padding: 20px; }
 .settings-view section > * + * { margin-top: 14px; }
-.settings-group { border-bottom: 1px solid var(--line2); }
-.settings-group > summary { min-height: 72px; gap: 16px; }
-.settings-group > summary::before { order: 1; }
-.settings-group > summary small { margin-left: auto; text-align: right; }
-.settings-group > :not(summary) { margin-bottom: 16px; }
-.settings-group > details { margin-bottom: 0; }
-.settings-view h3 { display: flex; align-items: center; gap: 14px; font-size: 15px; font-weight: 550; }
-.settings-view h3 .icon { color: var(--muted); }
-.settings-group[open] > summary h3 { color: var(--accent); }
 .settings-view p.muted, .settings-view .mono { font-size: 13px; }
 .settings-view .shell-details > :not(summary) { margin-bottom: 14px; }
 .settings-view .shell-details > :empty { margin-bottom: 0; }
@@ -40,6 +26,15 @@
 .settings-view label { justify-content: space-between; }
 .settings-view select { width: 160px; }
 .settings-open { color: var(--accent); background-color: var(--tint); border-color: transparent; font-weight: 550; }
+.settings-view { max-width: var(--content-width); margin: auto; padding: 8px var(--gutter) var(--gutter); }
+.settings-group { margin-bottom: 12px; padding-inline: 20px; background: var(--panel); border-radius: 20px; }
+.settings-group > summary { min-height: 84px; gap: 16px; }
+.settings-group > summary::before { order: 1; }
+.settings-group > summary small { margin-left: auto; text-align: right; }
+.settings-group > :not(summary) { margin-bottom: 18px; }
+.settings-group > details { margin-bottom: 0; }
+.settings-view h3 { display: flex; align-items: center; gap: 16px; font-size: 16px; }
+.settings-view h3 .icon { box-sizing: content-box; padding: 11px; color: var(--muted); background: var(--raise); border-radius: 12px; }
 @media (max-width: 1020px) {
   .settings-view section { padding: 16px; }
   .settings-view select { width: 136px; }
@@ -48,5 +43,5 @@
 }
 @media (max-height: 650px) {
   .settings-view { padding-block: 10px; }
-  .settings-group > summary { min-height: 52px; }
 }
+@media (max-height: 499px) { .settings-group > summary { min-height: 58px; } }

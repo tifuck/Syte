@@ -40,7 +40,9 @@ const RecordViews = (() => {
       facts.push(['Entry ID', allowlist.id], ['Scope', allowlist.scope]);
     }
     const technical = [['Action', action], ['Sequence', seq], ['Actor', actor], ['Outcome', outcome]];
-    return { choice: outcome, title, alertId, facts, technical, recorded: timestamp(at), badge: dry_run ? 'Dry run' : '' };
+    const symbol = action.startsWith('alert.') ? 'alerts' : action.startsWith('allowlist.') ? 'allowlist' :
+      /quarantine|restore/.test(action) ? 'quarantine' : 'shield';
+    return { choice: outcome, symbol, title, alertId, facts, technical, recorded: timestamp(at), badge: dry_run ? 'Dry run' : '' };
   }
 
   function audit(root, ctx, state, quarantine) {
@@ -224,15 +226,18 @@ const RecordViews = (() => {
         item.tabIndex = -1;
         if (spec.collection === 'actions') {
           const main = el('span', 'records-main');
-          main.append(el('strong', '', record.title), el('small', 'records-compact', `${record.recorded} UTC`));
+          main.append(Desktop.glyph(record.symbol), el('strong', '', record.title), el('small', 'records-compact', `${record.recorded} UTC`));
           const outcome = el('span', 'records-outcome');
           outcome.append(tag(record));
           if (record.badge) outcome.append(el('small', '', record.badge));
           item.append(main, outcome,
             el('span', 'records-time', record.recorded));
         } else {
-          item.append(el('strong', 'records-value', record.value), tag(record),
-            el('span', `records-expiry${record.badge ? ' warm' : ''}`, record.badge ? 'Expired' : record.expiry));
+          const main = el('span', 'records-main');
+          const expiry = record.badge ? 'Expired' : record.expiry;
+          main.append(Desktop.glyph(record.symbol), el('strong', 'records-value', record.value),
+            el('small', 'records-compact', expiry));
+          item.append(main, tag(record), el('span', `records-expiry${record.badge ? ' warm' : ''}`, expiry));
         }
         list.append(item);
       });
@@ -266,7 +271,7 @@ const RecordViews = (() => {
 
   function tag(record) {
     const tone = record.choice === 'failed' ? 'hot' : ['pending', 'simulated', 'refused'].includes(record.choice) ? 'warm' : '';
-    return el('span', `records-tag ${tone}`, labels[record.choice]);
+    return el('span', `records-tag pill ${tone}`, labels[record.choice]);
   }
 
   register('response', (root, ctx) => audit(root, ctx, filters));

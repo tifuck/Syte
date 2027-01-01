@@ -136,8 +136,9 @@ function checkRuleSnapshot(status, snapshot, first) {
     const name = el('span');
     name.append(el('strong', '', text(rule.title)));
     item.title = [text(rule.title), text(rule.id), capitalize(rule.severity), capitalize(rule.status)].join(' · ');
-    const mode = el('span', rule.effective_mode === 'audit' ? 'rules-mode rules-audit' : 'rules-mode muted', modeName(rule.effective_mode));
-    item.append(name, mode, el('span', 'sr-only', `Rule ID: ${text(rule.id)}`));
+    const mode = el('span', rule.effective_mode === 'audit' ? 'rules-mode pill rules-audit' : 'rules-mode pill muted', modeName(rule.effective_mode));
+    const tone = rule.effective_mode !== 'audit' ? '' : ['high', 'critical'].includes(rule.severity) ? 'hot' : rule.severity === 'medium' ? 'warm' : '';
+    item.append(Desktop.glyph('shield', tone), name, mode, el('span', 'sr-only', `Rule ID: ${text(rule.id)}`));
     return item;
   }
 

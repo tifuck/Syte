@@ -57,6 +57,24 @@ window.Controls = (() => {
     return node;
   }
 
+  // Same-named programs share a color; numbered workers count as one name.
+  function tile(name) {
+    const node = el('span', 'tile');
+    node.setAttribute('aria-hidden', 'true');
+    node.dataset.letter = (name.match(/[\p{L}\p{N}]/u)?.[0] ?? '?').toUpperCase();
+    let hue = 0;
+    for (const ch of name.replace(/[-_.\d]+$/, '')) hue = (hue * 31 + ch.codePointAt(0)) % 8;
+    node.classList.add(`tile-${hue}`);
+    return node;
+  }
+
+  function glyph(symbol, tone = '') {
+    const node = el('span', `tile glyph ${tone}`);
+    node.setAttribute('aria-hidden', 'true');
+    node.append(icon(symbol, 19));
+    return node;
+  }
+
   function uptime(ns) {
     const seconds = Math.floor(Number(ns) / 1e9);
     const minutes = Math.floor(seconds / 60);
@@ -66,5 +84,5 @@ window.Controls = (() => {
     return minutes ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
   }
 
-  return Object.freeze({ icon, el, button, uptime });
+  return Object.freeze({ icon, el, button, tile, glyph, uptime });
 })();
