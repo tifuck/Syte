@@ -128,6 +128,14 @@ fn an_opt_out_revokes_readers_sensors_and_packets_and_an_opt_in_waits() {
     let no_dns = ALL.replace("dns_queries = true", "");
     assert!(feed.narrow(&config(&no_dns)));
     assert!(datagrams.dns_epoch().is_none());
+    assert!(
+        page(&network)
+            .coverage
+            .checks
+            .items()
+            .iter()
+            .all(|c| c.name.as_str() != "dns_requester")
+    );
     assert!(!exec.udp().revoked);
     let tcp = "[agent]\nnetwork_monitor = true";
     assert!(feed.narrow(&config(tcp)));
@@ -217,11 +225,30 @@ fn packet_windows_revoke_names_without_touching_socket_records() {
     ));
     assert!(permit.while_current(|| ()).is_some());
 
+    *lock(&network.0.health) = Some((
+        boot_ns(),
+        Sample {
+            dns: true,
+            capture: true,
+            sends_complete: true,
+            ..Sample::default()
+        },
+    ));
+    assert!(is(
+        state(&page(&network), "dns_requester"),
+        "live",
+        "sends_complete"
+    ));
     datagrams.dns_gap();
     assert!(permit.while_current(|| ()).is_none(), "a buffered answer");
     assert!(!network.try_names(epoch, question()));
     let after = page(&network);
     assert!(after.dns.items().is_empty() && after.coverage.dns);
+    assert!(is(
+        state(&after, "dns_requester"),
+        "unknown",
+        "sends_incomplete"
+    ));
     assert_eq!(after.records.items().len(), 1);
     assert_eq!(after.generation, shown.generation);
 
@@ -461,6 +488,39 @@ fn a_quiet_stream_proves_itself_and_a_stalled_one_stops_doing_so() {
         assert!(!p.check(silent, true, s * SECOND));
         assert_eq!(p.watermark(s * SECOND), None);
     }
+}
+
+#[test]
+fn late_delivery_invalidates_caller_proof_once_without_counting_a_socket_loss() {
+    let mut proof = proven();
+    let now = 11 * SECOND;
+    let mut s = through(now);
+    assert!(!proof.check(s, false, now));
+    assert!(proof.watermark(now).is_some() && !proof.current(&s, now));
+    assert!(!proof.check(s, true, now));
+    assert!(proof.current(&s, now));
+    s.late = 1;
+    s.backlog_unknown = 1;
+    assert!(!proof.current(&s, now), "a newer sample saw a late record");
+    assert!(proof.check(s, true, now));
+    assert!(!proof.check(s, true, now));
+    assert!(proof.watermark(now).is_none());
+    assert_eq!(
+        health::measured(&TcpStatus::default(), s, 1),
+        ([0, 0, 0, 0, 1], 0)
+    );
+    let later = now + SendProof::DOUBT;
+    s = udp::Snapshot {
+        late: 1,
+        backlog_unknown: 1,
+        ..through(later)
+    };
+    assert!(!proof.check(s, true, later));
+    assert!(proof.current(&s, later));
+    s.revoked = true;
+    assert!(!proof.current(&s, later));
+    assert!(!proof.check(s, true, later));
+    assert!(proof.watermark(later).is_none());
 }
 
 #[test]

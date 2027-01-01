@@ -744,8 +744,17 @@ impl Network {
             }
         }
         page.coverage.dns &= names.epoch.is_some();
+        let names_since = names.since.as_nanos();
         drop(names);
-        let sample = *lock(&self.0.health);
+        let mut sample = *lock(&self.0.health);
+        if let Some((when, s)) = &mut sample {
+            // A DNS opt-out, packet epoch change or stalled feed can precede
+            // the next status sample. Do not carry caller proof across it.
+            s.dns &= scope.settings.dns;
+            s.capture &= page.coverage.dns;
+            s.sends_complete &= *when >= names_since.max(scope.since.as_nanos())
+                && now.0.as_nanos().saturating_sub(*when) <= LIVE_NS;
+        }
         let mut health = sample.map(|(_, s)| health::checks(&s)).unwrap_or_default();
         if scope.active() {
             let mut context = lock(&self.0.context);

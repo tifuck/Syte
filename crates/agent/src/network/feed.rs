@@ -538,7 +538,7 @@ impl Bridge {
             .as_ref()
             .is_some_and(|d| d.dns_epoch().is_some());
         sample.dns_lost = lost != 0;
-        sample.sends_complete = self.proof.watermark(now).is_some();
+        sample.sends_complete = self.proof.current(&sample.packets, now);
         if first {
             for check in health::checks(&sample)
                 .iter()
@@ -768,6 +768,7 @@ fn evidence(row: dns::DnsEvidence) -> DnsEvidence {
 #[derive(Default)]
 struct SendProof {
     prior: Option<udp::Snapshot>,
+    drained: bool,
     through: Option<u64>,
     doubted: u64,
     /// Latest uncertain send per namespace and local port.
@@ -820,10 +821,10 @@ impl SendProof {
             .is_some_and(|at| at.saturating_add(dns::SEND_SKEW) >= row.query_at.as_nanos())
     }
 
-    /// Returns whether records were lost since the last check. With
-    /// `drained`, every fact offered before `s` was read has arrived.
-    fn check(&mut self, s: udp::Snapshot, drained: bool, now: u64) -> bool {
-        let lost = |s: &udp::Snapshot| {
+    fn gap(s: &udp::Snapshot, prior: &udp::Snapshot) -> bool {
+        // `late` already contributes to backlog_unknown. Compare (never add)
+        // both so even a saturated aggregate invalidates proof exactly once.
+        let counts = |s: &udp::Snapshot| {
             [
                 s.ring_lost,
                 s.unreadable,
@@ -831,22 +832,44 @@ impl SendProof {
                 s.rejected,
                 s.count_read_failed,
                 s.backlog_unknown,
+                s.late,
             ]
         };
-        // Sends without a usable socket or caller, reported only as counts.
-        let hidden = |s: &udp::Snapshot| [s.worker, s.hidden_sends];
+        counts(s) != counts(prior)
+    }
+
+    fn continuous(s: &udp::Snapshot, prior: &udp::Snapshot) -> bool {
+        !s.revoked
+            && !prior.revoked
+            && s.attached == prior.attached
+            && s.attached & UDP_SENDS == UDP_SENDS
+            && s.worker == prior.worker
+            && s.hidden_sends == prior.hidden_sends
+    }
+
+    // The old watermark can still settle earlier questions, not prove that
+    // the queue is currently drained. The report may also see a newer sensor sample.
+    fn current(&self, s: &udp::Snapshot, now: u64) -> bool {
+        self.drained
+            && self.watermark(now).is_some()
+            && s.complete_through().is_some()
+            && self
+                .prior
+                .as_ref()
+                .is_some_and(|p| Self::continuous(s, p) && !Self::gap(s, p))
+    }
+
+    /// Returns whether caller proof was interrupted since the last check. With
+    /// `drained`, every fact offered before `s` was read has arrived.
+    fn check(&mut self, s: udp::Snapshot, drained: bool, now: u64) -> bool {
         let first = self.prior.is_none();
         let prior = self.prior.replace(s).unwrap_or_default();
-        let gap = lost(&s) != lost(&prior);
-        if first
-            || gap
-            || hidden(&s) != hidden(&prior)
-            || s.attached != prior.attached
-            || s.attached & UDP_SENDS != UDP_SENDS
-        {
+        let gap = Self::gap(&s, &prior);
+        if first || gap || !Self::continuous(&s, &prior) {
             self.doubt(now);
             return gap;
         }
+        self.drained = drained;
         if drained {
             self.through = self.through.max(s.complete_through());
         }
