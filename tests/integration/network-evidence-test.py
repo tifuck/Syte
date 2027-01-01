@@ -13,6 +13,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 
 net = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name('network-evidence.py'))))
@@ -143,6 +144,68 @@ class EvidenceChecks(unittest.TestCase):
             data['gaps']['tracking'] = '1'
             with self.assertRaisesRegex(RuntimeError, 'nonzero gap'):
                 net.clean(data)
+
+    def test_startup_requires_continuous_measurement_within_deadline(self):
+        ready = page(net.UDP)
+        partial = dict(ready, gaps=dict(ready['gaps']))
+        del partial['gaps']['history']
+        del partial['gaps']['traffic']
+        history_only = dict(partial, gaps=dict(partial['gaps'], history='0'))
+        later = dict(ready, at=str(100 + net.base.SECOND))
+
+        def startup(samples, *, complete=False):
+            probe = Mock(side_effect=samples)
+            clock = Mock()
+            clock.monotonic.side_effect = [0] * (len(samples) + int(complete)) + [20]
+            with patch.dict(net.wait_for_measurements.__globals__, source_sample=probe, time=clock), \
+                    redirect_stdout(io.StringIO()):
+                net.wait_for_measurements(None, None, net.UDP, 20)
+            self.assertEqual(probe.call_count, len(samples))
+
+        startup_clock = [(True, partial), (True, history_only), (True, ready), (True, later)]
+        # The deadline check after the last probe must also succeed.
+        startup(startup_clock, complete=True)
+        with self.assertRaises(net.Unavailable):
+            startup(startup_clock)
+        with self.assertRaises(net.Unavailable):
+            startup([(True, history_only)])
+        with self.assertRaises(net.Unavailable):
+            startup([(True, ready), (True, partial)])
+        for sample in [dict(partial, gaps=dict(partial['gaps'], queue='1')),
+                       dict(partial, gaps=dict(partial['gaps'], traffic='2'))]:
+            with self.assertRaisesRegex(RuntimeError, 'nonzero gap'):
+                startup([(False, sample), (True, ready), (True, later)])
+        with self.assertRaisesRegex(RuntimeError, 'reported loss'):
+            net.check_loss(dict(partial, coverage=dict(checks=[dict(name='udp_monitor', reason='loss_since_start')])))
+        with self.assertRaisesRegex(RuntimeError, 'nonzero gap: ring'):
+            net.check_loss(dict(ready, gaps=dict(ready['gaps'], dns='2', ring='1')), ambiguity=True)
+
+    def test_running_totals_require_current_caller_not_buckets(self):
+        sent = record(2, 'udp_send', traffic=dict(source='syscall', sent='20'))
+        earlier = record(1, 'udp_send', at='60', traffic=dict(source='syscall', sent='17'))
+        data = page(net.UDP, sent, earlier)
+        args = data, 'udp', '42', CHILD
+        with self.assertRaisesRegex(net.Unavailable, 'running totals unavailable'):
+            net.check_caller_total(*args, sent=37)
+        total = dict(netns='42', protocol='udp', source='syscall', process=CHILD, sent='37', since='20', last='70')
+        data['totals'] = [total]
+        validate(data, net.UDP)
+        with redirect_stdout(io.StringIO()):
+            net.check_caller_total(*args, sent=37)
+        for change in (dict(sent='20'), dict(received='0'), dict(process=PARENT), dict(last='60'),
+                       dict(netns='43'), dict(executable='1:2')):
+            data['totals'] = [dict(total, **change)]
+            with self.assertRaisesRegex(RuntimeError, 'differ from caller'):
+                net.check_caller_total(*args, sent=37)
+        data['totals'] = [total, total]
+        with self.assertRaisesRegex(RuntimeError, 'duplicate running total'):
+            validate(data, net.UDP)
+        for change in (dict(source='socket_counter'), dict(incomplete=True), dict(last='101'), dict(since='80')):
+            data['totals'] = [dict(total, **change)]
+            with self.assertRaises(RuntimeError):
+                validate(data, net.UDP)
+        with self.assertRaisesRegex(RuntimeError, 'outside accounting scope'):
+            validate(dict(page(net.OFF), totals=[]), net.OFF)
 
     def test_caller_key_not_pid_or_inferred_holder(self):
         data = page(net.UDP, record(1, 'udp_send'))
@@ -307,9 +370,23 @@ class EvidenceChecks(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'expired DNS'):
                     validate(data, net.DNS)
 
+    def test_dns_only_preceding_send_can_support_requester(self):
+        question = dict(at='250000010', requester=PARENT, netns='42')
+        reply = dict(question, at='250000020', answer='192.0.2.8')
+        with redirect_stdout(io.StringIO()):
+            for at in ('10', '250000010'):
+                self.assertTrue(net.check_requester([reply, question], dict(at=at), PARENT, '42'))
+            for at in ('9', '250000011'):
+                with self.assertRaisesRegex(RuntimeError, 'preceding send'):
+                    net.check_requester([reply, question], dict(at=at), PARENT, '42')
+            with self.assertRaisesRegex(RuntimeError, 'wrong DNS requester'):
+                net.check_requester([reply, question], dict(at='10'), CHILD, '42')
+            del question['requester'], reply['requester']
+            self.assertFalse(net.check_requester([reply, question], dict(at='250000011'), PARENT, '42'))
+
     def test_ambiguous_dns_requires_gap_and_no_false_requester(self):
-        data = page(net.DNS, record(2, 'udp_send', CHILD), record(1, 'udp_send', PARENT))
-        args = (data, LOCAL, PEER, (CHILD, PARENT), '0', 80)
+        data = page(net.DNS, record(2, 'udp_send', CHILD, at='75'), record(1, 'udp_send', PARENT))
+        args = (data, LOCAL, PEER, (PARENT, CHILD), '0', 80)
         data['at'] = str(2 * net.base.SECOND + 100)
         with self.assertRaisesRegex(RuntimeError, 'ambiguity gap'):
             net.check_ambiguity(*args)
@@ -318,6 +395,8 @@ class EvidenceChecks(unittest.TestCase):
         self.assertFalse(net.ambiguity_settled(data, LOCAL, PEER, '0', 80))
         data['dns'].append(dict(local=LOCAL, remote=PEER, at='100'))
         net.check_ambiguity(*args)
+        with self.assertRaisesRegex(RuntimeError, 'caller order'):
+            net.check_ambiguity(data, LOCAL, PEER, (CHILD, PARENT), '0', 80)
         data['at'] = str(2 * net.base.SECOND + 99)
         self.assertFalse(net.ambiguity_settled(data, LOCAL, PEER, '0', 80))
         data['at'] = str(2 * net.base.SECOND + 100)
