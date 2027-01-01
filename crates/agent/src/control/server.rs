@@ -3124,7 +3124,7 @@ fn production_status_has_room_for_opt_ins_and_detects_stopped_workers() {
     let config = Config::from_toml_str(&format!(
         "[agent]\nudp_monitor = true\ndns_queries = true\nscan_downloads = true\n\
          watch_user_persistence = true\nnetwork_monitor = true\n\
-         network_accounting = true\nnetwork_detection = true\n\
+         network_accounting = true\nnetwork_detection = true\nnetwork_auth = true\n\
          [store]\nnetwork_history_ms = 60000\n[rules]\npackaged_dir = {pack:?}\nlocal_dir = {:?}",
         tmp.path().join("local")
     ))
