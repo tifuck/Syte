@@ -73,6 +73,13 @@ struct Subject {
 type Route = (Subject, bool, SocketAddr);
 
 #[derive(Default)]
+struct SocketTraffic {
+    counters: Counters,
+    operations: bool,
+    terminal_delta: bool,
+}
+
+#[derive(Default)]
 struct State {
     clock: u64,
     last_event: Option<EventId>,
@@ -83,7 +90,7 @@ struct State {
     services: Table<(Subject, NetPhase), Baseline, 1024>,
     periods: Table<Route, Period, 2048>,
     failures: Table<Route, Distinct<5>, 1024>,
-    counters: Table<SocketKey, Counters, 2048>,
+    counters: Table<SocketKey, SocketTraffic, 2048>,
     volumes: Table<(Route, ByteSource, Option<PeerSource>), Volumes, 1024>,
     labels: Table<(Subject, SocketAddr, u64), Distinct<10>, 256>,
     budgets: [(u64, usize); 3],
@@ -307,6 +314,8 @@ impl NetworkDetector {
             fact.phase,
             &fact.connection,
             fact.process,
+            // A read and a write can share all of the above, even the clock tick.
+            fact.traffic.filter(|_| fact.phase == NetPhase::Transfer),
         ));
         if !self.fresh(at, fingerprint) {
             return Vec::new();
@@ -440,6 +449,17 @@ impl NetworkDetector {
         let mut evidence = ev.clone();
         let (scope, bytes) = match traffic.source {
             ByteSource::Syscall => {
+                if fact.connection.protocol == Protocol::Tcp {
+                    let base = self
+                        .state
+                        .counters
+                        .slot(socket, now, HISTORY, &mut self.losses);
+                    if base.terminal_delta {
+                        bump(&mut self.losses.stale);
+                        return;
+                    }
+                    base.operations = true;
+                }
                 let Some(scope) = subject else { return };
                 (scope, [traffic.sent, traffic.received])
             }
@@ -458,7 +478,19 @@ impl NetworkDetector {
                     .state
                     .counters
                     .slot(socket, now, HISTORY, &mut self.losses);
-                let delta = base.delta(at, &fact.connection, traffic, &mut self.losses);
+                // A cumulative terminal transition would replay the socket's
+                // operations into the unattributed peer baseline. Standalone
+                // counter samples still have their independent source window.
+                let terminal = matches!(fact.phase, NetPhase::Closed | NetPhase::Failed);
+                if base.operations && terminal {
+                    return;
+                }
+                let delta = base
+                    .counters
+                    .delta(at, &fact.connection, traffic, &mut self.losses);
+                if terminal && delta.iter().flatten().any(|n| *n > 0) {
+                    base.terminal_delta = true;
+                }
                 (
                     Subject {
                         epoch: 0,
