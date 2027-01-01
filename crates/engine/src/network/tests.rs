@@ -425,6 +425,60 @@ fn aggregate_upload_and_download_require_separate_measured_baselines() {
 }
 
 #[test]
+fn caller_operations_do_not_replay_as_unassigned_tcp_close_spikes() {
+    for measured in [false, true] {
+        let mut d = NetworkDetector::new(BOOT);
+        for t in [1, 61, 121, 181, 241] {
+            let mut open = transfer(t, ByteSource::SocketCounter, Some(0), None);
+            open.phase = NetPhase::Established;
+            open.socket.as_mut().unwrap().lifetime = t;
+            assert!(d.observe(&open).is_empty());
+            let amount = if t == 241 { 128 * MIB } else { MIB };
+            if measured && t == 241 {
+                let mut op = transfer(t + 1, ByteSource::Syscall, Some(amount), None);
+                op.socket = open.socket;
+                op.process = Some(ProcessKey::new(8, 2));
+                assert!(d.observe(&op).is_empty());
+            }
+            let mut close = transfer(t + 2, ByteSource::SocketCounter, Some(amount), None);
+            close.phase = NetPhase::Closed;
+            close.socket = open.socket;
+            let alerts = d.observe(&close);
+            if !measured && t == 241 {
+                assert_eq!(rules(&alerts), ["network:upload"]);
+                assert!(alerts[0].evidence().process.is_none());
+            } else {
+                assert!(alerts.is_empty());
+            }
+        }
+        assert_eq!(d.losses(), NetworkLosses::default());
+        if !measured {
+            let mut late = transfer(242, ByteSource::Syscall, Some(128 * MIB), None);
+            late.socket.as_mut().unwrap().lifetime = 241;
+            assert!(d.observe(&late).is_empty());
+            assert_eq!(d.losses().stale, 1);
+        }
+    }
+}
+
+#[test]
+fn concurrent_read_and_write_can_share_a_timestamp_without_losing_a_direction() {
+    let mut d = NetworkDetector::new(BOOT);
+    for t in [1, 61, 121, 181, 241] {
+        let amount = if t == 241 { 128 * MIB } else { MIB };
+        let send = d.observe(&transfer(t, ByteSource::Syscall, Some(amount), None));
+        let read = d.observe(&transfer(t, ByteSource::Syscall, None, Some(amount)));
+        if t == 241 {
+            assert_eq!(rules(&send), ["network:upload"]);
+            assert_eq!(rules(&read), ["network:download"]);
+        } else {
+            assert!(send.is_empty() && read.is_empty());
+        }
+    }
+    assert_eq!(d.losses(), NetworkLosses::default());
+}
+
+#[test]
 fn socket_deltas_never_attribute_totals_to_the_originator() {
     let mut d = NetworkDetector::new(BOOT);
     for (i, t) in [1, 2, 62, 122, 182].into_iter().enumerate() {

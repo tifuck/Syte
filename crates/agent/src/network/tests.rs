@@ -324,6 +324,20 @@ fn operation_windows_separate_keys_images_peers_directions_and_namespaces() {
     assert_eq!(history.traffic.items().len(), 8);
     assert_eq!(history.traffic.items()[0].traffic.sent, Some(5));
     assert_eq!(history.gaps.traffic, Some(1));
+    let running = history.totals.as_ref().unwrap().items();
+    assert_eq!(running.len(), 5);
+    assert_eq!(running[0].process, Some(ProcessKey::new(7, 1)));
+    assert_eq!(running[0].executable, Some(image));
+    assert_eq!(
+        (running[0].sent, running[0].received),
+        (Some(u64::MAX), Some(5))
+    );
+    assert!(running[0].incomplete);
+    assert_eq!((running[1].process, running[1].executable), (None, None));
+    assert_eq!(running[2].netns, 3);
+    assert_eq!(running[3].process, Some(ProcessKey::new(7, 2)));
+    assert_eq!(running[4].executable, Some(FileId::new(4, 11)));
+    assert_eq!(bucket_page(&net, sec + 62 * SECOND).totals, history.totals);
     assert!(
         bucket_page(&net, sec + 62 * SECOND)
             .traffic
@@ -461,6 +475,230 @@ fn mixed_sources_do_not_double_count_and_udp_counters_do_not_invent_peers() {
         measured(19, ByteSource::Syscall)
     );
     assert_eq!(snapshot.gaps.traffic, Some(4));
+}
+
+#[test]
+fn transferred_tcp_calls_are_live_only_and_totalled_for_actual_callers() {
+    let (detection, live) = mpsc::sync_channel(8);
+    let (store, stored) = mpsc::sync_channel(2);
+    let hooks = Hooks {
+        detection: Some(detection),
+        store: Some(store),
+        history: None,
+    };
+    let since = MonoTime::from_nanos(1);
+    let net = Network::new(BOOT, &config(ALL), hooks, since);
+    let mut f = attempt();
+    f.phase = NetPhase::Established;
+    f.actor = NetActor::Originator;
+    f.started = Some(f.at);
+    f.traffic = Some(measured(0, ByteSource::SocketCounter));
+    let mut close = f.clone();
+    close.phase = NetPhase::Closed;
+    close.traffic = Some(measured(100, ByteSource::SocketCounter));
+    assert!(net.try_send(f.clone()));
+    let image = FileId::new(4, 10);
+    let caller = ProcessKey::new(8, 3);
+    f.phase = NetPhase::Transfer;
+    f.actor = NetActor::Caller;
+    f.process = Some(caller);
+    f.at = health_clock().0;
+    f.traffic = Some(measured(12, ByteSource::Syscall));
+    assert!(net.try_linked(f.clone(), None, Some(image)));
+    assert!(net.try_linked(f.clone(), None, Some(image)));
+    // Same timestamp and socket; a separate operation, not a duplicate.
+    f.traffic = Some(Traffic {
+        sent: None,
+        received: Some(9),
+        ..f.traffic.unwrap()
+    });
+    assert!(net.try_linked(f.clone(), None, Some(image)));
+    f.process = Some(ProcessKey::new(8, 4));
+    assert!(net.try_linked(f, None, Some(image)));
+    close.at = health_clock().0;
+    assert!(net.try_send(close.clone()));
+    drain(&net);
+    let current = page(&net);
+    assert_eq!(current.records.items().len(), 5);
+    assert_eq!(
+        current.gaps,
+        NetworkGaps {
+            activity: Some(0),
+            ..Default::default()
+        }
+    );
+    let rows = current.totals.as_ref().unwrap().items();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (rows[0].process, rows[0].sent, rows[0].received),
+        (Some(ProcessKey::new(8, 4)), None, Some(9))
+    );
+    assert_eq!(
+        (rows[1].process, rows[1].sent, rows[1].received),
+        (Some(caller), Some(12), Some(9))
+    );
+    assert!(rows.iter().all(|t| t.executable == Some(image)
+        && t.since == since
+        && !t.incomplete
+        && t.source == ByteSource::Syscall));
+    let detected: Vec<_> = live
+        .try_iter()
+        .map(|item| {
+            let Live::Fact(ticket) = item else {
+                panic!("expected a socket fact")
+            };
+            ticket.take().unwrap()
+        })
+        .collect();
+    assert!(detected.iter().rev().eq(current.records.items()));
+    let written: Vec<_> = stored.try_iter().map(|t| t.take().unwrap()).collect();
+    assert_eq!(written.len(), 2);
+    assert_eq!(written[0].fact.phase, NetPhase::Established);
+    assert_eq!(written[1].fact, close);
+
+    let tmp = crate::test_support::TempDir::new("tcp-history");
+    let mut db = syte_store::Store::open(&tmp.path().join("state")).unwrap();
+    let cov = &current.coverage;
+    assert_eq!(
+        db.append_network(&written, cov, current.wall, u64::MAX)
+            .unwrap(),
+        syte_store::NetworkAppend::Stored { removed: 0 }
+    );
+    let read = |params| {
+        let kept = db.list_network(&params, cov, current.wall).unwrap();
+        let retained = Retained {
+            records: kept.records,
+            next_before: kept.next_before,
+            cursor_lost: kept.cursor_lost,
+        };
+        net.snapshot(params, Some((current.generation, retained)))
+            .unwrap()
+            .0
+    };
+    let mut params = NetworkParams {
+        before: None,
+        limit: 1,
+    };
+    let first = read(params);
+    assert_eq!(first.records.items(), &written[1..]);
+    params.before = first.next_before;
+    let older = read(params);
+    assert!(older.continues(&first, &params));
+    assert_eq!(older.records.items(), &written[..1]);
+    assert_eq!(older.totals, current.totals);
+    assert!(live.try_recv().is_err() && stored.try_recv().is_err());
+    assert!(net.pause(true));
+    assert!(page(&net).totals.is_none());
+    assert!(net.pause(false));
+    assert!(page(&net).totals.unwrap().items().is_empty());
+    assert!(net.restrict(&config(ON)));
+    assert!(page(&net).totals.is_none());
+}
+
+#[test]
+fn a_late_call_after_a_published_close_delta_is_not_counted_again() {
+    let net = make(&format!("{ON}network_accounting = true"));
+    let mut f = attempt();
+    f.phase = NetPhase::Established;
+    f.actor = NetActor::Originator;
+    f.at = MonoTime::from_nanos(10);
+    f.traffic = Some(measured(0, ByteSource::SocketCounter));
+    record(&net, f.clone(), None);
+    f.phase = NetPhase::Closed;
+    f.at = MonoTime::from_nanos(30);
+    f.traffic = Some(measured(23, ByteSource::SocketCounter));
+    record(&net, f.clone(), None);
+    f.phase = NetPhase::Transfer;
+    f.actor = NetActor::Caller;
+    f.at = MonoTime::from_nanos(20);
+    f.traffic = Some(measured(23, ByteSource::Syscall));
+    record(&net, f, None);
+    let p = bucket_page(&net, SECOND);
+    assert_eq!(p.gaps.traffic, Some(1));
+    assert_eq!(p.records.items().len(), 3);
+    assert_eq!(p.traffic.items().len(), 1);
+    let totals = p.totals.unwrap();
+    assert_eq!(totals.items().len(), 1);
+    assert_eq!(totals.items()[0].process, None);
+    assert_eq!(totals.items()[0].sent, Some(23));
+}
+
+#[test]
+fn a_burst_of_tcp_samples_cannot_displace_pending_durable_transitions() {
+    let (store, stored) = mpsc::sync_channel(2);
+    let hooks = Hooks {
+        store: Some(store),
+        ..Hooks::default()
+    };
+    let net = Network::new(BOOT, &config(ALL), hooks, MonoTime::from_nanos(1));
+    let mut f = attempt();
+    let start = f.at.as_nanos() - SECOND;
+    f.at = MonoTime::from_nanos(start);
+    f.started = Some(f.at);
+    record(&net, f.clone(), None);
+    f.phase = NetPhase::Transfer;
+    f.actor = NetActor::Originator;
+    for i in 1..=1100 {
+        f.at = MonoTime::from_nanos(start + i);
+        f.traffic = Some(measured(i, ByteSource::SocketCounter));
+        record(&net, f.clone(), None);
+    }
+    f.phase = NetPhase::Closed;
+    f.at = MonoTime::from_nanos(start + 1101);
+    record(&net, f, None);
+    let p = page(&net);
+    assert!(p.gaps.store.is_none());
+    assert_eq!(p.gaps.history, Some(78));
+    assert!(p.gaps.traffic.is_some());
+    let totals = p.totals.unwrap();
+    let [total] = totals.items() else {
+        panic!("expected one unassigned counter total")
+    };
+    assert_eq!(
+        (total.sent, total.process, total.executable),
+        (Some(1099), None, None)
+    );
+    let phases: Vec<_> = stored
+        .try_iter()
+        .map(|t| t.take().unwrap().fact.phase)
+        .collect();
+    assert_eq!(phases, [NetPhase::Attempt, NetPhase::Closed]);
+}
+
+#[test]
+fn udp_history_budget_preserves_boundaries_and_discloses_each_omission() {
+    let (store, stored) = mpsc::sync_channel(80);
+    let hooks = Hooks {
+        store: Some(store),
+        ..Hooks::default()
+    };
+    let net = Network::new(BOOT, &config(ALL), hooks, health_clock().0);
+    assert!(net.set_udp_verified(true));
+    let mut f = udp(2);
+    let second = f.at.as_nanos() / SECOND + 1;
+    let start = second * SECOND;
+    for i in 1..=67 {
+        f.at = MonoTime::from_nanos(start + i);
+        record(&net, f.clone(), None);
+    }
+    let mut close = f.clone();
+    close.phase = NetPhase::UdpClose;
+    close.connection.direction = None;
+    close.traffic = None;
+    record(&net, close, None);
+    f.socket.as_mut().unwrap().lifetime += 1;
+    f.at = MonoTime::from_nanos(start + SECOND);
+    record(&net, f, None);
+    let p = bucket_page(&net, start + 2 * SECOND);
+    assert_eq!(p.gaps.store, Some(3));
+    assert!(p.gaps.traffic.is_none());
+    assert_eq!(p.totals.unwrap().items()[0].sent, Some(136));
+    let phases: Vec<_> = stored
+        .try_iter()
+        .map(|t| t.take().unwrap().fact.phase)
+        .collect();
+    assert_eq!(phases.len(), 66);
+    assert_eq!(&phases[64..], [NetPhase::UdpClose, NetPhase::UdpSend]);
 }
 
 #[test]

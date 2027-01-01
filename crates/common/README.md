@@ -37,9 +37,10 @@ The types describe the wire format, not which events a sensor produces:
   The read-only v1 `network.list` request (`NetworkParams`) accepts an
   optional exclusive positive decimal `before` and numeric `limit` (1–64,
   default 64). One `network` reply (`NetworkPage`) gives `boot_id`, `at`,
-  `wall`, `generation`, optional `next_before`, `records`, `traffic`, `dns`,
-  optional `context`, `coverage` and `gaps`. Each evidence list holds at
-  most 64 entries, never truncated. All `u64` fields are decimal strings;
+  `wall`, `generation`, optional `next_before`, `records`, `traffic`, optional
+  `totals`, `dns`, optional `context` and `activity`, `coverage` and `gaps`.
+  Each evidence list holds at most 64 entries, never truncated. All `u64`
+  fields are decimal strings;
   `at` and other monotonic times use BOOTTIME nanoseconds, `wall` uses
   Unix nanoseconds. Optional fields are omitted, not zero-filled.
   - `NetworkRecord` is `boot_id`, `seq`, `fact`, optional `event` and
@@ -48,6 +49,11 @@ The types describe the wire format, not which events a sensor produces:
     Check `valid_for(&params)` and, when paging, `continues(&previous,
     &params)`. Discard cached results on access loss, pause, boot or policy
     generation change. A lost cursor is a gap, not an end-of-history claim.
+    TCP `transfer` samples feed memory and detection, not new disk records.
+    Durable history keeps TCP transitions and their original counters. At
+    most 64 UDP operations (`udp_send`, `udp_receive`, `transfer`) are
+    admitted to it per BOOTTIME second; excess counts in `gaps.store`.
+    Open, bind and close do not use that allowance.
   - `NetworkFact` carries `at`, `wall`, `phase`, `connection`, `actor` and
     optional `socket` (`netns`, opaque `lifetime`), `process`, `cgroup`,
     `ifindex`, `started`, positive `errno`, `traffic`. Phases: `listen`,
@@ -76,6 +82,20 @@ The types describe the wire format, not which events a sensor produces:
     `connection.remote`. Count its bytes for the caller and socket as an
     unknown peer, never for a known one. Buckets with a different
     `peer_source` stay separate; label them, never merge them silently.
+  - `totals` is an optional list of `TrafficTotal`, only with active
+    `coverage.accounting`. Missing means unavailable; empty means no byte
+    measurements yet. `since` is the start of the current scope; `last`
+    is the latest included observation, even in an unfinished second.
+    Each row groups measured `sent` and/or `received` bytes across peers
+    by `netns`, `protocol`, `source`, optional caller `process` and optional
+    verified `executable`. Unknown images stay separate. A missing caller
+    means unassigned. Only `syscall` has callers. Linked TCP `socket_counter`
+    deltas are unassigned and exclude closes already covered by operations.
+    Never sum sources, pages, or add `traffic` to `totals`. These are not
+    wire totals. Rows are most recently updated first, independent of history
+    and bucket expiry. Saturation or eviction counts in `gaps.traffic`;
+    `incomplete: true` marks a saturated row or one possibly restarted after
+    eviction. Always check coverage and gaps. Scope changes clear all totals.
   - `DnsEvidence` has `at`, `local`, `remote` in question direction,
     `question`, `qtype`, optional `netns`, `requester` and, for matched
     answers, `answer`, `ttl_s`, `expires`. Current run only. `valid_at(now)`

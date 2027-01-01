@@ -6,40 +6,86 @@ use std::collections::{HashMap, VecDeque};
 
 use syte_common::{
     ByteSource, Connection, List, MonoTime, NETWORK_PAGE_SIZE, NetActor, NetPhase, NetworkGaps,
-    NetworkRecord, Protocol, SocketKey, Traffic, TrafficBucket,
+    NetworkRecord, Protocol, SocketKey, Traffic, TrafficBucket, TrafficTotal,
 };
 
-use super::{SECOND, bump};
+use super::{MEMORY_NS, SECOND, bump};
 
 const TRACKED: usize = 512;
 const WINDOW: u64 = 60 * SECOND;
 
 struct Track {
     at: MonoTime,
-    // None after a successful operation measurement: do not add overlapping
-    // socket counters, even when reported by a different hook at close.
-    counter: Option<(Connection, Traffic)>,
+    basis: Basis,
+}
+
+enum Basis {
+    Operations,
+    Counter {
+        connection: Connection,
+        baseline: Traffic,
+        // The next trustworthy reading after a regression only restores the baseline.
+        interrupted: bool,
+    },
+    // An already published terminal delta can overlap a late operation.
+    Final,
 }
 
 #[derive(Default)]
 pub(super) struct Windows {
     tracked: HashMap<SocketKey, Track>,
     buckets: VecDeque<TrafficBucket>,
+    totals: VecDeque<TrafficTotal>,
 }
 
 impl Windows {
-    pub(super) fn expire(&mut self, at: MonoTime, gaps: &mut NetworkGaps) {
+    pub(super) fn expire(&mut self, at: MonoTime) {
+        self.expire_buckets(at);
+        // Idleness isn't evidence of a lost delta. Keep a baseline beyond
+        // the rate window but never keep its endpoints past memory retention.
+        let cutoff = at.as_nanos().saturating_sub(MEMORY_NS);
+        self.tracked.retain(|_, t| t.at.as_nanos() > cutoff);
+    }
+
+    fn expire_buckets(&mut self, at: MonoTime) {
         let cutoff = at.as_nanos().saturating_sub(WINDOW);
         self.buckets.retain(|b| b.end.as_nanos() > cutoff);
-        self.tracked.retain(|_, t| {
-            if t.at.as_nanos() > cutoff {
-                return true;
-            }
-            if t.counter.is_some() {
-                bump(&mut gaps.traffic);
-            }
-            false
-        });
+    }
+
+    pub(super) fn totals(&self) -> List<TrafficTotal, NETWORK_PAGE_SIZE> {
+        List::from_items(self.totals.iter().rev().cloned())
+    }
+
+    // Update before bucket coalescing: even a bucket we can't display
+    // contributes to the running subtotal exactly once. Return any loss.
+    fn accumulate(&mut self, mut total: TrafficTotal) -> bool {
+        if total.sent.is_none() && total.received.is_none() {
+            return false;
+        }
+        let mut lost = false;
+        if let Some(i) = self.totals.iter().position(|t| t.same_group(&total))
+            && let Some(old) = self.totals.remove(i)
+        {
+            total.last = old.last.max(total.last);
+            let mut add = |a, b| match (a, b) {
+                (Some(x), Some(y)) => Some(u64::checked_add(x, y).unwrap_or_else(|| {
+                    lost = true;
+                    u64::MAX
+                })),
+                _ => a.or(b),
+            };
+            total.sent = add(old.sent, total.sent);
+            total.received = add(old.received, total.received);
+            total.incomplete = old.incomplete || lost;
+        } else if self.totals.len() == NETWORK_PAGE_SIZE {
+            // No unbounded set of evicted identities. After reaching the
+            // cap any new group could be one that was previously evicted.
+            self.totals.pop_front();
+            total.incomplete = true;
+            lost = true;
+        }
+        self.totals.push_back(total);
+        lost
     }
 
     pub(super) fn snapshot(&self, at: MonoTime) -> List<TrafficBucket, NETWORK_PAGE_SIZE> {
@@ -63,24 +109,36 @@ impl Windows {
                 && self
                     .tracked
                     .remove(&socket)
-                    .is_some_and(|v| v.counter.is_some())
+                    .is_some_and(|v| matches!(v.basis, Basis::Counter { .. }))
             {
                 bump(&mut gaps.traffic);
             }
             return;
         };
-        if self
-            .tracked
-            .get(&socket)
-            .is_some_and(|prev| prev.at >= f.at)
+        if t.source == ByteSource::SocketCounter
+            && (f.connection.protocol != Protocol::Tcp || f.connection.remote.is_none())
         {
+            // A socket total cannot identify which of several UDP peers was active.
+            bump(&mut gaps.traffic);
+            return;
+        }
+        if self.tracked.get(&socket).is_some_and(|prev| {
+            matches!(prev.basis, Basis::Final)
+                || prev.at > f.at
+                || (prev.at == f.at
+                    && (!matches!(prev.basis, Basis::Operations)
+                        || t.source != ByteSource::Syscall))
+        }) {
             bump(&mut gaps.traffic);
             return;
         }
         let previous = self.tracked.remove(&socket);
-        if !terminal && self.tracked.len() == TRACKED {
+        if !terminal
+            && self.tracked.len() == TRACKED
+            && let Some((&oldest, _)) = self.tracked.iter().min_by_key(|(_, v)| v.at)
+        {
+            self.tracked.remove(&oldest);
             bump(&mut gaps.traffic);
-            return;
         }
         let mut bucket = TrafficBucket {
             start: f.at,
@@ -94,47 +152,78 @@ impl Windows {
         };
         match t.source {
             ByteSource::SocketCounter => {
-                // UDP sockets can carry traffic to unrelated peers. A socket
-                // total and the current peer do not establish a peer delta.
-                if f.connection.protocol != Protocol::Tcp || f.connection.remote.is_none() {
-                    bump(&mut gaps.traffic);
-                    return;
-                }
-                if let Some(prev) = previous {
-                    let Some((connection, baseline)) = prev.counter else {
+                if let Some(mut prev) = previous {
+                    let Basis::Counter {
+                        connection,
+                        baseline,
+                        interrupted,
+                    } = &mut prev.basis
+                    else {
+                        // A cumulative close after operation deltas is normal.
+                        // Keep the raw transition but never add it a second time.
                         if !terminal {
+                            self.tracked.insert(socket, prev);
+                            bump(&mut gaps.traffic);
+                        }
+                        return;
+                    };
+                    let delta = combine(t, *baseline, u64::checked_sub);
+                    if connection != &f.connection || delta.is_none() {
+                        // Keep the high-water mark. A lower replacement could
+                        // count the same bytes twice on a subsequent recovery.
+                        if !terminal {
+                            *interrupted = true;
                             self.tracked.insert(socket, prev);
                         }
                         bump(&mut gaps.traffic);
                         return;
-                    };
-                    if connection != f.connection || f.at.as_nanos() - prev.at.as_nanos() > WINDOW {
-                        bump(&mut gaps.traffic);
-                        return;
                     }
-                    // A regressing counter is not the next baseline. Otherwise
-                    // recovery to its old value would count the same bytes twice.
-                    let Some(delta) = combine(t, baseline, u64::checked_sub) else {
+                    if *interrupted {
                         bump(&mut gaps.traffic);
-                        return;
-                    };
-                    bucket.start = prev.at;
-                    bucket.traffic = delta;
+                    } else if let Some(delta) = delta {
+                        bucket.start = prev.at;
+                        bucket.traffic = delta;
+                    }
+                } else if f.phase == NetPhase::Closed
+                    && f.started.is_none()
+                    && [t.sent, t.received, t.sent_packets, t.received_packets]
+                        .into_iter()
+                        .flatten()
+                        .any(|n| n != 0)
+                {
+                    // An unlinked final count cannot establish a delta. A first
+                    // sample or a failed connection is not itself a loss.
+                    bump(&mut gaps.traffic);
                 }
                 if !terminal {
                     self.tracked.insert(
                         socket,
                         Track {
                             at: f.at,
-                            counter: Some((f.connection.clone(), t)),
+                            basis: Basis::Counter {
+                                connection: f.connection.clone(),
+                                baseline: t,
+                                interrupted: false,
+                            },
                         },
                     );
                 }
                 if bucket.start == bucket.end {
-                    if f.phase != NetPhase::Established {
-                        bump(&mut gaps.traffic);
-                    }
                     return;
+                }
+                if terminal
+                    && [bucket.traffic.sent, bucket.traffic.received]
+                        .into_iter()
+                        .flatten()
+                        .any(|n| n > 0)
+                {
+                    self.tracked.insert(
+                        socket,
+                        Track {
+                            at: f.at,
+                            basis: Basis::Final,
+                        },
+                    );
                 }
             }
             ByteSource::Syscall => {
@@ -142,7 +231,7 @@ impl Windows {
                     socket,
                     Track {
                         at: f.at,
-                        counter: None,
+                        basis: Basis::Operations,
                     },
                 );
                 let base = f.at.as_nanos() / SECOND * SECOND;
@@ -152,35 +241,55 @@ impl Windows {
                     bucket.process = f.process;
                     bucket.executable = row.executable;
                 }
-                if let Some(existing) = self.buckets.iter_mut().rev().find(|b| {
-                    // TCP reads and writes can have the same connection
-                    // direction. Keep differing measurement sets separate,
-                    // so no operation is lost or filled in with zero.
-                    b.traffic.source == t.source
-                        && fields(b.traffic) == fields(t)
-                        && b.socket == bucket.socket
-                        && b.start == bucket.start
-                        && b.connection == bucket.connection
-                        && b.peer_source == bucket.peer_source
-                        && b.process == bucket.process
-                        && b.executable == bucket.executable
-                }) {
-                    if let Some(sum) = combine(existing.traffic, t, u64::checked_add) {
-                        existing.traffic = sum;
-                    } else {
-                        bump(&mut gaps.traffic);
-                    }
-                    return;
-                }
             }
         }
         if !bucket.valid() {
             bump(&mut gaps.traffic);
             return;
         }
-        if self.buckets.len() == NETWORK_PAGE_SIZE {
-            self.buckets.pop_front();
+        let lost = self.accumulate(TrafficTotal {
+            since,
+            last: f.at,
+            netns: socket.netns,
+            protocol: f.connection.protocol.clone(),
+            source: t.source,
+            process: bucket.process,
+            executable: bucket.executable,
+            sent: bucket.traffic.sent,
+            received: bucket.traffic.received,
+            incomplete: false,
+        });
+        if lost {
             bump(&mut gaps.traffic);
+        }
+        if t.source == ByteSource::Syscall
+            && let Some(existing) = self.buckets.iter_mut().rev().find(|b| {
+                // TCP reads and writes can have the same connection
+                // direction. Keep differing measurement sets separate,
+                // so no operation is lost or filled in with zero.
+                b.traffic.source == t.source
+                    && fields(b.traffic) == fields(t)
+                    && b.socket == bucket.socket
+                    && b.start == bucket.start
+                    && b.connection == bucket.connection
+                    && b.peer_source == bucket.peer_source
+                    && b.process == bucket.process
+                    && b.executable == bucket.executable
+            })
+        {
+            if let Some(sum) = combine(existing.traffic, t, u64::checked_add) {
+                existing.traffic = sum;
+            } else if !lost {
+                bump(&mut gaps.traffic);
+            }
+            return;
+        }
+        if self.buckets.len() == NETWORK_PAGE_SIZE {
+            self.expire_buckets(f.at);
+            if self.buckets.len() == NETWORK_PAGE_SIZE {
+                self.buckets.pop_front();
+                bump(&mut gaps.traffic);
+            }
         }
         self.buckets.push_back(bucket);
     }
@@ -261,6 +370,64 @@ mod tests {
     }
 
     #[test]
+    fn idle_counters_are_not_losses_or_caller_evidence() {
+        let mut windows = Windows::default();
+        let mut gaps = NetworkGaps::default();
+        let since = MonoTime::from_nanos(1);
+        let mut row = operation(1, NetPhase::UdpSend, Some("192.0.2.4:443"), 10);
+        row.fact.connection.protocol = Protocol::Tcp;
+        row.fact.phase = NetPhase::Transfer;
+        row.fact.actor = NetActor::Originator;
+        row.fact.traffic.as_mut().unwrap().source = ByteSource::SocketCounter;
+        assert!(row.valid());
+        windows.record(&row, since, &mut gaps);
+        assert!(windows.totals().items().is_empty());
+        windows.expire(MonoTime::from_nanos(2 * WINDOW));
+        row.fact.at = MonoTime::from_nanos(2 * WINDOW + 1);
+        row.fact.traffic.as_mut().unwrap().sent = Some(14);
+        windows.record(&row, since, &mut gaps);
+        windows.expire(MonoTime::from_nanos(2 * MEMORY_NS));
+        assert!(windows.buckets.is_empty() && windows.tracked.is_empty());
+        let totals = windows.totals();
+        let t = &totals.items()[0];
+        assert_eq!(
+            (t.sent, t.received, t.process, t.executable),
+            (Some(4), None, None, None)
+        );
+        row.fact.phase = NetPhase::Failed;
+        row.fact.at = MonoTime::from_nanos(2 * MEMORY_NS + 1);
+        row.fact.socket.as_mut().unwrap().lifetime += 1;
+        windows.record(&row, since, &mut gaps);
+        assert_eq!(gaps, NetworkGaps::default());
+        assert_eq!(windows.totals(), totals);
+    }
+
+    #[test]
+    fn evicted_subtotals_are_not_silently_restarted_after_normal_bucket_rotation() {
+        let mut windows = Windows::default();
+        let mut gaps = NetworkGaps::default();
+        let since = MonoTime::from_nanos(1);
+        for i in 1..=66 {
+            let mut row = operation(i * SECOND, NetPhase::UdpSend, None, 5);
+            row.fact.process = Some(ProcessKey::new(7, if i == 66 { 1 } else { i }));
+            windows.expire(row.fact.at);
+            windows.record(&row, since, &mut gaps);
+            if i <= 64 {
+                assert!(gaps.traffic.is_none());
+            }
+        }
+        let totals = windows.totals();
+        assert_eq!(totals.items().len(), NETWORK_PAGE_SIZE);
+        assert!(!totals.is_truncated());
+        assert_eq!(gaps.traffic, Some(2));
+        let newest = &totals.items()[0];
+        assert_eq!(newest.process, Some(ProcessKey::new(7, 1)));
+        assert!(newest.incomplete);
+        assert_eq!(newest.sent, Some(5));
+        assert!(!totals.items()[2].incomplete);
+    }
+
+    #[test]
     fn a_connected_socket_peer_has_its_own_labelled_bucket() {
         let mut windows = Windows::default();
         let mut gaps = NetworkGaps::default();
@@ -308,6 +475,10 @@ mod tests {
         }
         let snapshot = windows.snapshot(MonoTime::from_nanos(2 * SECOND));
         let rows = snapshot.items();
+        let totals = windows.totals();
+        assert_eq!(totals.items().len(), 1);
+        let t = &totals.items()[0];
+        assert_eq!((t.sent, t.received), (Some(23), Some(5)));
         assert_eq!(gaps, NetworkGaps::default());
         assert!(rows.iter().all(|b| b.valid()
             && b.process == Some(ProcessKey::new(7, 1))

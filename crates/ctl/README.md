@@ -249,7 +249,9 @@ syte-ctl network --before 35 --json
   to `processes` within the same boot. `--direction` selects the TCP opener
   direction or UDP operation direction, not byte direction. Rows without
   a matching field are omitted. Protocol or direction filters omit DNS,
-  which carries neither field. Display filters cannot be used with `--json`.
+  which carries neither field. `--direction` also omits running totals:
+  they have sent and received bytes but no connection or operation direction.
+  Display filters cannot be used with `--json`.
 - `records` show observed transitions, not current owners or liveness.
   A TCP attempt does not imply success, establishment is not accept, and
   missing outcomes stay unknown. A `udp_bind` is neither a listener nor
@@ -270,6 +272,19 @@ syte-ctl network --before 35 --json
   use the actual interval, grouped only for identical start and end times,
   rounded down to whole bytes/s (`<1` for a positive fraction). No socket
   counter is assigned to an application. Neither source gives wire totals.
+- **Running totals** (`totals`) are a separate snapshot of measured bytes
+  in the current accounting scope, independent of the record cursor and
+  traffic window. They require `agent.network_accounting` and, for UDP,
+  `agent.udp_monitor`. An absent list is unavailable, not zero. An empty list
+  means no byte measurements reported yet. At most 64 groups cover the
+  socket namespace (`netns`), protocol, source, caller and executable ID
+  across peers. `since` starts the scope; `last` is the group's latest
+  included observation, even in an unfinished second. `sent` and `received`
+  (`up_bytes` and `down_bytes`) can be missing independently. `syscall`
+  bytes without a verified caller and TCP `socket_counter` deltas stay
+  **unassigned**, separate from each other and from callers. Never add
+  sources, buckets or pages. `incomplete=true` flags possible earlier
+  eviction or a saturated sum. Check coverage and gaps even without that flag.
 - `activity` lists informational patterns of the audit detector, newest first
   and independent of the cursor: current run only, in memory up to 30
   minutes, at most 64 rows. These are never alerts, stored or a threat

@@ -86,6 +86,21 @@ fn body() -> Value {
     })
 }
 
+fn with_totals() -> Value {
+    let mut page = body();
+    page["totals"] = json!([
+        {"since":"1", "last":"4000000000", "protocol":"tcp", "source":"syscall", "netns":"4",
+         "process":KEY, "executable":"7:8", "sent":"0", "received":"18446744073709551615", "incomplete":true},
+        {"since":"1", "last":"300", "protocol":"udp", "source":"syscall", "netns":"4",
+         "process":KEY, "executable":"7:8", "sent":"74"},
+        {"since":"1", "last":"200", "protocol":"tcp", "source":"syscall", "netns":"4",
+         "process":{"pid":42, "start_ns":"20"}, "received":"8"},
+        {"since":"1", "last":"100", "protocol":"tcp", "source":"syscall", "netns":"4", "sent":"5"},
+        {"since":"1", "last":"100", "protocol":"tcp", "source":"socket_counter", "netns":"4", "sent":"9"}
+    ]);
+    page
+}
+
 fn render(body: Value, filter: NetworkFilter) -> String {
     let page: NetworkPage = serde_json::from_value(body).unwrap();
     assert!(page.valid());
@@ -283,6 +298,65 @@ fn activity_is_informational_filterable_and_distinguishes_off_unavailable_and_em
 }
 
 #[test]
+fn running_totals_separate_callers_sources_protocols_and_windows() {
+    let shown = render(with_totals(), NetworkFilter::default());
+    assert!(shown.contains("up_bytes=10 [##########] (2/2)"));
+    let (_, totals) = shown.split_once("Running totals: 5/5").unwrap();
+    for expected in [
+        "Do not add sources, buckets or pages",
+        &format!(
+            "protocol=tcp source=syscall caller={BOOT}/42@10 exe_id=7:8 netns=4 since_ns=1 last_ns=4000000000 up_bytes=0 down_bytes=18446744073709551615 incomplete=true"
+        ),
+        &format!(
+            "protocol=udp source=syscall caller={BOOT}/42@10 exe_id=7:8 netns=4 since_ns=1 last_ns=300 up_bytes=74 down_bytes=unknown"
+        ),
+        &format!(
+            "protocol=tcp source=syscall caller={BOOT}/42@20 exe_id=unknown netns=4 since_ns=1 last_ns=200 up_bytes=unknown down_bytes=8"
+        ),
+        "protocol=tcp source=syscall caller=unassigned exe_id=unknown netns=4 since_ns=1 last_ns=100 up_bytes=5 down_bytes=unknown",
+        "protocol=tcp source=socket_counter caller=unassigned exe_id=unknown netns=4 since_ns=1 last_ns=100 up_bytes=9 down_bytes=unknown",
+    ] {
+        assert!(totals.contains(expected), "{expected}: {totals}");
+    }
+    let mut filter = NetworkFilter {
+        process: Some((BOOT, KEY)),
+        protocol: Some(Protocol::Tcp),
+        direction: None,
+    };
+    let text = render(with_totals(), filter.clone());
+    assert!(text.contains("Running totals: 1/5") && text.contains("incomplete=true"));
+    assert!(!text.contains("caller=unassigned") && !text.contains("up_bytes=74"));
+    filter.process = Some((BootId::from_bytes([4; 16]), KEY));
+    let text = render(with_totals(), filter.clone());
+    assert!(text.contains("Running totals: 0/5") && !text.contains("no byte measurements"));
+    filter.process = None;
+    filter.direction = Some(Direction::Outbound);
+    let text = render(with_totals(), filter);
+    assert!(text.contains("Running totals omitted: no connection or operation direction"));
+    assert!(!text.contains("incomplete=true") && !text.contains("up_bytes=74"));
+}
+
+#[test]
+fn running_totals_distinguish_off_unavailable_and_no_measurements() {
+    let mut page = json!({"boot_id":BOOT, "at":"1", "wall":"1", "generation":"1",
+        "coverage":{"enabled":true,"paused":false,"udp":false,"dns":false,"accounting":false,
+            "detection":false,"history_ms":0,"checks":[]},
+        "records":[],"traffic":[],"dns":[],"gaps":{"cursor_lost":false}});
+    let all = NetworkFilter::default;
+    assert!(render(page.clone(), all()).contains("Running totals: accounting is off"));
+    page["coverage"]["accounting"] = json!(true);
+    assert!(render(page.clone(), all()).contains("Running totals: unavailable"));
+    page["totals"] = json!([]);
+    let empty = render(page.clone(), all());
+    assert!(empty.contains("Running totals: 0/0") && empty.contains("no byte measurements"));
+    let udp = NetworkFilter {
+        protocol: Some(Protocol::Udp),
+        ..Default::default()
+    };
+    assert!(render(page, udp).contains("Running totals: UDP is off"));
+}
+
+#[test]
 fn large_deltas_use_real_intervals_and_separate_images() {
     let mut page = body();
     for index in [0, 1] {
@@ -352,7 +426,18 @@ fn socket_validates_whole_page_before_text_or_json_and_preserves_legacy_error() 
         exchange(line.clone(), params, false).unwrap(),
         render(body(), NetworkFilter::default())
     );
+    let mut totals = json!({"v":1,"id":"1","type":"network","body":with_totals()});
+    let encoded = exchange(totals.clone(), params, true).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&encoded).unwrap(),
+        with_totals()
+    );
+    totals["body"]["totals"][4]["process"] = json!(KEY);
     for json in [false, true] {
+        assert_eq!(
+            exchange(totals.clone(), params, json).unwrap_err().code,
+            EXIT_PROTOCOL
+        );
         for bad in [
             NetworkParams { limit: 2, ..params },
             NetworkParams {

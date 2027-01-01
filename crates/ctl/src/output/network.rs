@@ -241,6 +241,66 @@ fn traffic(out: &mut String, page: &NetworkPage, filter: &NetworkFilter) {
     }
 }
 
+fn running_totals(out: &mut String, page: &NetworkPage, filter: &NetworkFilter) {
+    if !page.coverage.accounting {
+        out.push_str("Running totals: accounting is off (opt-in: agent.network_accounting)\n");
+        return;
+    }
+    let Some(rows) = &page.totals else {
+        out.push_str("Running totals: unavailable, not reported by this agent\n");
+        return;
+    };
+    if filter.direction.is_some() {
+        out.push_str("Running totals omitted: no connection or operation direction to filter\n");
+        return;
+    }
+    if filter.protocol == Some(Protocol::Udp) && !page.coverage.udp {
+        out.push_str("Running totals: UDP is off (opt-in: agent.udp_monitor)\n");
+        return;
+    }
+    let rows = rows.items();
+    let selected: Vec<_> = rows
+        .iter()
+        .filter(|t| {
+            filter.actor(page.boot_id, t.process)
+                && filter.protocol.as_ref().is_none_or(|p| p == &t.protocol)
+        })
+        .collect();
+    let _ = writeln!(
+        out,
+        "Running totals: {}/{} groups in this accounting scope (measured bytes only; check coverage and gaps)\n\
+         Do not add sources, buckets or pages. Unassigned means no verified caller.",
+        selected.len(),
+        rows.len()
+    );
+    if rows.is_empty() {
+        out.push_str("  no byte measurements reported yet\n");
+    }
+    for t in selected {
+        let caller = t.process.map_or_else(
+            || "unassigned".to_owned(),
+            |key| format!("{}/{key}", page.boot_id),
+        );
+        let note = if t.incomplete {
+            " incomplete=true (possible eviction or saturation)"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "  protocol={} source={} caller={caller} exe_id={} netns={} since_ns={} last_ns={} up_bytes={} down_bytes={}{note}",
+            t.protocol,
+            t.source,
+            reported(t.executable),
+            t.netns,
+            t.since.as_nanos(),
+            t.last.as_nanos(),
+            reported(t.sent),
+            reported(t.received),
+        );
+    }
+}
+
 fn activity(out: &mut String, page: &NetworkPage, filter: &NetworkFilter) {
     if !page.coverage.detection {
         out.push_str("Activity: not available, detection is off\n");
@@ -446,6 +506,7 @@ pub fn network(page: &NetworkPage, filter: &NetworkFilter) -> String {
     if c.accounting {
         traffic(&mut out, page, filter);
     }
+    running_totals(&mut out, page, filter);
     activity(&mut out, page, filter);
     if c.dns {
         dns(&mut out, page, filter);

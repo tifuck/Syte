@@ -15,6 +15,8 @@ pub(super) struct Journal {
     seq: u64,
     records: VecDeque<Arc<NetworkRecord>>,
     seen: HashSet<NetworkFact>,
+    udp_second: u64,
+    udp_rows: usize,
     dns: VecDeque<Arc<DnsEvidence>>,
     windows: Windows,
     gaps: NetworkGaps,
@@ -71,7 +73,7 @@ impl Journal {
         });
         self.dns.retain(|d| dns_end(d) > self.checked);
         self.dns_until = self.dns.iter().map(|d| dns_end(d)).min();
-        self.windows.expire(now.0, &mut self.gaps);
+        self.windows.expire(now.0);
     }
 
     pub(super) fn expire(&mut self, scope: &Scope, now: (MonoTime, WallTime)) {
@@ -80,6 +82,56 @@ impl Journal {
         {
             self.prune(scope, now);
         }
+    }
+
+    fn make_room(&mut self) {
+        if self.records.len() < ROWS {
+            return;
+        }
+        // A queued store ticket is weak. A burst of per-call samples should
+        // not evict every pending transition before the store can consume it.
+        // Prefer removing a sample in the older half of the ring; the newest
+        // half stays intact for the live detector.
+        let victim = self
+            .records
+            .iter()
+            .take(ROWS / 2)
+            .position(|r| {
+                matches!(
+                    r.fact.phase,
+                    NetPhase::Transfer | NetPhase::UdpSend | NetPhase::UdpReceive
+                )
+            })
+            .unwrap_or(0);
+        if let Some(old) = self.records.remove(victim) {
+            self.seen.remove(&stamp(&old.fact));
+            bump(&mut self.gaps.history);
+        }
+    }
+
+    // TCP samples are live evidence only. Keep the transitions, including
+    // their original counters. Allow a page of UDP operations per second
+    // before reserving the durable queue for boundaries and counting losses.
+    fn durable(&mut self, f: &NetworkFact, at: MonoTime) -> bool {
+        if f.connection.protocol == Protocol::Tcp {
+            return f.phase != NetPhase::Transfer;
+        }
+        if matches!(
+            f.phase,
+            NetPhase::UdpSend | NetPhase::UdpReceive | NetPhase::Transfer
+        ) {
+            let second = at.as_nanos() / SECOND;
+            if self.udp_second != second {
+                self.udp_second = second;
+                self.udp_rows = 0;
+            }
+            if self.udp_rows == NETWORK_PAGE_SIZE {
+                bump(&mut self.gaps.store);
+                return false;
+            }
+            self.udp_rows += 1;
+        }
+        true
     }
 
     pub(super) fn record(
@@ -132,19 +184,14 @@ impl Journal {
                     return;
                 }
                 self.seq = seq;
-                if self.records.len() == ROWS
-                    && let Some(old) = self.records.pop_front()
-                {
-                    self.seen.remove(&stamp(&old.fact));
-                    bump(&mut self.gaps.history);
-                }
+                self.make_room();
                 if scope.settings.accounting {
                     self.windows.record(&row, scope.since, &mut self.gaps);
                 }
                 permit.expires = row.fact.at.as_nanos().saturating_add(MEMORY_NS);
                 permit.wall_expires = wall_end(scope, &row.fact);
                 let value = Arc::downgrade(&row);
-                if scope.settings.history_ms != 0 {
+                if scope.settings.history_ms != 0 && self.durable(&row.fact, now.0) {
                     let ticket = Ticket {
                         value: value.clone(),
                         permit: permit.clone(),
@@ -248,6 +295,8 @@ impl Journal {
             next_before,
             records,
             traffic: self.windows.snapshot(at),
+            totals: (scope.active() && scope.settings.accounting && scope.names.is_none())
+                .then(|| self.windows.totals()),
             dns,
             context: None,
             activity: None,

@@ -446,6 +446,7 @@ mod tests {
                 next_before: history.next_before,
                 records: history.records,
                 traffic: List::new(),
+                totals: None,
                 dns: List::new(),
                 context: None,
                 activity: None,
