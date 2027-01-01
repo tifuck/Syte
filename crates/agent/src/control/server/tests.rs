@@ -1360,6 +1360,179 @@ fn publish_own_process(hub: &Hub, boot_id: BootId) {
 }
 
 #[test]
+fn network_list_default_off_is_an_empty_policy_page_not_a_failed_worker() {
+    use syte_common::{NetworkGaps, NetworkParams};
+    let fx = Fixture::new();
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    for before in [None, Some(9)] {
+        let params = NetworkParams {
+            before,
+            ..Default::default()
+        };
+        let body = if before.is_some() {
+            r#"{"before":"9"}"#
+        } else {
+            "{}"
+        };
+        serve_input(&mut c, &w, &fx, request(3, "network.list", body).as_bytes());
+        let line = read_line(&mut r);
+        assert_eq!(line.id, Some(RequestId::new(3)));
+        let Response::Network(page) = line.response else {
+            panic!("expected disabled page")
+        };
+        assert!(page.valid_for(&params));
+        assert_eq!(page.boot_id, fx.status.boot_id);
+        assert!(!page.coverage.enabled && !page.coverage.paused);
+        assert!(page.records.items().is_empty() && page.next_before.is_none());
+        assert_eq!(
+            page.gaps,
+            NetworkGaps {
+                cursor_lost: before.is_some(),
+                ..Default::default()
+            }
+        );
+        assert_eq!(page.coverage.checks.items().len(), 7);
+        assert!(
+            page.coverage
+                .checks
+                .items()
+                .iter()
+                .all(|c| c.state.as_str() == "off"
+                    && c.reason.as_str() == "disabled"
+                    && c.last_success_age_s.is_none())
+        );
+    }
+    assert_eq!(fx.counters.served.load(Ordering::Relaxed), 2);
+    assert_eq!(fx.counters.unavailable.load(Ordering::Relaxed), 0);
+}
+
+fn check<'a>(rows: &'a [syte_common::CoverageCheck], name: &str) -> &'a syte_common::CoverageCheck {
+    let mut found = rows.iter().filter(|r| r.name.as_str() == name);
+    let row = found.next().unwrap_or_else(|| panic!("missing {name}"));
+    assert!(found.next().is_none(), "duplicate {name}");
+    row
+}
+
+#[test]
+fn network_list_missing_outputs_and_pending_opt_ins_are_not_active() {
+    let config = syte_common::Config::from_toml_str(
+        "agent.network_monitor = true\nagent.network_detection = true\nstore.network_history_ms = 60000",
+    ).unwrap();
+    let mut fx = Fixture::new();
+    let (net, worker) = Network::start(fx.status.boot_id, &config, Default::default()).unwrap();
+    fx.network = Some(net.clone());
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    let mut page = || {
+        serve_until_answered(&mut c, &w, &fx, request(1, "network.list", "{}").as_bytes());
+        let Response::Network(page) = read_line(&mut r).response else {
+            panic!("missing page")
+        };
+        assert!(page.valid_for(&Default::default()));
+        assert!(page.activity.is_none());
+        assert_eq!(page.gaps, Default::default());
+        page
+    };
+    let missing = page();
+    assert!(missing.coverage.enabled);
+    for (name, reason) in [
+        ("network_detection", "no_detector"),
+        ("network_indicators", "no_detector"),
+        ("network_history", "store_incomplete"),
+    ] {
+        let row = check(missing.coverage.checks.items(), name);
+        assert_eq!(
+            (row.state.as_str(), row.reason.as_str()),
+            ("unavailable", reason)
+        );
+        assert_eq!(row.last_success_age_s, None);
+    }
+    assert!(net.restrict(&Default::default()));
+    assert!(!page().coverage.enabled);
+    assert!(!net.restrict(&config));
+    let again = page();
+    assert!(!again.coverage.enabled);
+    for name in [
+        "network_monitor",
+        "network_detection",
+        "network_indicators",
+        "network_history",
+    ] {
+        let row = check(again.coverage.checks.items(), name);
+        assert_eq!(row.state.as_str(), "restart_required");
+    }
+    assert!(worker.shutdown(Instant::now() + WAIT));
+}
+
+#[test]
+fn network_list_reports_durable_reads_and_status_reports_disconnection() {
+    let mut fx = Fixture::new();
+    let config = syte_common::Config::from_toml_str(
+        "agent.network_monitor = true\nstore.network_history_ms = 60000",
+    )
+    .unwrap();
+    let tmp = TempDir::new("network-health");
+    let (service, mut path) =
+        AlertService::start(&tmp.path().join("state"), alerts::KEEP_ALL).unwrap();
+    let (hooks, link) = path.connect_network(fx.status.boot_id, &config).unwrap();
+    let (net, worker) = Network::start(fx.status.boot_id, &config, hooks).unwrap();
+    let _control = link.connect(net.clone());
+    fx.network = Some(net.clone());
+    fx.status.alerts = Some(service.stats());
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    let mut ask = |ty| {
+        serve_until_answered(&mut c, &w, &fx, request(1, ty, "{}").as_bytes());
+        read_line(&mut r)
+    };
+    let Response::Status(before) = ask("status").response else {
+        panic!("missing status")
+    };
+    let checks = before.coverage.unwrap().checks;
+    assert!(!checks.is_truncated());
+    assert_eq!(
+        check(checks.items(), "network_history").state.as_str(),
+        "unknown"
+    );
+    let Response::Network(page) = ask("network.list").response else {
+        panic!("missing history")
+    };
+    let read = check(page.coverage.checks.items(), "network_history");
+    assert_eq!(
+        (read.state.as_str(), read.reason.as_str()),
+        ("live", "history_read")
+    );
+    assert_eq!(read.last_success_age_s, Some(0));
+    assert_eq!(page.gaps.store, None, "no feed instrumentation");
+    net.gaps(syte_common::NetworkGaps {
+        store: Some(3),
+        ..Default::default()
+    });
+    let Response::Network(page) = ask("network.list").response else {
+        panic!("missing history")
+    };
+    assert_eq!(page.gaps.store, Some(3));
+    assert_eq!(
+        check(page.coverage.checks.items(), "network_history")
+            .state
+            .as_str(),
+        "degraded"
+    );
+    drop(path);
+    assert!(service.shutdown(Instant::now() + WAIT));
+    assert_eq!(error_code(&ask("network.list")), ErrorCode::Unavailable);
+    let Response::Status(after) = ask("status").response else {
+        panic!("missing status")
+    };
+    let checks = after.coverage.unwrap().checks;
+    let row = check(checks.items(), "network_history");
+    assert_eq!(
+        (row.state.as_str(), row.reason.as_str()),
+        ("unavailable", "store_stopped")
+    );
+    assert!(row.last_success_age_s.is_some());
+    assert!(worker.shutdown(Instant::now() + WAIT));
+}
+
+#[test]
 fn network_list_checks_access_boot_and_revokes_buffered_answers() {
     use syte_common::{Config, Connection, Direction, NetActor, NetPhase, NetworkFact, Protocol};
 
@@ -1368,13 +1541,18 @@ fn network_list_checks_access_boot_and_revokes_buffered_answers() {
     let (mut c, w, mut r) = pair_with_writer(Access::None);
     serve_input(&mut c, &w, &fx, input.as_bytes());
     assert_eq!(error_code(&read_line(&mut r)), ErrorCode::PermissionDenied);
-    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
-    serve_input(&mut c, &w, &fx, input.as_bytes());
-    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::Unavailable);
-
+    // This run requested collection but the worker failed to start.
     let config =
         Config::from_toml_str("agent.network_monitor = true\nagent.network_detection = true")
             .unwrap();
+    fx.status.config = Arc::new(ConfigState::new(
+        config.clone(),
+        syte_trusted_files::config_file::Origin::File,
+        crate::rules::Rules::empty(),
+    ));
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::Unavailable);
     let (tx, rx) = mpsc::sync_channel(1);
     let hooks = crate::network::Hooks {
         detection: Some(tx),

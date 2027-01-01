@@ -530,16 +530,15 @@ impl Bridge {
             .is_some_and(|d| d.dns_epoch().is_some());
         sample.dns_lost = lost != 0;
         sample.sends_complete = self.proof.watermark(now).is_some();
-        let checks = health::checks(&sample);
         if first {
-            for check in checks
+            for check in health::checks(&sample)
                 .iter()
                 .filter(|c| matches!(c.state.0, "unavailable" | "degraded"))
             {
                 log::warn!("{}: {} ({})", check.name, check.state.0, check.state.1);
             }
         }
-        *lock(&self.network.0.health) = checks;
+        *lock(&self.network.0.health) = Some((now, sample));
         // The host checks admit socket evidence unless the attached sensor has
         // no UDP hook. Packet capture has no say in this, and rows from before
         // the sensor stopped stay true.

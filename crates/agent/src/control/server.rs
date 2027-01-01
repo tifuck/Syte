@@ -89,8 +89,9 @@
 //!   most [`POLICY_WAIT`], then gets `busy` saying the outcome is
 //!   unknown. Another change in progress is `busy`; without a desk the
 //!   answer is `unavailable`.
-//! - `network.list` reads one bounded network page. Check its scope and
-//!   expiry again before writing any buffered bytes to a slow client.
+//! - `network.list` reads one bounded network page. Disabled runs return
+//!   only policy; a missing requested worker is unavailable. Check scope
+//!   and expiry before writing any buffered evidence to a slow client.
 //! - `observations` is answered from the sampler ([`Observer`]): the
 //!   cached sample, or after the refresh it starts or one already
 //!   running, waiting without reading further requests at most until
@@ -357,6 +358,16 @@ impl StatusSource {
     /// The `status` body now; the capabilities are those found at
     /// startup.
     pub fn status(&self, hub: &Hub, counters: &Counters, clients: usize) -> Status {
+        self.status_with_network(hub, counters, clients, None)
+    }
+
+    fn status_with_network(
+        &self,
+        hub: &Hub,
+        counters: &Counters,
+        clients: usize,
+        network: Option<&Network>,
+    ) -> Status {
         let snapshot = self.stats.snapshot();
         let mut pipeline = snapshot.counters();
         pipeline.extend(control_counters(hub, counters, clients));
@@ -411,6 +422,18 @@ impl StatusSource {
             watches,
             (&times, alerts::boot_ns()),
         );
+        if let Some(net) = network
+            && !coverage.checks.is_truncated()
+        {
+            coverage.checks = List::from_items(
+                coverage
+                    .checks
+                    .items()
+                    .iter()
+                    .cloned()
+                    .chain(net.output_checks()),
+            );
+        }
         status.coverage = Some(Box::new(coverage));
         status
     }
@@ -927,7 +950,9 @@ impl Client {
         match line.request {
             Request::Status(_) => {
                 bump(&ctx.counters.served);
-                let status = ctx.status.status(ctx.hub, ctx.counters, ctx.clients);
+                let status =
+                    ctx.status
+                        .status_with_network(ctx.hub, ctx.counters, ctx.clients, ctx.network);
                 self.respond(&reply(Response::Status(status)), now);
             }
             Request::RulesList(params) => {
@@ -3132,7 +3157,9 @@ fn production_status_has_room_for_opt_ins_and_detects_stopped_workers() {
         pipeline.add_counters(counters);
     }
     let (service, mut path) = AlertService::start(&tmp.path().join("state"), KEEP_ALL).unwrap();
-    let _outputs = path.connect_network(boot_id, &opted_in).unwrap();
+    let (hooks, link) = path.connect_network(boot_id, &opted_in).unwrap();
+    let (net, worker) = Network::start(boot_id, &opted_in, hooks).unwrap();
+    let _control = link.connect(net.clone());
     let hub = Arc::new(Hub::new(1 << 20, 1 << 22).unwrap());
     let (observer, observe_thread) = Observer::start(Arc::clone(&hub), tmp.path().into()).unwrap();
     let (scanner, scan_thread) = Scanner::start(
@@ -3155,13 +3182,14 @@ fn production_status_has_room_for_opt_ins_and_detects_stopped_workers() {
         policy: None,
         scanner: Some(scanner),
     };
-    let status = source.status(&hub, &Counters::default(), 1);
+    let status = source.status_with_network(&hub, &Counters::default(), 1, Some(&net));
     let deadline = Instant::now() + SHUTDOWN_DEADLINE;
     assert!(observe_thread.shutdown(deadline));
     assert!(scan_thread.shutdown(deadline));
-    let stopped = source.status(&hub, &Counters::default(), 1);
+    let stopped = source.status_with_network(&hub, &Counters::default(), 1, Some(&net));
     drop(path);
     assert!(service.shutdown(deadline));
+    assert!(worker.shutdown(deadline));
     assert!(pipeline.shutdown(deadline).is_clean());
     assert!(!status.pipeline.is_truncated());
     // Every opt-in of the largest build, with room for a few more. Merge or
@@ -3227,6 +3255,17 @@ fn production_status_has_room_for_opt_ins_and_detects_stopped_workers() {
     for (report, expected) in [(&status, "live"), (&stopped, "unavailable")] {
         let coverage = report.coverage.as_ref().unwrap();
         assert!(!coverage.checks.is_truncated());
+        for name in ["network_detection", "network_indicators", "network_history"] {
+            assert_eq!(
+                coverage
+                    .checks
+                    .items()
+                    .iter()
+                    .filter(|r| r.name.as_str() == name)
+                    .count(),
+                1
+            );
+        }
         assert!(coverage.running.scan_downloads && coverage.running.watch_user_persistence);
         assert!(coverage.running.udp_monitor && coverage.running.dns_queries);
         for name in ["scan_worker", "observations"] {

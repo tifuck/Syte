@@ -14,9 +14,26 @@ impl Client {
         now: Instant,
     ) {
         let Some(net) = ctx.network else {
-            self.network_reply(id, Err(ErrorCode::Unavailable), ctx, now);
+            // An enabled startup policy without its worker is a failure, not
+            // an empty result. A disabled run has no evidence to revoke.
+            if !ctx.status.config.current().agent().network_monitor
+                && let Some(page) =
+                    Network::disabled_page(ctx.status.boot_id, params, &Default::default())
+            {
+                bump(&ctx.counters.served);
+                self.respond(
+                    &ResponseLine {
+                        id: Some(id),
+                        response: Response::Network(Box::new(page)),
+                    },
+                    now,
+                );
+            } else {
+                self.network_reply(id, Err(ErrorCode::Unavailable), ctx, now);
+            }
             return;
         };
+        let generation = net.generation();
         let result = match net.history(params, ctx.hub) {
             Ok(Some(pending)) => {
                 self.mode = Mode::Network {
@@ -27,7 +44,17 @@ impl Client {
                 return;
             }
             Ok(None) => net.snapshot(params, None).ok_or(ErrorCode::Unavailable),
-            Err(code) => Err(code),
+            Err(code) => {
+                net.history_failed(
+                    generation,
+                    if code == ErrorCode::Busy {
+                        "history_busy"
+                    } else {
+                        "history_unavailable"
+                    },
+                );
+                Err(code)
+            }
         };
         self.network_reply(id, result, ctx, now);
     }
@@ -37,23 +64,24 @@ impl Client {
             return;
         };
         let id = *id;
-        let result = if ctx
-            .network
-            .is_none_or(|net| net.generation() != pending.generation)
-        {
-            Err(ErrorCode::Unavailable)
-        } else if now >= *until {
-            bump(&ctx.counters.store_timeouts);
-            Err(ErrorCode::Busy)
-        } else {
-            match pending.answer.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => Err(ErrorCode::Unavailable),
-                Ok(rows) => ctx
-                    .network
-                    .and_then(|net| net.snapshot(pending.params, Some((pending.generation, rows))))
-                    .ok_or(ErrorCode::Unavailable),
+        let result = match ctx.network {
+            None => Err(ErrorCode::Unavailable),
+            Some(net) if net.generation() != pending.generation => Err(ErrorCode::Unavailable),
+            Some(net) if now >= *until => {
+                bump(&ctx.counters.store_timeouts);
+                net.history_failed(pending.generation, "history_timeout");
+                Err(ErrorCode::Busy)
             }
+            Some(net) => match pending.answer.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    net.history_failed(pending.generation, "history_read_failed");
+                    Err(ErrorCode::Unavailable)
+                }
+                Ok(rows) => net
+                    .snapshot(pending.params, Some((pending.generation, rows)))
+                    .ok_or(ErrorCode::Unavailable),
+            },
         };
         self.mode = Mode::Requests;
         self.network_reply(id, result, ctx, now);
