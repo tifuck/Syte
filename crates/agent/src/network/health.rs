@@ -6,15 +6,16 @@ use std::fmt;
 use std::sync::Arc;
 
 use syte_common::{
-    Counter, CoverageCheck, Ident, List, NetPhase, NetworkCoverage, NetworkGaps, Protocol,
+    BootId, Counter, CoverageCheck, Ident, List, NetPhase, NetworkCoverage, NetworkGaps,
+    NetworkPage, NetworkParams, Protocol,
 };
 use syte_sensor_linux::exec::ExecCounters;
 use syte_sensor_linux::exec::sensor::{tcp::TcpStatus, udp};
 
-use super::Input;
+use super::{Hooks, Input, LIVE_NS, Network, Scope, health_clock, lock};
 use crate::pipeline::CounterSource;
 
-/// Sources whose last admission dates a check.
+/// Dates of admissions and successful retained reads, by source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Source {
     Tcp,
@@ -23,10 +24,11 @@ pub(super) enum Source {
     Udp,
     Traffic,
     Dns,
+    History,
 }
 
 impl Source {
-    pub(super) const COUNT: usize = 6;
+    pub(super) const COUNT: usize = 7;
 
     pub(super) fn of(input: &Input) -> [Option<Self>; 3] {
         let Input::Fact(f, ..) = input else {
@@ -54,7 +56,7 @@ impl Source {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Health {
     pub name: &'static str,
-    pub state: (&'static str, &'static str),
+    pub state: State,
     pub source: Option<Source>,
 }
 
@@ -88,7 +90,7 @@ pub(super) fn overlay(
         "udp_monitor" => requested.udp,
         "dns_queries" => requested.dns,
         "network_accounting" => requested.accounting,
-        "network_detection" => requested.detection,
+        "network_detection" | "network_indicators" => requested.detection,
         "network_history" => requested.history_ms != 0,
         _ => false,
     };
@@ -120,6 +122,222 @@ pub(super) fn overlay(
         }
     }
     List::from_items(rows)
+}
+
+type State = (&'static str, &'static str);
+
+/// Sampled from the alert path without acquiring the policy lock (which
+/// precedes the network scope lock). No queue or sensor proves a check.
+pub(crate) struct OutputSample {
+    pub poll: u64,
+    pub lost: bool,
+    pub indicators: State,
+    pub store_available: bool,
+    pub store_lost: bool,
+}
+
+pub(super) type Outputs = Box<
+    dyn Fn() -> Option<OutputSample>
+        + Send
+        + Sync
+        + std::panic::RefUnwindSafe
+        + std::panic::UnwindSafe,
+>;
+
+impl Network {
+    /// No worker, queues, or permits are needed for a policy-only reply.
+    pub(crate) fn disabled_page(
+        boot_id: BootId,
+        params: NetworkParams,
+        requested: &NetworkCoverage,
+    ) -> Option<NetworkPage> {
+        let (at, wall) = health_clock();
+        let mut coverage = Scope::new(NetworkCoverage::default(), at).coverage(&Hooks::default());
+        coverage.checks = overlay(
+            &coverage,
+            requested,
+            &[],
+            &[0; Source::COUNT],
+            at.as_nanos(),
+        );
+        let page = NetworkPage {
+            boot_id,
+            at,
+            wall,
+            generation: 0,
+            next_before: None,
+            records: List::new(),
+            traffic: List::new(),
+            dns: List::new(),
+            context: None,
+            activity: None,
+            coverage,
+            gaps: NetworkGaps {
+                cursor_lost: params.before.is_some(),
+                ..NetworkGaps::default()
+            },
+        };
+        page.valid_for(&params).then_some(page)
+    }
+
+    pub(crate) fn monitor_outputs(&self, outputs: Outputs) {
+        let _ = self.0.outputs.set(outputs);
+    }
+
+    pub(crate) fn history_failed(&self, generation: u64, reason: &'static str) {
+        if let Ok(scope) = self.0.scope.read()
+            && scope.active()
+            && scope.generation == generation
+            && scope.settings.history_ms != 0
+        {
+            lock(&self.0.inbox).history_error = Some(reason);
+        }
+    }
+
+    /// Diagnostics also reach `status` when a failed durable read prevents
+    /// `network.list` from returning a page. Never fetch records here.
+    pub(crate) fn output_checks(&self) -> Vec<CoverageCheck> {
+        let Ok(scope) = self.0.scope.read() else {
+            return Vec::new();
+        };
+        let now = health_clock().0.as_nanos();
+        let coverage = scope.coverage(&self.0.hooks);
+        let mut health = Vec::new();
+        if scope.active() {
+            self.consumers(&scope, &mut health, now, None);
+        }
+        let seen = lock(&self.0.inbox).seen;
+        overlay(&coverage, &scope.requested, &health, &seen, now)
+            .items()
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.name.as_str(),
+                    "network_detection" | "network_indicators" | "network_history"
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn consumers(
+        &self,
+        scope: &Scope,
+        health: &mut Vec<Health>,
+        now: u64,
+        store_loss: Option<u64>,
+    ) -> bool {
+        let report = self.0.outputs.get().and_then(|sample| sample());
+        let disconnected = self.0.outputs.get().is_some() && report.is_none();
+        let mut row = |name, state| {
+            health.push(Health {
+                name,
+                state,
+                source: None,
+            })
+        };
+        if scope.settings.detection {
+            if disconnected || lock(&self.0.activity).is_none() {
+                row("network_detection", ("unavailable", "no_detector"));
+                row("network_indicators", ("unavailable", "no_detector"));
+            } else if let Some(r) = &report {
+                // A detector poll is a heartbeat, not evidence of a successful
+                // evaluation. In particular, idle also publishes its losses.
+                let state = if r.lost {
+                    LOSS
+                } else if r.poll == 0 || r.poll < scope.since.as_nanos() {
+                    ("unknown", "awaiting_detector")
+                } else if now.saturating_sub(r.poll) > LIVE_NS {
+                    ("unknown", "no_recent_poll")
+                } else {
+                    ("live", "detector_poll")
+                };
+                row("network_detection", state);
+                row("network_indicators", r.indicators);
+            }
+        }
+        if scope.settings.history_ms != 0
+            && self.0.hooks.store.is_some()
+            && self.0.hooks.history.is_some()
+        {
+            let inbox = lock(&self.0.inbox);
+            let read = inbox.seen[Source::History as usize];
+            let state = if disconnected || report.as_ref().is_some_and(|r| !r.store_available) {
+                ("unavailable", "store_stopped")
+            } else if let Some(reason) = inbox.history_error {
+                ("unavailable", reason)
+            } else if store_loss.or(inbox.gaps.store).is_some_and(|n| n > 0)
+                || report.as_ref().is_some_and(|r| r.store_lost)
+            {
+                LOSS
+            } else if read == 0 {
+                ("unknown", "awaiting_history_read")
+            } else if now.saturating_sub(read) > LIVE_NS {
+                ("unknown", "no_recent_read")
+            } else {
+                ("live", "history_read")
+            };
+            health.push(Health {
+                name: "network_history",
+                state,
+                source: Some(Source::History),
+            });
+            return state.0 == "live" && report.is_some();
+        }
+        false
+    }
+
+    pub(super) fn outputs(
+        &self,
+        scope: &Scope,
+        health: &mut Vec<Health>,
+        page: &mut NetworkPage,
+        sample: Option<(u64, Sample)>,
+        read: bool,
+    ) {
+        if !scope.active() {
+            return;
+        }
+        let now = page.at.as_nanos();
+        let measured_store = self.consumers(scope, health, now, page.gaps.store);
+        let Some((when, s)) = sample else { return };
+        if when < scope.since.as_nanos()
+            || now.saturating_sub(when) > LIVE_NS
+            || !s.registered
+            || !s.attached
+            || !s.tcp.state
+            || s.tcp.revoked
+            || s.tcp.count_read_failed != 0
+            || s.tcp.backlog_unknown != 0
+            || (scope.settings.udp
+                && (!scope.udp()
+                    || !s.host
+                    || s.packets.revoked
+                    || s.packets.attached == 0
+                    || s.packets
+                        .complete_through()
+                        .is_none_or(|at| now.saturating_sub(at) > LIVE_NS)
+                    || s.packets.count_read_failed != 0
+                    || s.packets.backlog_unknown != 0))
+        {
+            return;
+        }
+        // The journal, windows and store owner count omissions from zero
+        // in separate places. Their sparse counters were merged by page().
+        // Do not persist a sampled zero across detachment or revocation.
+        page.gaps.history.get_or_insert(0);
+        if scope.settings.accounting
+            && s.accounting
+            && s.tcp.send_sample
+            && s.tcp.recv_sample
+            && (!scope.udp() || s.packets.attached & UDP_TRANSFERS == UDP_TRANSFERS)
+        {
+            page.gaps.traffic.get_or_insert(0);
+        }
+        if read && measured_store {
+            page.gaps.store.get_or_insert(0);
+        }
+    }
 }
 
 /// Running totals in the order tracking, ring, invalid, queue, dns.
@@ -320,5 +538,151 @@ impl CounterSource for SocketCounters {
                 out.push(Counter { name, value });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::Retained;
+    use syte_common::Config;
+
+    const ALL: &str = "[agent]\nnetwork_monitor = true\nnetwork_detection = true\nnetwork_accounting = true\nudp_monitor = true\ndns_queries = true\n[store]\nnetwork_history_ms = 60000";
+    const BOOT: BootId = BootId::from_bytes([9; 16]);
+
+    #[test]
+    fn requested_only_has_no_active_policy_or_measured_gaps() {
+        let requested = NetworkCoverage::from(&Config::from_toml_str(ALL).unwrap());
+        let page = Network::disabled_page(BOOT, NetworkParams::default(), &requested).unwrap();
+        assert!(
+            !page.coverage.enabled && !page.coverage.detection && page.coverage.history_ms == 0
+        );
+        assert_eq!(page.gaps, NetworkGaps::default());
+        assert!(
+            page.coverage
+                .checks
+                .items()
+                .iter()
+                .all(|c| c.state.as_str() == "restart_required")
+        );
+    }
+
+    #[test]
+    fn only_current_measured_paths_report_zero_and_losses_survive_detachment() {
+        use std::sync::mpsc;
+        let config = Config::from_toml_str(ALL).unwrap();
+        let (store, _writes) = mpsc::sync_channel(1);
+        let (history, _reads) = mpsc::sync_channel(1);
+        let (detection, _live) = mpsc::sync_channel(1);
+        let hooks = Hooks {
+            store: Some(store),
+            history: Some(history),
+            detection: Some(detection),
+        };
+        let net = Network::new(BOOT, &config, hooks, health_clock().0);
+        assert!(net.set_udp_verified(true));
+        let read = || {
+            let rows = Retained {
+                records: List::new(),
+                next_before: None,
+                cursor_lost: false,
+            };
+            let (page, _) = net
+                .snapshot(Default::default(), Some((net.generation(), rows)))
+                .unwrap();
+            assert!(page.valid() && !page.coverage.checks.is_truncated());
+            (page.gaps.history, page.gaps.traffic, page.gaps.store)
+        };
+        let sample = Sample {
+            registered: true,
+            attached: true,
+            accounting: true,
+            host: true,
+            udp: true,
+            dns: true,
+            tcp: TcpStatus {
+                state: true,
+                listen: true,
+                accept: true,
+                send_sample: true,
+                recv_sample: true,
+                ..Default::default()
+            },
+            packets: udp::Snapshot {
+                attached: UDP_HOOKS,
+                drained: Some(health_clock().0.as_nanos()),
+                sampled: Some(health_clock().0.as_nanos()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let publish = |s| *lock(&net.0.health) = Some((health_clock().0.as_nanos(), s));
+        assert_eq!(read(), (None, None, None));
+        publish(sample);
+        assert_eq!(read(), (Some(0), Some(0), None));
+        net.monitor_outputs(Box::new(|| {
+            Some(OutputSample {
+                poll: 0,
+                lost: false,
+                indicators: ("off", "no_approved_lists"),
+                store_available: true,
+                store_lost: false,
+            })
+        }));
+        assert_eq!(read(), (Some(0), Some(0), Some(0)));
+        let memory = net.page(Default::default()).unwrap();
+        assert_eq!(memory.gaps.store, None);
+        let names: std::collections::HashSet<_> = memory
+            .coverage
+            .checks
+            .items()
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names.len(), memory.coverage.checks.items().len());
+        assert!(
+            names.len() <= 16
+                && names.contains("network_indicators")
+                && names.contains("dns_requester")
+        );
+        publish(Sample {
+            tcp: TcpStatus {
+                recv_sample: false,
+                ..sample.tcp
+            },
+            ..sample
+        });
+        assert_eq!(read(), (Some(0), None, Some(0)));
+        publish(Sample {
+            packets: udp::Snapshot {
+                sampled: None,
+                ..sample.packets
+            },
+            ..sample
+        });
+        assert_eq!(read(), (None, None, None));
+        publish(Sample {
+            packets: udp::Snapshot {
+                count_read_failed: 1,
+                ..sample.packets
+            },
+            ..sample
+        });
+        assert_eq!(read(), (None, None, None));
+        net.gaps(NetworkGaps {
+            history: Some(2),
+            traffic: Some(3),
+            store: Some(4),
+            ..Default::default()
+        });
+        publish(sample);
+        assert_eq!(read(), (Some(2), Some(3), Some(4)));
+        publish(Sample::default());
+        assert_eq!(read(), (Some(2), Some(3), Some(4)));
+        assert!(net.restrict(&Config::default()));
+        assert_eq!(
+            net.page(Default::default()).unwrap().gaps,
+            NetworkGaps::default()
+        );
     }
 }

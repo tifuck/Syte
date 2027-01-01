@@ -10,6 +10,7 @@ mod journal;
 mod traffic;
 
 pub(crate) use feed::{Feed, Inputs, Sources, Tap, log_lists};
+pub(crate) use health::OutputSample;
 #[cfg(test)]
 pub(crate) use health::SocketCounters;
 pub(crate) use history::PendingHistory;
@@ -30,7 +31,7 @@ use syte_common::{
 use syte_engine::network::{ActivityLog, NetworkFinding};
 
 use self::context::Context;
-use self::health::{Health, Source};
+use self::health::Source;
 use self::journal::Journal;
 use crate::alerts::health_clock;
 use crate::daemon::datagrams::Datagrams;
@@ -142,6 +143,19 @@ struct Scope {
 }
 
 impl Scope {
+    fn new(settings: NetworkCoverage, since: MonoTime) -> Self {
+        Self {
+            requested: settings.clone(),
+            settings,
+            names: None,
+            udp_verified: false,
+            restricted: false,
+            generation: 0,
+            since,
+            stopped: false,
+        }
+    }
+
     fn active(&self) -> bool {
         !self.stopped && self.settings.enabled && !self.settings.paused
     }
@@ -205,6 +219,12 @@ impl Scope {
                     "no_detector",
                 ),
                 check(
+                    "network_indicators",
+                    result.detection,
+                    hooks.detection.is_some(),
+                    "no_detector",
+                ),
+                check(
                     "network_history",
                     result.history_ms != 0,
                     hooks.store.is_some() && hooks.history.is_some(),
@@ -239,8 +259,9 @@ struct Inbox {
     gaps: NetworkGaps,
     // Taken from `pending` and not yet recorded.
     busy: bool,
-    // Last admission per source on the boot clock, 0 if none.
+    // Last admission or validated history read on the boot clock, 0 if none.
     seen: [u64; Source::COUNT],
+    history_error: Option<&'static str>,
     stopped: bool,
 }
 
@@ -264,7 +285,8 @@ struct Shared {
     packets: OnceLock<Option<Arc<Datagrams>>>,
     context: Mutex<Context>,
     activity: Mutex<Option<ActivityLog>>,
-    health: Mutex<Vec<Health>>,
+    health: Mutex<Option<(u64, health::Sample)>>,
+    outputs: OnceLock<health::Outputs>,
     control: Mutex<Weak<crate::control::tap::Hub>>,
 }
 
@@ -328,16 +350,7 @@ impl Network {
         Self(Arc::new(Shared {
             boot,
             hooks,
-            scope: RwLock::new(Scope {
-                settings: NetworkCoverage::from(config),
-                requested: NetworkCoverage::from(config),
-                names: None,
-                udp_verified: false,
-                restricted: false,
-                generation: 0,
-                since,
-                stopped: false,
-            }),
+            scope: RwLock::new(Scope::new(NetworkCoverage::from(config), since)),
             inbox: Mutex::default(),
             wake: Condvar::new(),
             journal: Mutex::default(),
@@ -350,6 +363,7 @@ impl Network {
             context: Mutex::default(),
             activity: Mutex::new(activity),
             health: Mutex::default(),
+            outputs: OnceLock::new(),
             control: Mutex::default(),
         }))
     }
@@ -458,6 +472,7 @@ impl Network {
         inbox.pending.clear();
         inbox.gaps = NetworkGaps::default();
         inbox.seen = Default::default();
+        inbox.history_error = None;
         self.0
             .journal
             .lock()
@@ -693,13 +708,14 @@ impl Network {
                 return None;
             }
         }
-        let (gaps, seen) = {
+        let (gaps, mut seen) = {
             let inbox = self.0.inbox.lock().ok()?;
             (inbox.gaps, inbox.seen)
         };
         let mut journal = self.0.journal.lock().ok()?;
         let mut names = self.0.names();
         let now = health_clock();
+        let read = history.is_some();
         let rows = history.map(|(_, rows)| rows);
         let (mut page, mut permit) = journal.page(&self.0, &scope, params, gaps, now, rows)?;
         drop(journal);
@@ -723,7 +739,8 @@ impl Network {
         }
         page.coverage.dns &= names.epoch.is_some();
         drop(names);
-        let mut health = lock(&self.0.health).clone();
+        let sample = *lock(&self.0.health);
+        let mut health = sample.map(|(_, s)| health::checks(&s)).unwrap_or_default();
         if scope.active() {
             let mut context = lock(&self.0.context);
             context.attach(scope.generation, &mut page, &mut permit);
@@ -741,6 +758,15 @@ impl Network {
                 page.gaps.activity = Some(log.losses());
             }
         }
+        // The retained rows were validated by Journal::page. This dates a
+        // successful read, never an append, prune or successful detection.
+        if read {
+            let mut inbox = lock(&self.0.inbox);
+            inbox.history_error = None;
+            inbox.seen[Source::History as usize] = now.0.as_nanos();
+            seen[Source::History as usize] = now.0.as_nanos();
+        }
+        self.outputs(&scope, &mut health, &mut page, sample, read);
         page.coverage.checks = health::overlay(
             &page.coverage,
             &scope.requested,

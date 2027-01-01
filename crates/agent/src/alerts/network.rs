@@ -65,7 +65,7 @@ use syte_engine::ioc::network::NetworkIndicators;
 use syte_engine::network::NetworkLosses;
 
 use super::*;
-use crate::network::{HistoryRead, Hooks, Live, Network, Ticket};
+use crate::network::{HistoryRead, Hooks, Live, Network, OutputSample, Ticket};
 use crate::network_sources::{NetworkSources, Scope, SourceError};
 
 pub(super) mod detect;
@@ -103,6 +103,53 @@ fn load(scope: Scope, now: Option<WallTime>) -> (Result<usize, SourceError>, Sou
     (lists, source)
 }
 
+/// Last load and subsequent withdrawals, not a claim about any particular
+/// lookup. An old consumer cannot overwrite a replacement's check.
+type IndicatorState = (&'static str, &'static str);
+type Publication = Arc<Mutex<(u64, IndicatorState)>>;
+const LOADING: IndicatorState = ("unknown", "loading");
+// A load alone cannot attest to validity at a later lookup.
+const LOADED: IndicatorState = ("unknown", "approved_lists_loaded");
+const ABSENT: IndicatorState = ("off", "no_approved_lists");
+
+fn refusal(error: SourceError) -> IndicatorState {
+    use syte_engine::ioc::network::LoadError;
+    let reason = match error {
+        SourceError::Clock => "clock_unavailable",
+        SourceError::Expired => "source_expired",
+        SourceError::Indicators(LoadError::Time) => "invalid_validity",
+        _ => "source_refused",
+    };
+    ("unavailable", reason)
+}
+
+struct Watched {
+    source: Box<dyn Indicators>,
+    check: Publication,
+    epoch: u64,
+}
+
+impl Indicators for Watched {
+    fn current(
+        &mut self,
+        now: Option<WallTime>,
+    ) -> Result<Option<&NetworkIndicators>, SourceError> {
+        let result = self.source.current(now);
+        let state = match &result {
+            Ok(Some(_)) => return result,
+            Ok(None) => ABSENT,
+            Err(error) => refusal(*error),
+        };
+        let mut check = self.check.lock().unwrap_or_else(PoisonError::into_inner);
+        // A revoked source returns None on subsequent lookups. Keep the
+        // original reason until a reload, not just for the first failure.
+        if *check == (self.epoch, LOADED) {
+            check.1 = state;
+        }
+        result
+    }
+}
+
 /// What both consumers may do now, always read together with the generation
 /// it belongs to.
 struct Policy {
@@ -119,6 +166,8 @@ pub(super) struct Link {
     /// History or detection was on at startup. Neither can be added later.
     configured: bool,
     net: OnceLock<Network>,
+    owner: Weak<Shared>,
+    indicators: Publication,
     policy: Mutex<Policy>,
     /// Newest UTC reading of any user of the indicators.
     utc: Mutex<u64>,
@@ -148,6 +197,7 @@ struct Stats {
     lost: AtomicU64,
     /// Every loss the detector counts.
     detector: AtomicU64,
+    poll: AtomicU64,
 }
 
 fn add(counter: &AtomicU64, n: usize) {
@@ -219,6 +269,26 @@ impl Link {
             .into_iter()
             .fold(0, u64::saturating_add);
         self.stats.detector.store(total, Ordering::Relaxed);
+        self.stats.poll.store(boot_ns(), Ordering::Release);
+    }
+
+    fn sample(&self) -> OutputSample {
+        let (_, state) = *self
+            .indicators
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        OutputSample {
+            poll: self.stats.poll.load(Ordering::Acquire),
+            lost: self.stats.detector.load(Ordering::Relaxed) != 0
+                || self.stats.lost.load(Ordering::Relaxed) != 0,
+            indicators: state,
+            store_available: self.owner.upgrade().is_some_and(|s| {
+                !s.unavailable
+                    && !s.stopping.load(Ordering::Acquire)
+                    && !s.failed.load(Ordering::Acquire)
+            }),
+            store_lost: self.stats.store_lost.load(Ordering::Relaxed) != 0,
+        }
     }
 
     #[cfg(test)]
@@ -254,6 +324,8 @@ impl NetworkLink {
     /// Connects the worker started with the hooks of the same call.
     pub fn connect(self, net: Network) -> NetworkControl {
         let _ = self.link.net.set(net.clone());
+        let link = Arc::downgrade(&self.link);
+        net.monitor_outputs(Box::new(move || link.upgrade().map(|l| l.sample())));
         NetworkControl {
             net,
             link: self.link,
@@ -292,10 +364,13 @@ impl NetworkControl {
     }
 
     fn change(&self, update: impl FnOnce(&mut NetworkCoverage)) -> Result<usize, SourceError> {
+        let check = Arc::clone(&self.link.indicators);
         let (allowed, epoch) = {
             let mut policy = self.link.policy();
-            update(&mut policy.scope);
             policy.epoch = policy.epoch.wrapping_add(1);
+            *check.lock().unwrap_or_else(PoisonError::into_inner) = (policy.epoch, LOADING);
+            self.link.stats.poll.store(0, Ordering::Release);
+            update(&mut policy.scope);
             policy.offer = Some(None);
             let scope = &policy.scope;
             let indicators = scope.detection && !scope.paused;
@@ -311,8 +386,20 @@ impl NetworkControl {
         }
         let (lists, source) = (self.load)(allowed, self.link.utc());
         let mut policy = self.link.policy();
-        if source.is_some() && policy.epoch == epoch {
-            policy.offer = Some(source);
+        if policy.epoch == epoch {
+            check.lock().unwrap_or_else(PoisonError::into_inner).1 = match lists {
+                Ok(0) => ABSENT,
+                Ok(_) if source.is_some() => LOADED,
+                Ok(_) => ("unavailable", "source_missing"),
+                Err(error) => refusal(error),
+            };
+            if let Some(source) = source {
+                policy.offer = Some(Some(Box::new(Watched {
+                    source,
+                    check,
+                    epoch,
+                })));
+            }
         }
         lists
     }
@@ -337,6 +424,8 @@ impl AlertPath {
         let link = Arc::new(Link {
             configured: keep || detect,
             net: OnceLock::new(),
+            owner: Arc::downgrade(&self.shared),
+            indicators: Arc::new(Mutex::new((0, ("unknown", "not_loaded")))),
             policy: Mutex::new(Policy {
                 scope,
                 epoch: 0,
@@ -370,5 +459,88 @@ impl AlertPath {
             },
             NetworkLink { link, load },
         ))
+    }
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+    use crate::test_support::{TempDir, WAIT};
+
+    struct Expires(bool);
+
+    impl Indicators for Expires {
+        fn current(
+            &mut self,
+            _: Option<WallTime>,
+        ) -> Result<Option<&NetworkIndicators>, SourceError> {
+            if std::mem::take(&mut self.0) {
+                Err(SourceError::Expired)
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    #[test]
+    fn checks_follow_the_detector_and_the_current_approval_only() {
+        let tmp = TempDir::new("indicator-checks");
+        let (service, mut path) = AlertService::start(&tmp.path().join("state"), KEEP_ALL).unwrap();
+        let config =
+            Config::from_toml_str("agent.network_monitor = true\nagent.network_detection = true")
+                .unwrap();
+        let boot = BootId::from_bytes([3; 16]);
+        let (hooks, link) = path.connect_network(boot, &config).unwrap();
+        let (net, worker) = Network::start(boot, &config, hooks).unwrap();
+        let mut control = link.connect(net.clone());
+        let assert_check = |name: &str, expected: IndicatorState| {
+            let page = net.page(Default::default()).unwrap();
+            let check = page
+                .coverage
+                .checks
+                .items()
+                .iter()
+                .find(|r| r.name.as_str() == name)
+                .unwrap();
+            assert_eq!((check.state.as_str(), check.reason.as_str()), expected);
+            assert_eq!(check.last_success_age_s, None);
+        };
+        let source = |state| assert_check("network_indicators", state);
+        let detection = |state| assert_check("network_detection", state);
+        control.load = |_, _| (Ok(0), None);
+        assert_eq!(control.reload(&config), Ok(0));
+        source(ABSENT);
+        detection(("unknown", "awaiting_detector"));
+        let detector = path.network.as_mut().unwrap();
+        detector.sync();
+        detector.idle(health_clock().0);
+        detection(("live", "detector_poll"));
+        control.load = |_, _| (Ok(1), Some(Box::new(Expires(true))));
+        assert_eq!(control.reload(&config), Ok(1));
+        source(LOADED);
+        let take = || control.link.policy().offer.take().unwrap().unwrap();
+        let mut old = take();
+        assert_eq!(control.reload(&config), Ok(1));
+        assert_eq!(old.current(None).err(), Some(SourceError::Expired));
+        source(LOADED);
+        let mut current = take();
+        assert_eq!(current.current(None).err(), Some(SourceError::Expired));
+        assert!(current.current(None).unwrap().is_none());
+        source(("unavailable", "source_expired"));
+        control.load = |_, _| (Err(SourceError::Unsafe), None);
+        assert_eq!(control.reload(&config), Err(SourceError::Unsafe));
+        source(("unavailable", "source_refused"));
+        control.link.missed(1);
+        detection(("degraded", "loss_since_start"));
+        assert_eq!(control.pause(true), Ok(0));
+        source(("paused", "collection_paused"));
+        assert_eq!(control.pause(false), Err(SourceError::Unsafe));
+        drop(path);
+        detection(("unavailable", "no_detector"));
+        source(("unavailable", "no_detector"));
+        assert_eq!(control.reload(&Config::default()), Ok(0));
+        source(("off", "disabled"));
+        assert!(service.shutdown(Instant::now() + WAIT));
+        assert!(worker.shutdown(Instant::now() + WAIT));
     }
 }
