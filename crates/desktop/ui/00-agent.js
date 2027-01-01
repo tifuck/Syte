@@ -629,6 +629,26 @@ window.Agent = (() => {
     }
   }
 
+  // Current-scope groups, not interval buckets. An absent caller stays unassigned.
+  function networkTotals(p) {
+    check(p.coverage.accounting);
+    const totals = observationList(p.totals, 64), groups = new Set();
+    for (const t of totals) {
+      check(fields(t, ['since', 'last', 'netns', 'protocol', 'source', 'process', 'executable', 'sent', 'received', 'incomplete']) &&
+        positive(t.since) && t.since === totals[0].since && positive(t.last) &&
+        BigInt(t.since) <= BigInt(t.last) && BigInt(t.last) <= BigInt(p.at) && positive(t.netns) &&
+        (t.protocol === 'tcp' || (t.protocol === 'udp' && p.coverage.udp)) &&
+        (t.source === 'syscall' || (t.source === 'socket_counter' && t.protocol === 'tcp' && t.process === undefined)) &&
+        (t.process === undefined || actorAt(t.process, t.last)) &&
+        (t.executable === undefined || (t.process && fileId(t.executable) && !t.executable.endsWith(':0'))) &&
+        (t.sent !== undefined || t.received !== undefined) && (t.sent === undefined || unsigned(t.sent)) &&
+        (t.received === undefined || unsigned(t.received)) && [undefined, true, false].includes(t.incomplete));
+      const id = `${t.netns}/${t.protocol}/${t.source}/${t.process?.pid}@${t.process?.start_ns}/${t.executable}`;
+      check(!groups.has(id));
+      groups.add(id);
+    }
+  }
+
   function networkDns(d, now) {
     check(fields(d, ['at', 'local', 'remote', 'netns', 'question', 'qtype', 'answer', 'ttl_s', 'expires', 'requester']) &&
       positive(d.at) && BigInt(d.at) <= now && now - BigInt(d.at) < 300000000000n && questionName(d.question) &&
@@ -696,7 +716,7 @@ window.Agent = (() => {
         args.before !== previous?.next_before) throw failure('invalid desktop request');
     const data = await read('network.list', args);
     const p = data[0];
-    check(data.length === 1 && fields(p, ['boot_id', 'at', 'wall', 'generation', 'next_before', 'records', 'traffic', 'dns', 'context', 'activity', 'coverage', 'gaps']) &&
+    check(data.length === 1 && fields(p, ['boot_id', 'at', 'wall', 'generation', 'next_before', 'records', 'traffic', 'totals', 'dns', 'context', 'activity', 'coverage', 'gaps']) &&
       canonicalUuid(p.boot_id) && positive(p.at) && unsigned(p.wall) && unsigned(p.generation));
     if (p.boot_id !== status?.boot_id) throw failure('stale snapshot');
     const c = p.coverage, gaps = p.gaps;
@@ -709,7 +729,7 @@ window.Agent = (() => {
       typeof gaps.cursor_lost === 'boolean' && Object.keys(gaps).every(k => k === 'cursor_lost' || unsigned(gaps[k])));
     const rows = observationList(p.records, args.limit ?? 64);
     const traffic = observationList(p.traffic, 64), dns = observationList(p.dns, 64);
-    check((c.enabled && !c.paused) || !(rows.length || traffic.length || dns.length || p.context !== undefined || p.activity !== undefined));
+    check((c.enabled && !c.paused) || !(rows.length || traffic.length || dns.length || p.totals !== undefined || p.context !== undefined || p.activity !== undefined));
     check(p.next_before === undefined || (positive(p.next_before) && rows.length && !gaps.cursor_lost &&
       (c.history_ms || p.next_before === rows.at(-1)?.seq) && (!args.before || BigInt(p.next_before) < BigInt(args.before))));
     if (gaps.cursor_lost) throw failure('network cursor lost');
@@ -733,6 +753,7 @@ window.Agent = (() => {
       check((b.connection.remote || (b.connection.protocol === 'udp' && b.connection.direction && b.socket && b.traffic.source === 'syscall')) &&
         (b.traffic.source === 'syscall' || (b.socket && !b.process)));
     }
+    if (p.totals !== undefined) networkTotals(p);
     for (const d of dns) {
       check(c.dns);
       networkDns(d, BigInt(p.at));

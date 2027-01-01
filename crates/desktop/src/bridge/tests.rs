@@ -833,6 +833,15 @@ fn network_accepts_one_full_terminal_json_body_not_an_envelope() {
     for key in ["traffic", "dns"] {
         page[key] = Value::Array(vec![page[key][0].clone(); 64]);
     }
+    page["totals"] = Value::Array(
+        (1..=64)
+            .map(|pid| {
+                json!({"since":"1","last":"20","netns":"7","protocol":"tcp","source":"syscall",
+                       "process":{"pid":pid,"start_ns":"3"},"executable":"7:9",
+                       "sent":"18446744073709551615","received":"0","incomplete":true})
+            })
+            .collect(),
+    );
     // ctl terminal_json escapes unsafe characters and appends one LF.
     let line = format!("{page}\n").replace('\u{061c}', "\\u061c");
     assert!(line.len() < LINE_MAX_BYTES && line.len() < MAX_OUTPUT);
@@ -932,6 +941,56 @@ fn network_accepts_binds_and_unknown_udp_peers_but_no_placeholder() {
         }
         assert_eq!(one(&op, &invalid), Err(PROTOCOL), "{path}");
     }
+}
+
+#[test]
+fn network_totals_preserve_distinct_groups_only_with_live_accounting() {
+    let op = Operation::Network(NetworkParams {
+        limit: 1,
+        ..Default::default()
+    });
+    let mut page = network_page();
+    page["records"] = json!([]);
+    page["traffic"] = json!([]);
+    page["dns"] = json!([]);
+    page["coverage"]["dns"] = json!(false);
+    page.as_object_mut().unwrap().remove("next_before");
+    page["totals"] = json!([]);
+    assert_eq!(one(&op, &page).unwrap(), std::slice::from_ref(&page));
+    for field in ["accounting", "paused"] {
+        let mut muted = page.clone();
+        muted["coverage"][field] = json!(field == "paused");
+        assert_eq!(one(&op, &muted), Err(PROTOCOL));
+        muted.as_object_mut().unwrap().remove("totals");
+        assert!(one(&op, &muted).is_ok());
+    }
+    page["totals"] = json!([
+        {"since":"1","last":"20","netns":"7","protocol":"tcp","source":"syscall",
+         "process":{"pid":1,"start_ns":"3"},"executable":"7:9","sent":"0"},
+        {"since":"1","last":"10","netns":"7","protocol":"udp","source":"syscall",
+         "process":{"pid":1,"start_ns":"3"},"executable":"7:9","received":"8"},
+        {"since":"1","last":"5","netns":"7","protocol":"tcp","source":"syscall","sent":"2"},
+        {"since":"1","last":"5","netns":"7","protocol":"tcp","source":"socket_counter","sent":"9"}
+    ]);
+    assert_eq!(one(&op, &page).unwrap(), std::slice::from_ref(&page));
+    for (path, bad) in [
+        ("/coverage/udp", json!(false)),
+        ("/coverage/accounting", json!(false)),
+        ("/coverage/paused", json!(true)),
+        ("/totals/0/sent", json!(0)),
+        ("/totals/0/executable", json!("7:0")),
+        ("/totals/0/process/start_ns", json!("21")),
+        ("/totals/0/source", json!("socket_counter")),
+        ("/totals/1/since", json!("2")),
+        ("/totals/1/protocol", json!("tcp")),
+        ("/totals/3/protocol", json!("udp")),
+    ] {
+        let mut invalid = page.clone();
+        *invalid.pointer_mut(path).unwrap() = bad;
+        assert_eq!(one(&op, &invalid), Err(PROTOCOL), "{path}");
+    }
+    page["totals"][0]["direction"] = json!("outbound");
+    assert_eq!(one(&op, &page), Err(PROTOCOL));
 }
 
 #[test]
