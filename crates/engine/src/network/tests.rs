@@ -362,6 +362,97 @@ fn correlations_need_real_stamped_caller_evidence_in_time_order() {
     );
 }
 
+mod lifetime {
+    use super::*;
+
+    fn exit(second: u64) -> Event {
+        event(second, EventPayload::ProcessExit(Exit::default()))
+    }
+
+    #[test]
+    fn a_held_operation_keeps_its_image_and_verified_write_after_exit() {
+        let mut d = NetworkDetector::new(BOOT);
+        let image = exec(1);
+        let write = event(
+            2,
+            EventPayload::FileWriteClose(syte_common::FileEvent {
+                path: PathText::from("/srv/example/document"),
+                id: Some(FileId::new(3, 4)),
+                meta: None,
+            }),
+        );
+        d.observe_event(&image);
+        d.observe_event(&write);
+        d.observe_event(&exit(3));
+        let mut held = fact(2, NetPhase::Attempt);
+        held.at = MonoTime::from_nanos(at(3).as_nanos() - 250_000_000);
+        let found = d.observe_with(&held, WALL, Some(ip()));
+        assert_eq!(rules(&found), ["network:listed-peer", "network:first-peer"]);
+        for finding in found {
+            let ev = finding.evidence();
+            assert_eq!(ev.process, Some(KEY));
+            assert_eq!(ev.actor, NetActor::Caller);
+            assert_eq!(ev.citations.len(), 2);
+            assert_eq!(ev.citations[0].key, image.key());
+            assert_eq!(ev.citations[1].key, write.key());
+            assert_eq!(ev.citations[1].file, Some(FileId::new(3, 4)));
+        }
+        assert_eq!(d.losses(), NetworkLosses::default());
+        d.expire(at(63));
+        assert!(d.observe(&fact(2, NetPhase::UdpSend)).is_empty());
+    }
+
+    #[test]
+    fn exit_is_exclusive_even_after_another_exec_for_the_dead_key() {
+        let mut d = NetworkDetector::new(BOOT);
+        d.observe_event(&exec(1));
+        d.observe_event(&read(2));
+        d.observe_event(&exit(3));
+        d.observe_event(&exec(4));
+        for t in [3, 5, 6] {
+            let mut late = fact(t, NetPhase::Attempt);
+            if t == 6 {
+                late.socket = None;
+            }
+            let found = d.observe_with(&late, WALL, Some(ip()));
+            assert_eq!(rules(&found), ["network:listed-peer"]);
+            let ev = found[0].evidence();
+            assert_eq!(ev.actor, NetActor::Unknown);
+            assert_eq!(ev.process, None);
+            assert!(ev.citations.is_empty());
+        }
+        let reused = ProcessKey::new(KEY.pid(), at(7).as_nanos());
+        let fresh = d.observe(&contact(8, reused, 4));
+        assert_eq!(rules(&fresh), ["network:first-peer"]);
+        assert!(fresh[0].evidence().citations.is_empty());
+    }
+
+    #[test]
+    fn an_exit_does_not_backdate_the_last_exec_or_reset_its_windows() {
+        let mut d = NetworkDetector::new(BOOT);
+        d.observe_event(&exec(1));
+        d.observe_event(&read(2));
+        let image = exec(4);
+        d.observe_event(&image);
+        assert_eq!(
+            rules(&d.observe(&contact(5, KEY, 4))),
+            ["network:first-peer"]
+        );
+        d.observe_event(&exit(8));
+        for t in [3, 4] {
+            let found = d.observe_with(&contact(t, KEY, 5), WALL, Some(ip()));
+            assert_eq!(rules(&found), ["network:listed-peer"]);
+            assert!(found[0].evidence().citations.is_empty());
+        }
+        assert!(d.observe(&contact(6, KEY, 4)).is_empty());
+        let held = d.observe(&contact(7, KEY, 5));
+        assert_eq!(rules(&held), ["network:first-peer"]);
+        let citations = &held[0].evidence().citations;
+        assert_eq!(citations.len(), 1);
+        assert_eq!(citations[0].key, image.key());
+    }
+}
+
 fn transfer(t: u64, source: ByteSource, sent: Option<u64>, received: Option<u64>) -> NetworkFact {
     let mut f = fact(t, NetPhase::Transfer);
     f.socket.as_mut().unwrap().lifetime = 1;

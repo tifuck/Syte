@@ -57,8 +57,9 @@ struct Actor {
     // Fresh on admission and on every image change. Losing an actor cannot
     // reattach its old windows to a new entry, even with the same process key.
     epoch: u64,
-    barrier: u64,
-    exited: bool,
+    // Only the last image, with exclusive bounds on the operation clock.
+    exec_at: u64,
+    exit_at: Option<u64>,
     exec: Option<Citation>,
     file: Option<Citation>,
     auth: Option<Citation>,
@@ -232,17 +233,23 @@ impl NetworkDetector {
         let Some(actor) = self.actor(key, false) else {
             return;
         };
-        if actor.exited || actor.barrier > at || (!barrier && (old || actor.barrier == at)) {
+        if actor.exit_at.is_some()
+            || actor.exec_at > at
+            || (!barrier && (old || actor.exec_at == at))
+        {
             bump(&mut self.losses.stale);
             return;
         }
-        if barrier {
+        if event.kind() == EventKind::ProcessExit {
+            // The live feed may still hold earlier operations. Seal the image
+            // without discarding its citations or starting another epoch.
+            actor.exit_at = Some(at);
+        } else if barrier {
             let Some(actor) = self.actor(key, true) else {
                 return;
             };
-            actor.barrier = at;
-            actor.exited = event.kind() == EventKind::ProcessExit;
-            if !actor.exited && !old && citation.file.is_some() {
+            actor.exec_at = at;
+            if !old && citation.file.is_some() {
                 actor.exec = Some(citation);
             }
         } else if citation.outcome.is_some() {
@@ -252,16 +259,13 @@ impl NetworkDetector {
         }
     }
 
-    fn subject(
-        &mut self,
-        process: ProcessKey,
-        netns: u64,
-        at: u64,
-        evidence: &mut NetworkEvidence,
-    ) -> Option<Subject> {
-        let actor = self.actor(process, false)?;
-        if actor.exited || actor.barrier >= at {
-            if actor.exited && at >= actor.barrier {
+    fn subject(&mut self, at: u64, evidence: &mut NetworkEvidence) -> Option<Subject> {
+        let actor = self.actor(evidence.process?, false)?;
+        let after_exit = actor
+            .exit_at
+            .is_some_and(|end| evidence.at.as_nanos() >= end);
+        if after_exit || actor.exec_at >= at {
+            if after_exit {
                 // Preserve an independent indicator match, not the conflicting attribution.
                 evidence.process = None;
                 evidence.actor = NetActor::Unknown;
@@ -269,6 +273,7 @@ impl NetworkDetector {
             bump(&mut self.losses.stale);
             return None;
         }
+        let netns = evidence.netns?;
         if evidence.actor == NetActor::Caller {
             evidence.citations = [actor.exec, actor.file, actor.auth]
                 .into_iter()
@@ -312,17 +317,12 @@ impl NetworkDetector {
             return Vec::new();
         }
         let mut ev = NetworkEvidence::socket(self.boot, fact);
-        let subject = match (fact.process, fact.socket) {
-            (Some(key), Some(socket)) => {
-                let linked = if fact.actor == NetActor::Originator {
-                    fact.started.unwrap_or(fact.at)
-                } else {
-                    fact.at
-                };
-                self.subject(key, socket.netns, linked.as_nanos(), &mut ev)
-            }
-            _ => None,
+        let linked = if fact.actor == NetActor::Originator {
+            fact.started.unwrap_or(fact.at)
+        } else {
+            fact.at
         };
+        let subject = self.subject(linked.as_nanos(), &mut ev);
         let mut out = Vec::new();
         // A peer only associated with a receive is not a sender to look up.
         if let Some(hit) = hit
@@ -518,10 +518,7 @@ impl NetworkDetector {
             return Vec::new();
         }
         let mut ev = NetworkEvidence::question(self.boot, dns, wall);
-        let subject = match (dns.requester, dns.netns) {
-            (Some(key), Some(ns)) => self.subject(key, ns, at, &mut ev),
-            _ => None,
-        };
+        let subject = self.subject(at, &mut ev);
         let mut out = Vec::new();
         if let Some(hit) = hit {
             if let Some(list) = hit.for_question(dns, wall) {
