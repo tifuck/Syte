@@ -128,8 +128,8 @@ check_lifecycle_sensor() {
 	check_core "$1" tcp_state "$TCP_FIELDS $CALLER $TCP_BYTES sock::sk_err" raw_tp || all=1
 	check_core "$1" tcp_listen_ok "$TCP_FIELDS $CALLER socket::sk" fexit/inet_listen || all=1
 	check_core "$1" tcp_accept_ok "$TCP_FIELDS $CALLER socket::sk" fexit/inet_accept || all=1
-	check_core "$1" tcp_sent "$TCP_FIELDS $TCP_BYTES" fexit/tcp_sendmsg || all=1
-	check_core "$1" tcp_received "$TCP_FIELDS $TCP_BYTES" fexit/tcp_recvmsg || all=1
+	check_core "$1" tcp_sent "$TCP_FIELDS $TCP_BYTES $CALLER socket::file" fexit/tcp_sendmsg || all=1
+	check_core "$1" tcp_received "$TCP_FIELDS $TCP_BYTES $CALLER socket::file" fexit/tcp_recvmsg || all=1
 	for family in 4 6; do
 		case $family in
 		4) prefix=inet addr=skc_rcv_saddr peer="sock::__sk_common.skc_daddr" ;;

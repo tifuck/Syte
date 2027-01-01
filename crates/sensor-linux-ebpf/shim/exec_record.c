@@ -393,6 +393,13 @@ int am_tcp_sock(const void *socket, __u64 *out)
 	return BPF_CORE_READ_INTO(out, s, sk);
 }
 
+int am_tcp_file(const void *socket, __u64 *out)
+{
+	const struct socket *s = socket;
+
+	return BPF_CORE_READ_INTO(out, s, file);
+}
+
 struct am_tcp_endpoints {
 	__u8 local[16], remote[16];
 	__u32 netns;

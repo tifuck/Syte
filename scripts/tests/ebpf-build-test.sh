@@ -59,7 +59,11 @@ fields() {
 			type=task_struct fields flags group_leader start_boottime
 			type=socket fields sk
 			;;
-		*) type=tcp_sock fields bytes_sent bytes_received ;;
+		*)
+			type=tcp_sock fields bytes_sent bytes_received
+			type=task_struct fields flags group_leader start_boottime
+			type=socket fields file
+			;;
 		esac
 	done
 	for f in 4 6; do
@@ -95,7 +99,7 @@ fields() {
 } >"$tmp/full"
 
 sh scripts/ebpf-build.sh --check-sensor-listing "$tmp/full" >/dev/null
-for scope in sensor fork exit connect tcp_state tcp_listen_ok tcp_accept_ok udp4_open udp6_bind udp4_recv udp6_send; do
+for scope in sensor fork exit connect tcp_state tcp_listen_ok tcp_accept_ok tcp_sent tcp_received udp4_open udp6_bind udp4_recv udp6_send; do
 	case $scope in
 	sensor) program=sched_process_exec ;;
 	connect) program=inet_sock_set_state ;;

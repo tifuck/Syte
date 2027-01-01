@@ -2,19 +2,22 @@
 use super::*;
 use aya_ebpf::{
     bindings::BPF_F_NO_PREALLOC,
-    helpers::generated::{bpf_get_func_ret, bpf_get_smp_processor_id},
+    helpers::generated::{
+        bpf_get_func_arg, bpf_get_func_arg_cnt, bpf_get_func_ret, bpf_get_smp_processor_id,
+    },
     macros::fexit,
     maps::{Array, HashMap},
     programs::FExitContext,
 };
 use syte_sensor_linux_ebpf::tcp::{
-    ACCEPT, ACCOUNTING, ACTIVE, ATTEMPT, BYTES, CLOSED, ESTABLISHED, EVENTS, Endpoints, FAILED,
-    LISTEN, TCP_ABI, TRANSFER, TcpRecord, WITH_CONNECT, counts,
-    tracking::{LISTEN_STATE, Tracked},
+    ACCEPT, ACCOUNTING, ACTIVE, ATTEMPT, BYTES, CLOSED, DELTAS, ESTABLISHED, EVENTS, Endpoints,
+    FAILED, LISTEN, RECEIVED, SENT, TCP_ABI, TRANSFER, TcpRecord, WITH_CONNECT, counts,
+    tracking::{LISTEN_STATE, Tracked, admit_delta, operation_bytes},
 };
 
 unsafe extern "C" {
     fn am_tcp_sock(socket: *const c_void, sk: *mut u64) -> i32;
+    fn am_tcp_file(socket: *const c_void, file: *mut u64) -> i32;
     fn am_tcp_endpoints(sk: *const c_void, out: *mut Endpoints) -> i32;
     fn am_tcp_v4(sk: *const c_void, out: *mut Endpoints) -> i32;
     fn am_tcp_v6(sk: *const c_void, out: *mut Endpoints) -> i32;
@@ -38,6 +41,8 @@ static TCP_STATE: HashMap<u64, Tracked> =
 // Collisions defer samples, never associate two different sockets.
 #[map]
 static TCP_SAMPLE: PerCpuArray<u64> = PerCpuArray::with_max_entries(256, 0);
+#[map]
+static TCP_BUDGET: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
 
 #[inline(always)]
 fn count(index: u32) {
@@ -180,6 +185,22 @@ fn begin(key: u64, expected: u64, phase: u8, policy: u32) -> Result<(), u32> {
         ACCEPT if matches!(ep.state, 1 | 3 | 8) && ep.local_port != 0 => forget(key),
         _ => return Err(counts::INVALID),
     }
+    let mut record = TcpRecord {
+        abi: TCP_ABI,
+        phase,
+        origin: phase,
+        endpoints: ep,
+        ..TcpRecord::default()
+    };
+    caller(&mut record)?;
+    record.started_ns = record.at_ns;
+    record.lifetime = serial().ok_or(counts::REFUSED)?;
+    admit(key, socket, record, policy);
+    Ok(())
+}
+
+#[inline(always)]
+fn caller(record: &mut TcpRecord) -> Result<(), u32> {
     let mut start = 0;
     let mut flags = 0;
     // SAFETY: no-argument helpers; task reads are via the CO-RE shim into
@@ -194,20 +215,10 @@ fn begin(key: u64, expected: u64, phase: u8, policy: u32) -> Result<(), u32> {
     if flags & (PF_KTHREAD | PF_IO_WORKER) != 0 {
         return Err(counts::FILTERED);
     }
-    let record = TcpRecord {
-        abi: TCP_ABI,
-        phase,
-        origin: phase,
-        lifetime: serial().ok_or(counts::REFUSED)?,
-        at_ns: now,
-        started_ns: now,
-        start_boottime_ns: start,
-        cgroup,
-        tgid: (bpf_get_current_pid_tgid() >> 32) as u32,
-        endpoints: ep,
-        ..TcpRecord::default()
-    };
-    admit(key, socket, record, policy);
+    record.at_ns = now;
+    record.start_boottime_ns = start;
+    record.cgroup = cgroup;
+    record.tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
     Ok(())
 }
 
@@ -376,38 +387,76 @@ pub fn tcp_state(ctx: RawTracePointContext) -> u32 {
 }
 
 #[inline(always)]
-fn sample(ctx: &FExitContext) {
+fn transfer(ctx: &FExitContext, kind: u16) {
     let policy = TCP_POLICY.get(0).copied().unwrap_or_default();
-    if policy & (ACTIVE | ACCOUNTING) != ACTIVE | ACCOUNTING
-        || !returned(ctx).is_some_and(|v| v > 0)
-    {
+    if policy & (ACTIVE | ACCOUNTING) != ACTIVE | ACCOUNTING {
         return;
     }
-    // SAFETY: both TCP functions take struct sock * as their first argument.
+    let Some(result) = returned(ctx).filter(|v| *v > 0) else {
+        return;
+    };
+    // Both functions take (sock, msg, size, ...). Observe only this layer,
+    // never also inet{,6}_* or the inner *_locked call.
     let key = ctx.arg::<u64>(0);
     let Some(ptr) = TCP_STATE.get_ptr(&key) else {
-        return;
+        // Pre-attachment and otherwise untracked sockets have no lifetime.
+        return count(counts::FILTERED);
     };
-    // SAFETY: RCU-protected copy, as in transition. No task attribution.
+    // SAFETY: RCU-protected copy. Never replace the originator in the map.
     let mut t = unsafe { ptr.read() };
-    let Some(slot) = TCP_SAMPLE.get_ptr_mut(((t.record.lifetime >> 16) & 255) as u32) else {
-        return;
-    };
-    // SAFETY: no-argument helper and the current CPU's initialized slot.
-    let now = unsafe {
-        let now = bpf_ktime_get_boot_ns();
-        if now < *slot {
-            return;
+    // SAFETY: no-argument helper.
+    let now = unsafe { bpf_ktime_get_boot_ns() };
+    let delta = policy & DELTAS != 0;
+    if delta {
+        // Older tcp_recvmsg has a separate nonblock before flags.
+        // SAFETY: the helper takes the current FEXIT frame.
+        let mut flags = 0;
+        match (kind, unsafe { bpf_get_func_arg_cnt(ctx.as_ptr()) }) {
+            (SENT, 3) => {}
+            (RECEIVED, arity @ (5 | 6)) => {
+                // The fifth argument is a pointer on five-argument kernels.
+                // Avoid a direct integer load from a possible pointer slot.
+                // SAFETY: flags precede addr_len in both known prototypes.
+                if unsafe { bpf_get_func_arg(ctx.as_ptr(), arity as u32 - 2, &mut flags) } != 0 {
+                    return count(counts::READ_ERROR);
+                }
+            }
+            _ => return count(counts::READ_ERROR),
         }
-        *slot = now.saturating_add(1_000_000_000);
-        now
-    };
+        let Some(n) = operation_bytes(result, ctx.arg(2), flags as u32) else {
+            return count(counts::FILTERED);
+        };
+        let Some(slot) = TCP_BUDGET.get_ptr_mut(0) else {
+            return count(counts::READ_ERROR);
+        };
+        // SAFETY: the current CPU's initialized slot, process context only.
+        if !unsafe { admit_delta(&mut *slot, now) } || TCP_EVENTS.query(BPF_RB_AVAIL_DATA) > 1 << 19
+        {
+            return count(counts::LOST);
+        }
+        t.record.flags = kind;
+        t.record.sent = if kind == SENT { n } else { 0 };
+        t.record.received = if kind == RECEIVED { n } else { 0 };
+    } else {
+        // Older readers request counter samples, never both measurements.
+        let Some(slot) = TCP_SAMPLE.get_ptr_mut(((t.record.lifetime >> 16) & 255) as u32) else {
+            return;
+        };
+        // SAFETY: the current CPU's initialized slot.
+        unsafe {
+            if now < *slot {
+                return;
+            }
+            *slot = now.saturating_add(1_000_000_000);
+        }
+    }
     let sk = key as *const c_void;
     let Ok((ep, socket)) = endpoints(sk) else {
         count(counts::INVALID);
         return;
     };
     if socket == 0
+        || ep.local_port == 0
         || !matches!(ep.state, 1 | 8)
         || ep.state != t.record.endpoints.state
         || !t.matches(&ep, socket, now)
@@ -415,21 +464,36 @@ fn sample(ctx: &FExitContext) {
         count(counts::MISSED);
         return;
     }
-    if bytes(sk, &mut t.record) {
-        t.record.phase = TRANSFER;
+    if delta {
+        let mut file = 0;
+        // SAFETY: probe-read the associated socket, never the file itself.
+        if unsafe { am_tcp_file(socket as *const c_void, &mut file) } != 0 {
+            return count(counts::READ_ERROR);
+        }
+        if file == 0 {
+            return count(counts::FILTERED);
+        }
+        if let Err(index) = caller(&mut t.record) {
+            return count(index);
+        }
+    } else {
+        if !bytes(sk, &mut t.record) {
+            return;
+        }
         t.record.at_ns = now;
-        publish(&t.record, policy);
     }
+    t.record.phase = TRANSFER;
+    publish(&t.record, policy);
 }
 
 #[fexit(function = "tcp_sendmsg")]
 pub fn tcp_sent(ctx: FExitContext) -> u32 {
-    sample(&ctx);
+    transfer(&ctx, SENT);
     0
 }
 
 #[fexit(function = "tcp_recvmsg")]
 pub fn tcp_received(ctx: FExitContext) -> u32 {
-    sample(&ctx);
+    transfer(&ctx, RECEIVED);
     0
 }
