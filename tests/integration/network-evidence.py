@@ -258,6 +258,23 @@ def config(work, scope):
     return path
 
 
+def sources_ready(agent, path, scope):
+    # The legacy connect flag is published before TCP and UDP hook setup.
+    # The feed then reports their attachment independently of daemon readiness.
+    counts = base.indexed(base.request(agent, path, 'status')['pipeline'])
+    if counts['sensor.process.attached']['value'] != '1':
+        return False
+    if not scope['enabled']:
+        return True
+    page = net_reply(agent, path, {}, False)
+    checks = base.indexed(page['coverage']['checks'])
+    required = ['network_monitor', 'tcp_listen', 'tcp_accept']
+    for flag, name in [('udp', 'udp_monitor'), ('accounting', 'network_accounting'), ('dns', 'dns_queries')]:
+        if scope[flag]:
+            required.append(name)
+    return all(checks.get(name, {}).get('state') == 'live' for name in required)
+
+
 class Reader:
     def __init__(self, work, agent, scope):
         self.work, self.agent, self.scope = work, agent, scope
@@ -328,9 +345,9 @@ def running(work, scope):
             deadline = time.monotonic() + 20
             while True:
                 output = os.pread(log.fileno(), 65536, 0)
-                if b'agent ready' in output:
+                if b'agent ready' in output and sources_ready(agent, work / 'control', scope):
                     break
-                observed(agent.poll() is None and time.monotonic() < deadline, 'agent unavailable with this scope')
+                observed(agent.poll() is None and time.monotonic() < deadline, 'agent or requested hooks unavailable')
                 time.sleep(0.1)
             require(b'process sensor: exec-sensor object sha256 ' + sys.argv[2].encode() in output,
                     'wrong embedded sensor')

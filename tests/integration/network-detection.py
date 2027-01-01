@@ -263,7 +263,8 @@ class Session:
         def ready():
             counters = status()[1]
             return (counters['sensor.process.connect.attached'] == counters['alerts.store_available'] == 1
-                    and (not scope['udp'] or counters.get('network.udp.active') == 1))
+                    and (not scope['udp'] or counters.get('network.udp.active') == 1)
+                    and net.sources_ready(agent, CONTROL, scope))
 
         wait(ready, 'TCP sensor, requested datagram monitor or store unavailable')
         self.generation = None
