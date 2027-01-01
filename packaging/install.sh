@@ -887,7 +887,7 @@ release_store_backup() {
 # known headers even in [updates]. After a possible multi-line string opener
 # there, a later header could be string content; do not trust it to authorize
 # settings.
-default_config=0e104ba746092641b85185b99fdd7b5c4cde67ec9b587264e2934a1731f251ea
+default_config=010637b020c25053830e4f9e5c2be45ee4632627cd676d4e4115e530af0fee3c
 [ "$(hash "$config")" = "$default_config" ] || die 'unknown default configuration'
 if ! absent "$root/$config"; then
 	[ "$(stat -c %s "$root/$config")" -le 65536 ] || die 'configuration too large'
@@ -929,7 +929,7 @@ if ! absent "$root/$config"; then
 				next
 			}
 			agent && !ambiguous &&
-			    /^[[:blank:]]*(udp_monitor|dns_queries|network_(monitor|accounting|detection)|scan_downloads|watch_user_persistence)[[:blank:]]*=[[:blank:]]*(true|false)[[:blank:]]*(#[[:print:][:blank:]]*)?$/ {
+			    /^[[:blank:]]*(udp_monitor|dns_queries|network_(monitor|accounting|detection|auth)|scan_downloads|watch_user_persistence)[[:blank:]]*=[[:blank:]]*(true|false)[[:blank:]]*(#[[:print:][:blank:]]*)?$/ {
 				key = $0
 				sub(/^[[:blank:]]*/, "", key)
 				sub(/[[:blank:]=].*$/, "", key)
@@ -951,7 +951,7 @@ if ! absent "$root/$config"; then
 				seen_mode = 1; next
 			}
 			updates && !/^[[:blank:]]*\[/ && /^[[:print:][:blank:]]*$/ {
-				if (/^[^=#]*(mode|udp_monitor|dns_queries|network_(monitor|accounting|detection|history_ms)|scan_downloads|watch_user_persistence)["\047]?[[:blank:]]*=/) { bad = 1; exit }
+				if (/^[^=#]*(mode|udp_monitor|dns_queries|network_(monitor|accounting|detection|auth|history_ms)|scan_downloads|watch_user_persistence)["\047]?[[:blank:]]*=/) { bad = 1; exit }
 				if (/"""|\047\047\047/) ambiguous = 1
 				next
 			}
@@ -959,7 +959,8 @@ if ! absent "$root/$config"; then
 			END {
 				needs_monitor = enabled["network_accounting"] || enabled["network_detection"] || history > 0
 				exit (bad || (enabled["dns_queries"] && !enabled["udp_monitor"]) ||
-				      (needs_monitor && !enabled["network_monitor"]))
+				      (enabled["network_auth"] && !enabled["network_detection"]) ||
+			      (needs_monitor && !enabled["network_monitor"]))
 			}' "$root/$config" || rc=$?
 		case $rc in
 			0) ;;

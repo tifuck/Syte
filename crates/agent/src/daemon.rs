@@ -81,7 +81,9 @@
 //! Only with `agent.network_monitor`, the agent starts the network worker
 //! and its feed (`network` module) before the sensors, and the process
 //! sensor attaches its optional socket hooks. `agent.udp_monitor`,
-//! `agent.dns_queries` and `agent.network_accounting` widen it. Without the
+//! `agent.dns_queries` and `agent.network_accounting` widen it. With
+//! detection, `agent.network_auth` separately opts into structured local
+//! authentication outcomes for the reporting process. Without the
 //! first opt-in there is no thread, channel, hook or counter for it, and the
 //! history of an earlier run is removed. On shutdown the feed is flushed
 //! after the sensors and before the consumer, and the worker stops last
@@ -155,6 +157,7 @@ use crate::test_hooks;
 pub(crate) mod datagrams;
 mod file;
 pub(crate) mod homes;
+mod network_auth;
 #[cfg(feature = "preexec-lab")]
 mod preexec;
 
@@ -665,6 +668,7 @@ fn serve(options: &Options, state: Arc<ConfigState>) -> u8 {
         options,
         state: &state,
         requests: &requests,
+        auth: network_auth::Consent::startup(&state.current()),
     };
     let code = run_pipeline(&reloader, &wake_tx, &wake, &notifier);
     signal_handle.close();
@@ -677,6 +681,7 @@ struct Reloader<'a> {
     options: &'a Options,
     state: &'a Arc<ConfigState>,
     requests: &'a Requests,
+    auth: Option<Arc<network_auth::Consent>>,
 }
 
 impl Reloader<'_> {
@@ -700,11 +705,18 @@ impl Reloader<'_> {
         let file = feed.and(loaded.as_ref().ok()).map(|(file, _)| file.clone());
         let narrowed = Cell::new(false);
         let load_rules = |config: &Config, running: &rules::Rules| {
-            if let (Some(feed), Some(file)) = (feed, &file)
-                && feed.narrow(file)
-            {
-                narrowed.set(true);
-                log::info!("network collection narrowed; opting in again needs a restart");
+            if let (Some(feed), Some(file)) = (feed, &file) {
+                let auth = self.auth.as_ref().is_some_and(|gate| gate.narrow(file));
+                let other = feed.narrow(file);
+                if auth && !other {
+                    // Clear detector citations even on an auth-only opt-out
+                    // followed by a refused rule pack.
+                    feed.reload(file, false);
+                }
+                if auth || other {
+                    narrowed.set(true);
+                    log::info!("network collection narrowed; opting in again needs a restart");
+                }
             }
             rules::load(config, Some(running), Path::new(access::PASSWD_FILE))
         };
@@ -884,6 +896,9 @@ fn run_pipeline(
             datagrams::Datagrams::default()
         })
     });
+    let detector = network
+        .as_ref()
+        .is_some_and(|started| started.control.is_some());
     let mut feed = network.and_then(|started| {
         // The dropped channel also stops the sensor's socket hooks.
         started
@@ -892,7 +907,22 @@ fn run_pipeline(
             .ok()
     });
     let scans_inbox = Arc::clone(&scans);
-    let (consumer, local) = tapped_consumer(path, &hub, lineage, reloader.state, scans_inbox, tap);
+    let (mut consumer, local) =
+        tapped_consumer(path, &hub, lineage, reloader.state, scans_inbox, tap);
+    if real && let Some(auth) = &reloader.auth {
+        if monitor_host
+            && detector
+            && feed.is_some()
+            && let Some(exec) = &exec
+        {
+            sensors.push(auth.sensor(Arc::clone(exec)));
+            consumer = auth.guard(consumer);
+        } else {
+            log::error!(
+                "network authentication unavailable: requires host root, process sensor and live detection"
+            );
+        }
+    }
     let alert_stats = alerts
         .as_ref()
         .map(AlertService::stats)
@@ -1631,6 +1661,7 @@ mod tests {
             options: &options,
             state: &state,
             requests: &Requests::default(),
+            auth: network_auth::Consent::startup(&state.current()),
         };
         let hub = Hub::new(1 << 20, SUBSCRIBERS_MAX_BYTES).unwrap();
         let pipeline = Pipeline::start(
