@@ -227,6 +227,53 @@ fn a_connect_flood_never_evicts_exec_exit_or_file_events() {
 }
 
 #[test]
+fn accept_and_listen_bursts_preserve_exec_and_exit() {
+    use syte_common::{Connection, Direction, EventPayload, Protocol};
+
+    within(BODY, || {
+        let exec = exec(42, 1, 1, false);
+        let exit = SensorEvent {
+            proc: exec.proc.clone(),
+            ..event(N, 0)
+        };
+        let listener = Connection {
+            protocol: Protocol::Tcp,
+            direction: None,
+            local: Some("192.0.2.1:443".parse().unwrap()),
+            remote: None,
+        };
+        for payload in [
+            EventPayload::NetAccept(Connection {
+                direction: Some(Direction::Inbound),
+                remote: Some("198.51.100.1:40000".parse().unwrap()),
+                ..listener.clone()
+            }),
+            EventPayload::NetListen(listener),
+        ] {
+            let start = SensorEvent {
+                payload,
+                ..event(L, 0)
+            };
+            let bytes = exec.size_estimate() + exit.size_estimate() + start.size_estimate();
+            for q in [queue(3), Queue::with_budget(128, bytes, 2)] {
+                q.try_send(0, exec.clone()).unwrap();
+                q.try_send(0, exit.clone()).unwrap();
+                for _ in 0..100 {
+                    q.try_send(1, start.clone()).unwrap();
+                }
+                assert_eq!(q.snapshot().evicted_by_source, [0, 99]);
+                q.close();
+                for expected in [&exec, &exit, &start] {
+                    assert_eq!(&q.pop().unwrap().1, expected);
+                }
+                assert!(q.pop().is_none());
+                assert_conserved(&q);
+            }
+        }
+    });
+}
+
+#[test]
 fn alerts_are_never_evicted() {
     within(BODY, || {
         let q = queue(3);

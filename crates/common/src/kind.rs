@@ -16,10 +16,9 @@ use crate::wire;
 /// priority it holds first, and never an `Alert` event. `Low` kinds are
 /// frequent and their loss is recoverable (the snapshot on later events
 /// still names the parent; a connection's close only ends it), except
-/// `net.connect`: a lost connect is not reported again, but any process can
-/// make them in bulk, and that flood must not cost exec, exit or file
-/// events. `High`
-/// kinds are rare and each one is evidence (credential changes, process
+/// `net.connect`, `net.accept` and `net.listen`: a lost start is not
+/// reported again, but a burst must not cost exec, exit or file events.
+/// `High` kinds are rare and each one is evidence (credential changes, process
 /// tampering, logins, kernel changes). The pipeline (P1.4.2) applies the
 /// policy; each kind's priority is in the kind table
 /// ([`EventKind::priority`]) and nowhere else.
@@ -141,9 +140,9 @@ event_kinds! {
     /// A process connected a socket to a remote address.
     NetConnect => "net.connect", Low,
     /// A process accepted an incoming connection.
-    NetAccept => "net.accept", Normal,
+    NetAccept => "net.accept", Low,
     /// A process started listening on a socket.
-    NetListen => "net.listen", Normal,
+    NetListen => "net.listen", Low,
     /// A connection was closed.
     NetClose => "net.close", Low,
     /// A process created a raw or packet socket.
@@ -217,6 +216,8 @@ mod tests {
         }
         assert_eq!(EventKind::ProcessFork.priority(), Priority::Low);
         assert_eq!(EventKind::NetConnect.priority(), Priority::Low);
+        assert_eq!(EventKind::NetAccept.priority(), Priority::Low);
+        assert_eq!(EventKind::NetListen.priority(), Priority::Low);
         assert_eq!(EventKind::ProcessExec.priority(), Priority::Normal);
         assert_eq!(EventKind::KernelModuleLoad.priority(), Priority::High);
         assert!(Priority::Low < Priority::Normal);
