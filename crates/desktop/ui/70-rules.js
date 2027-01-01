@@ -138,7 +138,7 @@ function checkRuleSnapshot(status, snapshot, first) {
     item.title = [text(rule.title), text(rule.id), modeName(rule.effective_mode), capitalize(rule.severity), capitalize(rule.status)].join(' · ');
     // Report only is the normal mode. Name it in the title and details, and show exceptions in the row.
     const mode = el('small', rule.effective_mode === 'audit' ? 'sr-only' : '', modeName(rule.effective_mode));
-    const severity = el('small', '', capitalize(rule.severity));
+    const severity = el('small', 'rules-severity', capitalize(rule.severity));
     const tone = rule.effective_mode !== 'audit' ? '' : ['high', 'critical'].includes(rule.severity) ? 'hot' : rule.severity === 'medium' ? 'warm' : '';
     item.append(Desktop.glyph('shield', tone), name, mode, severity, el('span', 'sr-only', `Rule ID: ${text(rule.id)}`));
     return item;

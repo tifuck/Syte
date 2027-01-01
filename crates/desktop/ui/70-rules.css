@@ -1,5 +1,5 @@
 .rules-view { display: flex; flex-direction: column; gap: var(--gap); }
-.rules-view.paged-route { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: auto minmax(0, 1fr); }
+.rules-view.paged-route { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: auto minmax(0, 1fr); row-gap: 6px; }
 .rules-view:not(.paged-route) { padding: 12px var(--gutter); }
 .rules-line { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; font-size: 13px; }
 .rules-warning { color: var(--mid); }
@@ -25,6 +25,7 @@
 .rules-filters label { max-width: var(--search-width); display: flex; position: relative; align-items: center; min-width: 0; flex: 1; }
 .rules-filters label .icon { position: absolute; left: 10px; color: var(--muted); pointer-events: none; }
 .rules-filters input { width: 100%; padding-left: 32px; }
+.rules-refine { margin-left: auto; }
 #overlay .rules-options { display: grid; gap: 10px; }
 .rules-list > p { margin: 12px var(--row-inset); }
 .rules-list > button:not(.rules-row) { height: auto; width: auto; min-height: var(--control); margin: 0 var(--row-inset) 12px; }
@@ -39,6 +40,7 @@
 .rules-row > .tile + span { flex: 1; min-width: 0; }
 .rules-row strong { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .rules-row small { flex: none; }
+.rules-row .rules-severity { min-width: 54px; text-align: right; }
 .rules-columns:has(.rules-inspector:not([hidden])) .rules-row[aria-current] { background: var(--raise); }
 .rules-inspector {
   flex: 0 0 clamp(310px, 39%, 460px);

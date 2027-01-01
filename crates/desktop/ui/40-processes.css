@@ -2,7 +2,7 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr);
-  gap: var(--gap);
+  gap: 6px var(--gap);
 }
 .processes-route .proc-message { margin: min(12vh, 96px) auto; text-align: center; padding-inline: var(--gutter); }
 .processes-route .proc-message button { margin-top: 12px; }
@@ -36,7 +36,7 @@
   padding-inline: 10px;
   gap: 6px;
   font-size: 13px;
-  font-weight: 550;
+  font-weight: 500;
 }
 .processes-route .proc-tools button[aria-pressed=false]:not(:hover) { color: var(--muted); background: transparent; }
 .processes-route .proc-modes { padding-inline-start: 10px; border-left: 1px solid var(--line); }
@@ -132,7 +132,7 @@
   justify-content: center;
   margin-bottom: 6px;
   font-size: 13px;
-  font-weight: 550;
+  font-weight: 500;
 }
 .processes-route .proc-hive h3 span:first-child { direction: rtl; }
 .processes-route .proc-hive h3 span:last-child { color: var(--muted); flex: none; }
@@ -181,7 +181,7 @@
 .processes-route .proc-link { gap: 1px; }
 .processes-route .proc-detail > details { padding: 2px 14px; }
 .processes-route .proc-detail details, .processes-route .proc-detail section p { font-size: 13px; }
-.processes-route .proc-detail summary { font-weight: 550; }
+.processes-route .proc-detail summary { font-weight: 500; }
 .processes-route .proc-detail details p, .processes-route .proc-detail details dl { margin: 4px 0 8px; }
 .processes-route .proc-detail dl { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 6px 10px; }
 .processes-route .proc-detail dt { color: var(--muted); }

@@ -24,7 +24,7 @@
 .net-evidence .net-results > details, .net-evidence .net-name, .net-evidence .net-app { border-top: 1px solid var(--line2); }
 .net-evidence .net-results > :first-child { border-top: none; }
 .net-evidence .net-results details > :not(summary), .net-evidence .net-app section { margin-bottom: 8px; font-size: 13px; }
-.net-evidence .net-results .shell-link { background: transparent; border-color: transparent; color: var(--accent); }
+.net-evidence .net-results .shell-link { background: transparent; border-color: transparent; padding-inline: 8px; color: var(--accent); font-weight: 500; }
 .net-evidence .net-results .shell-link:hover { background: var(--raise); }
 .net-evidence .net-name, .net-evidence .net-app { padding: 6px 0; }
 .net-evidence .net-name strong, .net-evidence .net-app h3 { margin-right: auto; font-size: 14px; unicode-bidi: isolate; }

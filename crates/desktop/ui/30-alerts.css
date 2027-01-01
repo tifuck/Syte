@@ -19,7 +19,7 @@
 }
 .alert-page .alert-filters, .alert-page .alert-bar {
   flex: none;
-  padding: 0 0 4px;
+  padding: 0 0 6px;
 }
 .alert-page .alert-filters small { margin: 0 var(--row-inset) 0 auto; }
 .alert-page :where(.alert-filters button, .alert-tabs button, .alert-back) {
@@ -128,7 +128,7 @@
 .alert-page .alert-identity small:empty { display: none; }
 .alert-page .alert-ack { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 8px; }
 .alert-page .alert-ack p { flex: 1 1 216px; margin: 0; }
-.alert-page .alert-ack button:first-child { background: var(--accent); color: var(--bg); font-weight: 550; border-color: transparent; }
+.alert-page .alert-ack button:first-child { background: var(--accent); color: var(--bg); font-weight: 500; border-color: transparent; }
 .alert-page .alert-ack button:first-child:hover:not([aria-disabled="true"]) { background: var(--text); }
 .alert-page .alert-ack button[aria-disabled="true"] { background: var(--line2); color: var(--muted); }
 .alert-page .alert-tabs { margin: 4px -10px 8px; padding: 4px 0; background: var(--panel); }

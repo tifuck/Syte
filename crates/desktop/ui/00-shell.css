@@ -146,17 +146,18 @@ button:disabled, button[aria-disabled="true"], select:disabled { color: var(--mu
   border-radius: 6px;
   background: color-mix(in srgb, currentColor 13%, transparent);
   font-size: 12px;
-  font-weight: 550;
+  font-weight: 500;
   line-height: 1.4;
   white-space: nowrap;
 }
 /* Expandable rows stacked into one card, shared by Overview and Settings. */
-.fold { min-width: 0; background: var(--panel); }
+.fold { min-width: 0; overflow: clip; background: var(--panel); }
 .fold + .fold { border-top: 1px solid var(--line); }
 .fold:not(.fold + .fold) { border-radius: 12px 12px 0 0; }
 .fold:last-child { border-radius: 0 0 12px 12px; }
 .fold:last-child:not(.fold + .fold) { border-radius: 12px; }
-.fold > summary { min-height: 40px; gap: 10px; padding: 0 12px; border-radius: inherit; }
+.fold > summary { min-height: 40px; gap: 10px; padding: 0 12px; }
+.fold summary:focus-visible { outline-offset: -2px; }
 .fold > summary::before { order: 1; }
 .fold > summary small { margin-left: auto; text-align: right; }
 .fold > summary:hover { color: var(--text); background: var(--raise); }
@@ -252,7 +253,7 @@ button:disabled, button[aria-disabled="true"], select:disabled { color: var(--mu
 #notice > #notice-text { order: -1; }
 #screen { min-height: 100%; }
 #notice:not([hidden]) + #screen { min-height: auto; }
-.shell-page { padding: 12px var(--gutter); display: grid; gap: var(--gap); }
+.shell-page { padding: 4px var(--gutter) var(--gutter); display: grid; gap: var(--gap); }
 .shell-message { margin: min(12vh, 96px) auto 0; width: min(100%, 444px); display: grid; justify-items: start; gap: 10px; padding: 20px; }
 .shell-message > .icon { color: var(--muted); }
 .shell-message p, #overlay-body p { color: var(--muted); }
@@ -287,7 +288,7 @@ dialog::backdrop { background: rgb(6 8 11 / 72%); }
 .shell-health ul { margin: 6px 0 0; padding-left: 20px; color: var(--muted); }
 .shell-health li + li { margin-top: 5px; }
 .shell-coverage { font-size: 13px; min-width: 0; container-type: inline-size; }
-.shell-coverage summary { padding: 0; font-weight: 550; }
+.shell-coverage summary { padding: 0; font-weight: 500; }
 .shell-coverage summary:hover { background: var(--raise); }
 .shell-coverage .shell-warning { color: var(--mid); }
 .shell-checks ul { list-style: none; margin: 0; padding: 0 0 8px; }
@@ -304,7 +305,7 @@ dialog::backdrop { background: rgb(6 8 11 / 72%); }
 .shell-probe + .shell-probe { border-top: 1px solid var(--line2); }
 .shell-probe small { flex-basis: 100%; unicode-bidi: isolate; }
 .shell-details { border-top: 1px solid var(--line); }
-.shell-details summary { min-height: var(--row); font-weight: 550; }
+.shell-details summary { min-height: var(--row); font-weight: 500; }
 .shell-results { display: grid; gap: 1px; grid-template-columns: minmax(0, 1fr); }
 .shell-results .icon { color: var(--accent); }
 .shell-results button { display: flex; gap: 10px; align-items: center; text-align: left; border-color: transparent; background: transparent; padding: 6px 8px; }

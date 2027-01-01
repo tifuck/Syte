@@ -22,7 +22,7 @@
   border-radius: 50%;
   background: var(--muted);
 }
-.overview .ov-more { background: transparent; color: var(--accent); border: 0; padding: 4px 6px; font-weight: 550; }
+.overview .ov-more { background: transparent; color: var(--accent); border: 0; padding: 4px 6px; font-weight: 500; }
 .overview .ov-more[aria-expanded]::before { content: '+'; font-size: 18px; }
 .overview .ov-more[aria-expanded="true"]::before { content: '−'; }
 .overview .ov-threat { color: var(--hi); }
@@ -72,7 +72,7 @@
 .overview .ov-family .ov-selected path { stroke: var(--text); stroke-width: 2; }
 .overview .ov-family g:hover path { fill: var(--text); stroke: var(--muted); stroke-width: 1.5; }
 .overview .ov-caption { display: flex; gap: 6px; align-items: baseline; max-width: 100%; font-size: 14px; }
-.overview .ov-caption strong { color: var(--text); font-weight: 550; }
+.overview .ov-caption strong { color: var(--text); font-weight: 500; }
 .overview .ov-caption span, .overview .ov-inspect small { flex: none; }
 .overview .ov-inspect { padding-top: 10px; border-top: 1px solid var(--line2); }
 .overview .ov-inspect select { flex: 1; min-width: 0; width: 0; text-overflow: ellipsis; }
@@ -83,7 +83,7 @@
 .overview .ov-strip .ov-more { padding-right: 0; }
 .overview .ov-strip > dl { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
 .overview .ov-strip dt { font-size: 13px; color: var(--muted); }
-.overview .ov-strip > dl dd { font-size: 18px; font-weight: 550; letter-spacing: -.025em; }
+.overview .ov-strip > dl dd { font-size: 18px; font-weight: 500; letter-spacing: -.025em; }
 .overview .ov-sensors, .overview .ov-strip .ov-note, .overview .ov-pipeline { grid-column: 1 / -1; }
 .overview .ov-pipeline {
   display: grid;
@@ -191,7 +191,7 @@
 .overview .ov-subject { flex: 1; display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) auto; align-items: center; gap: 2px 14px; min-width: 0; }
 .overview .ov-subject > small:last-child:not(:nth-child(2)) { grid-area: 1 / 2; }
 .overview .ov-subject > :nth-child(2) { grid-area: 1 / 3; }
-.overview .ov-finding strong { font-weight: 500; }
+.overview .ov-finding strong { font-size: 14px; font-weight: 500; }
 .overview .ov-subject > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .overview .ov-link span { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .overview .ov-link {

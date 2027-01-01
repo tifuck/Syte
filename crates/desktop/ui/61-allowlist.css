@@ -2,7 +2,7 @@
   --record-columns: minmax(0, 1fr) minmax(116px, 22%) minmax(164px, 24%);
 }
 .records-allowlist .records-row .records-value {
-  font-weight: 550;
+  font-weight: 500;
   white-space: pre;
   unicode-bidi: isolate;
 }

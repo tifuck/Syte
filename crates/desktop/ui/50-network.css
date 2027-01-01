@@ -128,7 +128,7 @@
 }
 @container (max-width: 599px) {
   .obs-view .obs-columns { display: none; }
-  .obs-view .obs-record { gap: 0 10px; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr) auto; }
+  .obs-view .obs-record { gap: 0 10px; grid-template-columns: minmax(0, 1fr) minmax(0, 1.7fr) auto; }
 }
 .obs-view .obs-record .obs-main { display: flex; align-items: center; gap: 10px; }
 .obs-view .obs-record .tile { display: grid; }

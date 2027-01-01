@@ -5,7 +5,7 @@
 .settings-view .shell-details > :empty { margin-bottom: 0; }
 .settings-view h4 { margin: 10px 0 0; font-weight: 600; }
 .settings-view .net-scope p + p { margin-top: 4px; }
-.settings-view dl { display: grid; grid-template-columns: minmax(0, 48%) minmax(0, 1fr); gap: 6px 12px; align-items: baseline; font-size: 13px; }
+.settings-view dl { display: grid; grid-template-columns: fit-content(48%) minmax(0, 1fr); gap: 6px 24px; align-items: baseline; font-size: 13px; }
 .settings-view dt { color: var(--muted); }
 .settings-mode, .settings-configured { text-transform: capitalize; }
 .settings-mode {
@@ -20,15 +20,15 @@
 }
 .settings-view label { justify-content: space-between; }
 .settings-view select { width: 160px; }
-.settings-open { color: var(--accent); background-color: var(--tint); border-color: transparent; font-weight: 550; }
+.settings-open { color: var(--accent); background-color: var(--tint); border-color: transparent; font-weight: 500; }
 .settings-view { max-width: var(--content-width); margin: auto; padding: 4px var(--gutter) var(--gutter); }
 .settings-stack + .settings-stack { margin-top: var(--gap); }
 .settings-group > :not(summary) { margin-bottom: 10px; }
-.settings-group > summary + * { margin-top: 6px; }
+.settings-group > summary + * { display: block; margin-top: 6px; }
+.settings-group > summary + label { display: flex; }
 .settings-group > details { margin-bottom: 0; }
 .settings-view h3 { display: flex; align-items: center; gap: 10px; font-weight: 500; }
 .settings-view h3 .icon { width: 22px; height: 16px; color: var(--muted); }
 @media (max-width: 1020px) {
   .settings-view select { width: 136px; }
-  .settings-view dl:has(.settings-mode) { grid-template-columns: minmax(0, 1fr) auto; }
 }
