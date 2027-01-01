@@ -1,6 +1,8 @@
-//! Optional local PAM outcomes for network citations. Ask the system journal
-//! only for selected fields of kernel audit USER_AUTH entries. Never read
-//! MESSAGE, account, terminal, address, command line or session fields.
+//! Optional local PAM reports for network citations. Check field names on
+//! kernel audit USER_AUTH entries, reading only allowlisted values. Never
+//! inspect MESSAGE, account, terminal, address, command line or session values.
+//! journald-audit.c (systemd 249, 252, 257) marks the kernel envelope with
+//! `_`; AUDIT_FIELD_* are userspace claims, not proof of a login or a session.
 //! A reporter must still be alive, in its original lifetime and running the
 //! reported system binary. This deliberately misses short-lived processes,
 //! non-root reporters and journals without the structured audit fields.
@@ -35,10 +37,13 @@ const MAX_AGE: u64 = 1_000 * MS;
 pub(super) struct Consent(RwLock<bool>);
 
 impl Consent {
-    pub(super) fn startup(config: &Config) -> Option<Arc<Self>> {
+    fn requested(config: &Config) -> bool {
         let agent = config.agent();
-        (agent.network_monitor && agent.network_detection && agent.network_auth)
-            .then(|| Arc::new(Self(RwLock::new(true))))
+        agent.network_monitor && agent.network_detection && agent.network_auth
+    }
+
+    pub(super) fn startup(config: &Config) -> Option<Arc<Self>> {
+        Self::requested(config).then(|| Arc::new(Self(RwLock::new(true))))
     }
 
     pub(super) fn enabled(&self) -> bool {
@@ -46,7 +51,7 @@ impl Consent {
     }
 
     pub(super) fn narrow(&self, file: &Config) -> bool {
-        !file.agent().network_auth && self.disable()
+        !Self::requested(file) && self.disable()
     }
 
     fn disable(&self) -> bool {
@@ -79,11 +84,23 @@ struct Guard {
     next: Box<dyn Consumer>,
 }
 
+impl Guard {
+    fn deliver(&mut self, event: Event, send: impl FnOnce(&mut dyn Consumer, Event)) {
+        // No reload between admission and detector observation. Never wait
+        // behind a reload on the consumer thread.
+        if !KINDS.contains(&event.kind()) {
+            send(&mut *self.next, event);
+        } else if let Ok(enabled) = self.consent.0.try_read()
+            && *enabled
+        {
+            send(&mut *self.next, event);
+        }
+    }
+}
+
 impl Consumer for Guard {
     fn consume(&mut self, event: Event) {
-        if !KINDS.contains(&event.kind()) || self.consent.enabled() {
-            self.next.consume(event);
-        }
+        self.deliver(event, |next, event| next.consume(event));
     }
 
     fn consume_stamped(
@@ -93,20 +110,9 @@ impl Consumer for Guard {
         flags: &HealthFlags,
         stamper: &mut EventStamper,
     ) {
-        // No reload between admission and detector observation. Never wait
-        // behind a reload on the consumer thread.
-        let _admission = if KINDS.contains(&event.kind()) {
-            let Ok(enabled) = self.consent.0.try_read() else {
-                return;
-            };
-            if !*enabled {
-                return;
-            }
-            Some(enabled)
-        } else {
-            None
-        };
-        self.next.consume_stamped(event, tree, flags, stamper);
+        self.deliver(event, |next, event| {
+            next.consume_stamped(event, tree, flags, stamper)
+        });
     }
 
     fn batch_consumed(&mut self) {
@@ -273,6 +279,58 @@ fn decimal(bytes: &[u8]) -> Option<u64> {
     std::str::from_utf8(bytes).ok()?.parse().ok()
 }
 
+// sd_journal_get_data returns the first match, not a unique match. Inspect
+// each name up to '=' before touching any value, even a single byte of it.
+const FIELD_LIMIT: usize = 128;
+const ENTRY_FIELDS_MAX: usize = 64;
+const SELECTED: [&CStr; 9] = [
+    c"_TRANSPORT",
+    c"_AUDIT_TYPE",
+    c"_AUDIT_ID",
+    c"_UID",
+    c"_PID",
+    c"_SOURCE_REALTIME_TIMESTAMP",
+    c"AUDIT_FIELD_OP",
+    c"AUDIT_FIELD_EXE",
+    c"AUDIT_FIELD_RES",
+];
+
+#[derive(Default)]
+struct Projection {
+    values: [Option<Vec<u8>>; SELECTED.len()],
+    count: usize,
+}
+
+impl Projection {
+    fn add(&mut self, len: usize, mut byte: impl FnMut(usize) -> Option<u8>) -> Option<()> {
+        if self.count == ENTRY_FIELDS_MAX {
+            return None;
+        }
+        self.count += 1;
+        let mut name = [0; 65];
+        for i in 0..name.len() {
+            let b = byte(i)?;
+            if b != b'=' {
+                name[i] = b;
+                continue;
+            }
+            let Some(slot) = SELECTED.iter().position(|key| key.to_bytes() == &name[..i]) else {
+                return Some(());
+            };
+            if self.values[slot].is_some() || len >= FIELD_LIMIT {
+                return None;
+            }
+            self.values[slot] = Some((i + 1..len).map(byte).collect::<Option<_>>()?);
+            return Some(());
+        }
+        None
+    }
+
+    fn finish(mut self) -> Option<Report> {
+        report(|key| self.values[SELECTED.iter().position(|&k| k == key)?].take())
+    }
+}
+
 fn report(mut get: impl FnMut(&CStr) -> Option<Vec<u8>>) -> Option<Report> {
     if get(c"_TRANSPORT")? != b"audit"
         || get(c"_AUDIT_TYPE")? != b"1100"
@@ -285,7 +343,12 @@ fn report(mut get: impl FnMut(&CStr) -> Option<Vec<u8>>) -> Option<Report> {
     if pid <= 1 {
         return None;
     }
+    decimal(&get(c"_AUDIT_ID")?)?;
+    // Kernel audit stamps milliseconds; journald projects microseconds.
     let source = decimal(&get(c"_SOURCE_REALTIME_TIMESTAMP")?)?.checked_mul(1_000)?;
+    if !source.is_multiple_of(MS) {
+        return None;
+    }
     let outcome = match get(c"AUDIT_FIELD_RES")?.as_slice() {
         b"success" => Outcome::Success,
         b"failed" => Outcome::Failure,
@@ -401,13 +464,12 @@ impl Report {
 // package or library load for hosts which never opt in.
 #[allow(unsafe_code)]
 mod journal {
-    use std::ffi::{c_char, c_int, c_void};
+    use std::ffi::{c_int, c_void};
     use std::ptr;
 
     use super::*;
 
     const LOCAL_SYSTEM: c_int = 1 | 4; // SD_JOURNAL_LOCAL_ONLY | SD_JOURNAL_SYSTEM
-    const FIELD_LIMIT: usize = 128;
     type Handle = *mut c_void;
 
     struct Library(Handle);
@@ -458,7 +520,8 @@ mod journal {
         sd_journal_wait(Handle, u64) -> c_int;
         sd_journal_get_realtime_usec(Handle, *mut u64) -> c_int;
         sd_journal_get_monotonic_usec(Handle, *mut u64, *mut c_void) -> c_int;
-        sd_journal_get_data(Handle, *const c_char, *mut *const c_void, *mut usize) -> c_int;
+        sd_journal_restart_data(Handle);
+        sd_journal_enumerate_data(Handle, *mut *const c_void, *mut usize) -> c_int;
     }
 
     pub(super) struct Journal {
@@ -488,7 +551,12 @@ mod journal {
             if unsafe { (journal.api.sd_journal_set_data_threshold)(handle, FIELD_LIMIT) } < 0 {
                 return Err(unavailable());
             }
-            for filter in [c"_TRANSPORT=audit", c"_AUDIT_TYPE=1100", c"_UID=0"] {
+            for filter in [
+                c"_TRANSPORT=audit",
+                c"_AUDIT_TYPE=1100",
+                c"_UID=0",
+                c"AUDIT_FIELD_OP=PAM:authentication",
+            ] {
                 // SAFETY: zero length requests a NUL-terminated filter.
                 if unsafe { (journal.api.sd_journal_add_match)(handle, filter.as_ptr().cast(), 0) }
                     < 0
@@ -518,24 +586,31 @@ mod journal {
             Ok(())
         }
 
-        fn field(&mut self, key: &CStr) -> Option<Vec<u8>> {
-            let mut data = ptr::null();
-            let mut len = 0;
-            // SAFETY: valid key and writable pointer/length out slots.
-            let rc = unsafe {
-                (self.api.sd_journal_get_data)(self.handle, key.as_ptr(), &mut data, &mut len)
-            };
-            if rc < 0 || data.is_null() || len >= FIELD_LIMIT {
-                return None;
+        fn report(&mut self) -> Option<Report> {
+            let mut projection = Projection::default();
+            // SAFETY: the current entry belongs to this thread's live handle.
+            unsafe { (self.api.sd_journal_restart_data)(self.handle) };
+            loop {
+                let mut data = ptr::null();
+                let mut len = 0;
+                // SAFETY: valid out slots. Never use enumerate_available_data:
+                // it can silently skip a second, unreadable outcome.
+                match unsafe {
+                    (self.api.sd_journal_enumerate_data)(self.handle, &mut data, &mut len)
+                } {
+                    0 => return projection.finish(),
+                    1 if !data.is_null() => (),
+                    _ => return None,
+                }
+                projection.add(len, |i| {
+                    if i >= len.min(FIELD_LIMIT) {
+                        return None;
+                    }
+                    // SAFETY: within the borrowed field, before any further
+                    // journal call. Non-selected values are never dereferenced.
+                    Some(unsafe { *data.cast::<u8>().add(i) })
+                })?;
             }
-            // SAFETY: get_data succeeded. Copy before the next journal call.
-            let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) };
-            Some(
-                bytes
-                    .strip_prefix(key.to_bytes())?
-                    .strip_prefix(b"=")?
-                    .to_vec(),
-            )
         }
 
         pub(super) fn next(&mut self) -> Result<Option<Option<SensorEvent>>, SensorError> {
@@ -575,7 +650,7 @@ mod journal {
             if !valid {
                 return None;
             }
-            report(|key| self.field(key))?.event(
+            self.report()?.event(
                 self.start,
                 now,
                 mono.checked_mul(1_000)?,
@@ -622,6 +697,7 @@ mod tests {
             match key.to_bytes() {
                 b"_TRANSPORT" => "audit",
                 b"_AUDIT_TYPE" => "1100",
+                b"_AUDIT_ID" => "19",
                 b"_UID" => "0",
                 b"_PID" => "42",
                 b"_SOURCE_REALTIME_TIMESTAMP" => "5300000",
@@ -639,6 +715,113 @@ mod tests {
         record
             .event(START, NOW, 750 * MS, 5_350 * MS, |_| Some(KEY), |_, _| true)
             .unwrap()
+    }
+
+    // Synthetic subset of journald-audit.c process_audit_string: kernel
+    // audit time 5.300:19, USER_AUTH; userspace exe is already unquoted.
+    // systemd 257 adds source time at dispatch, 249 and 252 in the mapper.
+    const PROJECTED: &[&[u8]] = &[
+        b"_TRANSPORT=audit",
+        b"_AUDIT_TYPE=1100",
+        b"_AUDIT_ID=19",
+        b"SYSLOG_FACILITY=4",
+        b"SYSLOG_IDENTIFIER=audit",
+        b"_PID=42",
+        b"_UID=0",
+        b"AUDIT_FIELD_OP=PAM:authentication",
+        b"AUDIT_FIELD_EXE=/usr/sbin/sshd",
+        b"AUDIT_FIELD_RES=failed",
+        b"_SOURCE_REALTIME_TIMESTAMP=5300000",
+    ];
+
+    fn add(projection: &mut Projection, field: &[u8]) -> Option<()> {
+        projection.add(field.len(), |i| field.get(i).copied())
+    }
+
+    #[test]
+    fn journal_projection_skips_private_values_regardless_of_order() {
+        let mut p = Projection::default();
+        for key in [
+            "MESSAGE=",
+            "AUDIT_FIELD_ACCT=",
+            "AUDIT_FIELD_HOSTNAME=",
+            "AUDIT_FIELD_ADDR=",
+            "AUDIT_FIELD_TERMINAL=",
+            "AUDIT_FIELD_CMD=",
+            "_CMDLINE=",
+            "_AUDIT_SESSION=",
+        ] {
+            // Only the name and delimiter exist. Access to even the first
+            // byte of the declared value would panic.
+            p.add(4096, |i| Some(key.as_bytes()[i])).unwrap();
+        }
+        for field in PROJECTED.iter().rev() {
+            add(&mut p, field).unwrap();
+        }
+        assert_eq!(
+            accepted(p.finish().unwrap()),
+            accepted(report(fields).unwrap())
+        );
+        let mut p = Projection::default();
+        for field in PROJECTED {
+            let field = match *field {
+                b"AUDIT_FIELD_RES=failed" => b"AUDIT_FIELD_RES=success".as_slice(),
+                b"AUDIT_FIELD_EXE=/usr/sbin/sshd" => {
+                    b"AUDIT_FIELD_EXE=/usr/lib/openssh/sshd-session".as_slice()
+                }
+                other => other,
+            };
+            add(&mut p, field).unwrap();
+        }
+        let EventPayload::AuthLogin(auth) = accepted(p.finish().unwrap()).payload else {
+            panic!()
+        };
+        assert_eq!(
+            (auth.service, auth.outcome),
+            (AuthService::Sshd, Outcome::Success)
+        );
+    }
+
+    #[test]
+    fn no_first_match_on_ambiguous_truncated_or_over_budget_projection() {
+        for extra in [
+            "AUDIT_FIELD_RES=success",
+            "AUDIT_FIELD_RES=failed",
+            "AUDIT_FIELD_RES=",
+            "_PID=45",
+            "AUDIT_FIELD_EXE=/usr/bin/su",
+            "_UID=0",
+            "AUDIT_FIELD_RES",
+        ] {
+            let mut p = Projection::default();
+            for field in PROJECTED {
+                add(&mut p, field).unwrap();
+            }
+            assert!(add(&mut p, extra.as_bytes()).is_none());
+        }
+        for result in [
+            "_AUDIT_FIELD_RES=success",
+            "AUDIT_FIELD_RES=succes",
+            "AUDIT_FIELD_RES=failed'",
+        ] {
+            let mut p = Projection::default();
+            for field in PROJECTED
+                .iter()
+                .filter(|f| !f.starts_with(b"AUDIT_FIELD_RES="))
+            {
+                add(&mut p, field).unwrap();
+            }
+            add(&mut p, result.as_bytes()).unwrap();
+            assert!(p.finish().is_none());
+        }
+        let mut p = Projection::default();
+        let key = b"AUDIT_FIELD_RES=";
+        assert!(p.add(FIELD_LIMIT, |i| Some(key[i])).is_none());
+        let mut p = Projection::default();
+        for _ in 0..ENTRY_FIELDS_MAX {
+            add(&mut p, b"EXTRA=").unwrap();
+        }
+        assert!(add(&mut p, b"AUDIT_FIELD_RES=success").is_none());
     }
 
     #[test]
@@ -708,8 +891,14 @@ mod tests {
             (c"_TRANSPORT", "journal"),
             (c"_UID", "1000"),
             (c"_AUDIT_TYPE", "1105"),
+            (c"_AUDIT_ID", "not-a-serial"),
+            (c"_SOURCE_REALTIME_TIMESTAMP", "5300001"),
             (c"AUDIT_FIELD_OP", "PAM:session_open"),
             (c"AUDIT_FIELD_RES", "ok"),
+            (c"AUDIT_FIELD_RES", "fail"),
+            (c"AUDIT_FIELD_RES", "success'"),
+            (c"AUDIT_FIELD_RES", "success failed"),
+            (c"AUDIT_FIELD_RES", "success\0"),
             (c"AUDIT_FIELD_EXE", "sshd"),
             (c"AUDIT_FIELD_EXE", "/opt/sshd"),
             (c"_PID", "+42"),
@@ -881,8 +1070,14 @@ mod tests {
         .unwrap();
         assert!(!gate.narrow(&opted_in()) && !gate.enabled());
         watch(ctx, &gate, || panic!("journal touched after opt-out")).unwrap();
+        consumer.consume(queued.clone());
         consumer.consume_stamped(queued, None, &HealthFlags::default(), &mut stamps);
         assert!(rx.try_recv().is_err());
+        let mut ordinary = event;
+        ordinary.payload = EventPayload::ProcessExit(syte_common::Exit::default());
+        let ordinary = stamps.stamp(ordinary).unwrap();
+        consumer.consume_stamped(ordinary.clone(), None, &HealthFlags::default(), &mut stamps);
+        assert_eq!(rx.try_recv().unwrap(), ordinary.key());
         assert!(sink.0.lock().unwrap().is_empty());
     }
 
