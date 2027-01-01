@@ -596,6 +596,99 @@ fn transferred_tcp_calls_are_live_only_and_totalled_for_actual_callers() {
 }
 
 #[test]
+fn uncovered_tcp_direction_marks_only_participating_totals_after_buckets_expire() {
+    for (received, partial) in [(None, false), (Some(21), false), (Some(22), true)] {
+        let net = make(&format!("{ON}network_accounting = true"));
+        let mut f = attempt();
+        f.phase = NetPhase::Established;
+        f.actor = NetActor::Originator;
+        f.started = Some(MonoTime::from_nanos(1));
+        f.at = MonoTime::from_nanos(2);
+        f.traffic = Some(Traffic {
+            received: Some(20),
+            ..measured(0, ByteSource::SocketCounter)
+        });
+        record(&net, f.clone(), None);
+        let mut op = f.clone();
+        op.phase = NetPhase::Transfer;
+        op.actor = NetActor::Caller;
+        op.traffic = Some(measured(10, ByteSource::Syscall));
+        // Two callers on the same socket and an unrelated socket in the
+        // same namespace. Reuse the first group to change recency order.
+        for (at, pid, lifetime) in [(3, 8, 6), (4, 9, 6), (5, 10, 7), (6, 8, 6)] {
+            op.at = MonoTime::from_nanos(at);
+            op.process = Some(ProcessKey::new(pid, 1));
+            op.socket.as_mut().unwrap().lifetime = lifetime;
+            record(&net, op.clone(), Some(FileId::new(3, 4)));
+        }
+        f.phase = NetPhase::Closed;
+        f.at = MonoTime::from_nanos(70 * SECOND);
+        f.traffic = Some(Traffic {
+            received,
+            // Mismatched sizes in a sampled direction do not prove a missing call.
+            ..measured(900, ByteSource::SocketCounter)
+        });
+        record(&net, f.clone(), None);
+        let p = bucket_page(&net, 71 * SECOND);
+        assert_eq!(p.records.items()[0].fact, f);
+        assert_eq!(p.gaps.traffic, partial.then_some(1));
+        assert!(p.traffic.items().is_empty());
+        let totals = p.totals.unwrap();
+        assert_eq!(totals.items().len(), 3);
+        for row in totals.items() {
+            let pid = row.process.unwrap().pid();
+            assert_eq!(row.source, ByteSource::Syscall);
+            assert_eq!(row.incomplete, partial && pid != 10);
+            assert_eq!(row.sent, Some(if pid == 8 { 20 } else { 10 }));
+            assert_eq!(row.received, None);
+        }
+        if partial {
+            op.at = MonoTime::from_nanos(69 * SECOND);
+            op.traffic = Some(Traffic {
+                sent: None,
+                received: Some(2),
+                ..op.traffic.unwrap()
+            });
+            record(&net, op, None);
+            let late = bucket_page(&net, 71 * SECOND);
+            assert_eq!(late.totals, Some(totals));
+            assert_eq!(late.gaps.traffic, Some(2));
+        }
+    }
+}
+
+#[test]
+fn accepted_tcp_start_is_not_a_counter_baseline_or_a_transfer_caller() {
+    for (sent, received, gap) in [
+        (0, 1, None),
+        (1, 0, None),
+        (2, 1, Some(1)),
+        (0, 19, Some(1)),
+    ] {
+        let net = make(&format!("{ON}network_accounting = true"));
+        let mut f = attempt();
+        f.phase = NetPhase::Accept;
+        f.connection.direction = Some(Direction::Inbound);
+        f.at = MonoTime::from_nanos(10);
+        f.started = Some(f.at);
+        record(&net, f.clone(), None);
+        f.phase = NetPhase::Closed;
+        f.at = MonoTime::from_nanos(20);
+        f.actor = NetActor::Originator;
+        f.traffic = Some(Traffic {
+            received: Some(received),
+            ..measured(sent, ByteSource::SocketCounter)
+        });
+        record(&net, f.clone(), None);
+        let p = bucket_page(&net, SECOND);
+        assert_eq!(p.gaps.traffic, gap);
+        assert_eq!(p.records.items()[0].fact, f);
+        assert!(p.totals.unwrap().items().is_empty());
+        assert!(p.traffic.items().is_empty());
+    }
+}
+
+#[test]
 fn a_late_call_after_a_published_close_delta_is_not_counted_again() {
     let net = make(&format!("{ON}network_accounting = true"));
     let mut f = attempt();

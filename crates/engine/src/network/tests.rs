@@ -553,6 +553,81 @@ fn caller_operations_do_not_replay_as_unassigned_tcp_close_spikes() {
 }
 
 #[test]
+fn an_unmeasured_direction_invalidates_only_the_participating_volume_baselines() {
+    for (received, partial) in [(None, false), (Some(1), false), (Some(2), true)] {
+        let mut d = NetworkDetector::new(BOOT);
+        let other_peer = |t, amount| {
+            let mut op = transfer(t, ByteSource::Syscall, Some(amount), None);
+            op.socket.as_mut().unwrap().lifetime = 2;
+            op.connection.remote.as_mut().unwrap().set_port(8443);
+            op
+        };
+        for t in [1, 61, 121, 181] {
+            assert!(
+                d.observe(&transfer(t, ByteSource::Syscall, Some(MIB), None))
+                    .is_empty()
+            );
+            assert!(d.observe(&other_peer(t, MIB)).is_empty());
+        }
+        let mut close = transfer(183, ByteSource::SocketCounter, Some(5 * MIB), received);
+        close.phase = NetPhase::Closed;
+        close.started = Some(at(1));
+        assert!(d.observe(&close).is_empty());
+        assert_eq!(d.losses().accounting, u64::from(partial));
+        assert!(
+            d.observe(&transfer(182, ByteSource::Syscall, None, Some(2)))
+                .is_empty()
+        );
+        assert_eq!(d.losses().stale, 1);
+        let mut next = transfer(241, ByteSource::Syscall, Some(128 * MIB), None);
+        next.socket.as_mut().unwrap().lifetime = 3;
+        let findings = d.observe(&next);
+        if partial {
+            assert!(findings.is_empty());
+        } else {
+            assert_eq!(rules(&findings), ["network:upload"]);
+        }
+        assert_eq!(
+            rules(&d.observe(&other_peer(241, 128 * MIB))),
+            ["network:upload"]
+        );
+    }
+}
+
+#[test]
+fn an_untracked_caller_cannot_seed_an_unverifiable_volume_baseline() {
+    let mut d = NetworkDetector::new(BOOT);
+    for pid in 1..=8 {
+        let mut call = transfer(1, ByteSource::Syscall, Some(MIB), None);
+        call.process = Some(ProcessKey::new(pid, 1));
+        assert!(d.observe(&call).is_empty());
+    }
+    assert_eq!(d.losses(), NetworkLosses::default());
+    for t in [2, 62, 122, 182, 242] {
+        let amount = if t == 242 { 128 * MIB } else { MIB };
+        assert!(
+            d.observe(&transfer(t, ByteSource::Syscall, Some(amount), None))
+                .is_empty()
+        );
+    }
+    assert_eq!(d.losses().saturated, 5);
+}
+
+#[test]
+fn accepted_socket_activity_without_a_baseline_is_a_gap_not_a_volume() {
+    let mut d = NetworkDetector::new(BOOT);
+    for t in [1, 61, 121, 181, 241] {
+        let mut close = transfer(t + 1, ByteSource::SocketCounter, None, Some(128 * MIB));
+        close.socket.as_mut().unwrap().lifetime = t;
+        close.phase = NetPhase::Closed;
+        close.connection.direction = Some(Direction::Inbound);
+        close.started = Some(at(t));
+        assert!(d.observe(&close).is_empty());
+    }
+    assert_eq!(d.losses().accounting, 5);
+}
+
+#[test]
 fn concurrent_read_and_write_can_share_a_timestamp_without_losing_a_direction() {
     let mut d = NetworkDetector::new(BOOT);
     for t in [1, 61, 121, 181, 241] {

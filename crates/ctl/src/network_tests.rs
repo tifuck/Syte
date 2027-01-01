@@ -303,6 +303,9 @@ fn running_totals_separate_callers_sources_protocols_and_windows() {
     assert!(shown.contains("up_bytes=10 [##########] (2/2)"));
     let (_, totals) = shown.split_once("Running totals: 5/5").unwrap();
     for expected in [
+        "sampled bytes",
+        "Syscall bytes are lower bounds",
+        "incomplete=true (unmeasured direction, eviction or saturation)",
         "Do not add sources, buckets or pages",
         &format!(
             "protocol=tcp source=syscall caller={BOOT}/42@10 exe_id=7:8 netns=4 since_ns=1 last_ns=4000000000 up_bytes=0 down_bytes=18446744073709551615 incomplete=true"

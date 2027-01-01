@@ -167,7 +167,7 @@ fn traffic(out: &mut String, page: &NetworkPage, filter: &NetworkFilter) {
         .collect();
     let _ = writeln!(
         out,
-        "Traffic: {}/{} current-run buckets (deltas, not wire totals; whole B/s)",
+        "Traffic: {}/{} current-run buckets (sampled deltas, not wire totals; whole B/s)",
         selected.len(),
         rows.len()
     );
@@ -211,7 +211,7 @@ fn traffic(out: &mut String, page: &NetworkPage, filter: &NetworkFilter) {
         .map(|c| c.totals.up.bytes.max(c.totals.down.bytes))
         .max()
         .unwrap_or(0);
-    out.push_str("Caller totals (shown syscall deltas only; measured buckets / shown; bars relative to peak bytes)\n");
+    out.push_str("Caller totals (lower bounds from shown syscall deltas only; measured buckets / shown; bars relative to peak bytes)\n");
     for (label, caller) in callers {
         let t = caller.totals;
         let _ = writeln!(
@@ -268,7 +268,8 @@ fn running_totals(out: &mut String, page: &NetworkPage, filter: &NetworkFilter) 
         .collect();
     let _ = writeln!(
         out,
-        "Running totals: {}/{} groups in this accounting scope (measured bytes only; check coverage and gaps)\n\
+        "Running totals: {}/{} groups in this accounting scope (sampled bytes; check coverage and gaps)\n\
+         Syscall bytes are lower bounds on bytes accepted or copied by successful calls, not wire totals.\n\
          Do not add sources, buckets or pages. Unassigned means no verified caller.",
         selected.len(),
         rows.len()
@@ -282,7 +283,7 @@ fn running_totals(out: &mut String, page: &NetworkPage, filter: &NetworkFilter) 
             |key| format!("{}/{key}", page.boot_id),
         );
         let note = if t.incomplete {
-            " incomplete=true (possible eviction or saturation)"
+            " incomplete=true (unmeasured direction, eviction or saturation)"
         } else {
             ""
         };
