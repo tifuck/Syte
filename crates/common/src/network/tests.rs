@@ -50,6 +50,7 @@ fn page() -> NetworkPage {
         next_before: None,
         records: List::from_items([record(5)]),
         traffic: List::new(),
+        totals: None,
         dns: List::new(),
         context: None,
         activity: None,
@@ -467,6 +468,85 @@ fn reload_can_narrow_but_never_expand_live_scope() {
     assert_eq!(scope, NetworkCoverage::default());
 }
 
+fn total(pid: u32) -> TrafficTotal {
+    TrafficTotal {
+        since: MonoTime::from_nanos(1),
+        last: NOW,
+        netns: u64::MAX,
+        protocol: Protocol::Tcp,
+        source: ByteSource::Syscall,
+        process: Some(ProcessKey::new(pid, 4)),
+        executable: Some(FileId::new(u64::MAX, u128::MAX)),
+        sent: Some(u64::MAX),
+        received: Some(u64::MAX),
+        incomplete: true,
+    }
+}
+
+#[test]
+fn byte_totals_are_additive_scoped_and_unique() {
+    let mut p = page();
+    let old = serde_json::to_string(&p).unwrap();
+    assert!(!old.contains("totals"));
+    assert_eq!(serde_json::from_str::<NetworkPage>(&old).unwrap(), p);
+    p.totals = Some(List::new());
+    assert!(!p.valid());
+    p.coverage.accounting = true;
+    assert!(p.valid());
+    p.records = List::new();
+    p.coverage.paused = true;
+    assert!(!p.valid());
+    p.coverage.paused = false;
+    let mut op = total(1);
+    op.sent = Some(0);
+    op.received = None;
+    op.incomplete = false;
+    let counter = TrafficTotal {
+        source: ByteSource::SocketCounter,
+        process: None,
+        executable: None,
+        ..op.clone()
+    };
+    p.totals = Some(List::from_items([op.clone(), counter.clone()]));
+    assert!(p.valid());
+    let json = serde_json::to_value(&p).unwrap();
+    assert_eq!(json["totals"][0]["sent"], "0");
+    assert!(json["totals"][0].get("received").is_none());
+    assert_eq!(serde_json::from_value::<NetworkPage>(json).unwrap(), p);
+    let mut bad = counter;
+    bad.process = op.process;
+    p.totals = Some(List::from_items([bad]));
+    assert!(!p.valid());
+    for change in [
+        (|t| t.process = None) as fn(&mut TrafficTotal),
+        |t| t.process = Some(ProcessKey::new(1, 101)),
+        |t| t.executable = Some(FileId::new(1, 0)),
+        |t| t.netns = 0,
+        |t| t.since = MonoTime::from_nanos(0),
+        |t| t.last = MonoTime::from_nanos(101),
+        |t| t.sent = None,
+    ] {
+        let mut bad = op.clone();
+        change(&mut bad);
+        p.totals = Some(List::from_items([bad]));
+        assert!(!p.valid());
+    }
+    let mut other = op.clone();
+    other.sent = Some(4);
+    p.totals = Some(List::from_items([op.clone(), other.clone()]));
+    assert!(!p.valid());
+    other.protocol = Protocol::Udp;
+    p.totals = Some(List::from_items([op.clone(), other.clone()]));
+    assert!(!p.valid());
+    p.coverage.udp = true;
+    assert!(p.valid());
+    other.since = MonoTime::from_nanos(2);
+    p.totals = Some(List::from_items([op, other]));
+    assert!(!p.valid());
+    p.totals = Some(List::from_items((1..=65).map(total)));
+    assert!(!p.valid());
+}
+
 #[test]
 fn full_pages_fit_one_line_and_display_matches_expire() {
     let label = NameText::from("\\".repeat(256).as_str());
@@ -506,6 +586,7 @@ fn full_pages_fit_one_line_and_display_matches_expire() {
         traffic: traffic(),
     };
     p.traffic = List::from_items(vec![bucket; NETWORK_PAGE_SIZE]);
+    p.totals = Some(List::from_items((1..=64).map(total)));
     p.coverage.detection = true;
     p.activity = Some(List::from_items(vec![
         NetworkActivity {

@@ -389,6 +389,73 @@ impl TrafficBucket {
     }
 }
 
+/// Measured byte subtotals in the current accounting scope, never wire totals.
+/// Do not add different sources, pages, or the intervals in [`TrafficBucket`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficTotal {
+    /// Start of this accounting scope, not a claim of uninterrupted coverage.
+    pub since: MonoTime,
+    /// Most recent included observation, including in-progress seconds.
+    pub last: MonoTime,
+    /// Socket namespace, not the caller's current namespace.
+    #[serde(with = "wire::decimal_u64")]
+    pub netns: u64,
+    /// TCP or enabled UDP, across peers and sockets in this namespace.
+    pub protocol: Protocol,
+    /// Successful operations or linked TCP counter deltas, never combined.
+    pub source: ByteSource,
+    /// Verified operation caller. Absent means unassigned, never the originator.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process: Option<ProcessKey>,
+    /// Caller image verified at observation time. Unknown is a separate group.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executable: Option<FileId>,
+    /// Bytes sent, absent if not measured.
+    #[serde(
+        default,
+        with = "wire::opt_decimal_u64",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sent: Option<u64>,
+    /// Bytes received, absent if not measured.
+    #[serde(
+        default,
+        with = "wire::opt_decimal_u64",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub received: Option<u64>,
+    /// A sum saturated or this group could have been evicted earlier.
+    /// Always check page losses as well.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
+}
+
+impl TrafficTotal {
+    /// Same grouping key within one boot and policy generation.
+    pub fn same_group(&self, other: &Self) -> bool {
+        self.netns == other.netns
+            && self.protocol == other.protocol
+            && self.source == other.source
+            && self.process == other.process
+            && self.executable == other.executable
+    }
+
+    fn valid_at(&self, at: MonoTime) -> bool {
+        self.since.as_nanos() != 0
+            && self.since <= self.last
+            && self.last <= at
+            && self.netns != 0
+            && matches!(self.protocol, Protocol::Tcp | Protocol::Udp)
+            && (self.sent.is_some() || self.received.is_some())
+            && self.process.is_none_or(|key| actor_at(key, self.last))
+            && self
+                .executable
+                .is_none_or(|id| self.process.is_some() && id.object() != 0)
+            && (self.source == ByteSource::Syscall
+                || (self.protocol == Protocol::Tcp && self.process.is_none()))
+    }
+}
+
 /// Transient DNS question or one matched A/AAAA answer. No payload or inferred visit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DnsEvidence {
@@ -830,6 +897,10 @@ pub struct NetworkPage {
     pub records: List<NetworkRecord, NETWORK_PAGE_SIZE>,
     /// Current-run accounting window, independent of the record cursor.
     pub traffic: List<TrafficBucket, NETWORK_PAGE_SIZE>,
+    /// Current-scope subtotals, independent of the cursor. Missing means
+    /// unavailable, empty means no bytes measured in this scope yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totals: Option<List<TrafficTotal, NETWORK_PAGE_SIZE>>,
     /// Unexpired current-run names, never persistent history.
     pub dns: List<DnsEvidence, NETWORK_PAGE_SIZE>,
     /// Optional display-only matches by peer. Absent without an approved source.
@@ -871,6 +942,7 @@ impl NetworkPage {
         if !scope.enabled || scope.paused {
             return rows.is_empty()
                 && self.traffic.items().is_empty()
+                && self.totals.is_none()
                 && self.dns.items().is_empty()
                 && self.context.is_none()
                 && self.activity.is_none();
@@ -896,6 +968,17 @@ impl NetworkPage {
                     .all(|prev| prev.boot_id != r.boot_id || prev.seq > r.seq)
         }) && self.traffic.items().iter().all(|b| {
             scope.accounting && b.valid() && b.end <= self.at && within_scope(&b.connection)
+        }) && self.totals.as_ref().is_none_or(|list| {
+            let totals = list.items();
+            scope.accounting
+                && !list.is_truncated()
+                && totals.iter().enumerate().all(|(i, t)| {
+                    t.valid_at(self.at)
+                        && (scope.udp || t.protocol != Protocol::Udp)
+                        && totals[..i]
+                            .iter()
+                            .all(|other| t.since == other.since && !t.same_group(other))
+                })
         }) && self
             .dns
             .items()

@@ -229,6 +229,7 @@ pub use network::{
     ActivityKind, ByteSource, DnsEvidence, NETWORK_ACTIVITY_NS, NETWORK_PAGE_SIZE, NetActor,
     NetPhase, NetworkActivity, NetworkCoverage, NetworkFact, NetworkGaps, NetworkPage,
     NetworkParams, NetworkRecord, PeerContext, PeerSource, SocketKey, Traffic, TrafficBucket,
+    TrafficTotal,
 };
 pub use payload::{
     Alert, Category, Confidence, DedupeKey, Evidence, FileEvidence, KeyPart, ProcessEvidence,
