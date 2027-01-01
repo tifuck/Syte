@@ -22,13 +22,15 @@ current Linux preview, see [what works](../status/README.md).
 ## Data flow on one host
 
 **Linux event path.** When attached, the process hooks report exec, fork,
-exit and outbound TCP attempts. File notifications cover selected paths.
+exit and outbound TCP attempts. The [socket monitor](LINUX-SENSORS.md#socket-monitor)
+adds TCP listen, accept and close events. File notifications cover selected paths.
 Events that reach the consumer update the process tree and tap, then feed
 single-event and bounded sequence rules. Matches can produce alerts for
 the local store. This path never takes action, even in `protect` mode.
 The portable build requires a separate [manual request](RESPONSE.md) to
-reach an executor. Recent TCP flows and optional UDP/DNS observations
-are separate from rule inputs.
+reach an executor. Sampled holders and recent packet and flow histories
+never feed detection. The [network audit detector](DETECTION.md#network-audit)
+uses live socket and DNS evidence, not client pages.
 
 **Target design.** The diagram includes proposed sources, enrichment and
 outputs. It is not a list of active sensors or delivery guarantees.
@@ -59,8 +61,14 @@ outputs. It is not a list of active sensors or delivery guarantees.
 - One daemon process. Dedicated OS threads poll the eBPF rings and the
   fanotify notification group. Optional home watches use a separate inotify
   sensor. An opt-in UDP worker uses `AF_PACKET` for bounded observations
-  and counters, never packet events for detection. Only the [preexec-lab experiment](RESPONSE.md#experimental-pre-exec-denial)
+  and optional DNS parsing. Only the [preexec-lab experiment](RESPONSE.md#experimental-pre-exec-denial)
   adds a separate permission responder and analysis worker.
+- With `network_monitor`, `network-feed` joins socket records to stamped
+  event IDs and verified image IDs. Its bounded inputs hold 512 facts and
+  1,024 event notes. The `network` worker accepts up to 256 queued inputs,
+  keeps a journal and traffic windows, and offers live evidence to the
+  consumer and retained records to `alerts` on separate bounded queues.
+  The optional context loader reads local files off the event path.
 - No async runtime (ADR-0020). One `control` thread serves the control
   socket with a `poll(2)` loop over the listening socket, the client
   sockets (non-blocking) and an `eventfd` for wake-ups; it sleeps until
@@ -188,8 +196,10 @@ parent links are absent for earlier queued events. A live fork can still
 prove identity, and earlier live execs and exits take precedence.
 
 The tree guards both fork keys before checking either for staleness.
-Its single guard remembers up to 16384 live keys outside the byte budget,
-blocking late seeds even after expiry, eviction or refusal. Overflow
+Its single guard remembers up to 16384 live keys outside the byte budget.
+Lifecycle events and snapshots block seeds even after eviction or refusal.
+A key alone on another event blocks only a seed at or before that event;
+a later seed cannot supply an earlier event's executable. Overflow
 cancels seeding to prevent stale records from returning. Sensor return
 (even before attachment), worker failure or shutdown also cancels pending
 work. Cancellation discards the
@@ -477,9 +487,10 @@ Linux-specific interfaces behind shared types.
   to 512 observed live records, not a host census. Rule pages contain
   metadata for up to 64 rules per `offset` (`next_offset` or `null`),
   not expressions. `config.show` omits paths, group names and monitor
-  switches; `status` reports the four switches separately. The `observe`
-  thread samples a window of the process view on demand, shared across
-  clients. It starts a sample at most once
+  switches; see `status` for packet and home settings, `network.list` for
+  socket coverage. The `observe` thread rotates [windows of live keys](LINUX-SENSORS.md#on-demand-console-observations-p1015)
+  beyond the public process page on demand, shared across clients.
+  It starts a sample at most once
   per 5 s with a 2 s deadline. The control thread waits only until that
   deadline and does not sample `/proc` itself. A sample carries `boot_id`,
   `observed_ns` (BOOTTIME), `age_ns`, `stale` (a refresh failed or
@@ -494,6 +505,35 @@ Linux-specific interfaces behind shared types.
   `incomplete`. Missing values are unknown, not necessarily a gap. Without a
   sample the answer is `unavailable`, never an empty sample. See the
   [CLI contract](../../crates/ctl/README.md#process-observations).
+- `network.list` (read role, v1) returns a single `network` page, including
+  policy, checks, gaps and both clocks. Disabled is an explicit empty page,
+  not a missing worker (`unavailable`) or an older agent (`unknown_request`).
+  `limit` (1–64, default 64) pages records only, newest admissions first.
+  Pass the exclusive `next_before` as `before`, never a record sequence.
+  With a history reader this reads the store, not a union with memory.
+  Without one the journal can still supply records; check `network_history`
+  for `store_incomplete`. A busy or timed-out reader is not an empty
+  history. Restart without a cursor on `gaps.cursor_lost`. Discard prior
+  results on boot or generation change, pause, disable or access loss.
+  Pages are not atomic.
+  `CLOCK_BOOTTIME` times compare within one agent boot only. Wall times
+  are Unix nanoseconds; do not infer durations from them. See the
+  [CLI contract](../../crates/ctl/README.md#network-evidence).
+  - `traffic`, `totals`, `dns` and `activity` each have their own limit of
+    64 entries and do not page. Never sum across requests. `traffic` shows
+    completed one-second operation buckets or linked TCP counter intervals
+    ending in the last minute. Keep socket, peer source, caller, direction
+    and measurement basis separate. Rates use actual interval lengths.
+  - `totals`, when reported, accumulate measured bytes in the current
+    accounting scope, including the unfinished second. Groups span peers
+    but separate protocol, socket namespace, source, caller and image.
+    Counter deltas stay unassigned. Eviction or saturation can mark a
+    subtotal incomplete; always check losses. No lifetime or wire totals.
+  - `context` labels record peers at read time, not as of the event.
+    [DNS](LINUX-SENSORS.md#dns-evidence) and [Activity](DETECTION.md#network-audit)
+    are transient. The server rechecks scope, packet and context generations
+    and applicable deadlines before sending queued pages. Bytes already
+    delivered cannot be recalled.
 - `scan` (change role, P3.3.8): the `scan` thread scans one file or
   directory with the published IOC and YARA content, one scan at a time,
   at nice 10, without following symlinks below the requested path's parent
@@ -831,6 +871,17 @@ paths, for example, can cause writes even when no alert is raised.
 - `first_seen`: executable paths (P3.6.1), bounded and never pruned;
   parent-child pairs, process destinations, SSH origins and sudo users are
   planned.
+- `network_history` (migration 6): optional [socket records](../../crates/store/README.md#network-history)
+  across agent runs with an independent cursor. Memory alone keeps up to
+  1,024 records for at most five minutes. Disk keeps at most 1,024 records
+  and 512 KiB of JSON (2 KiB each). Configured wall-clock age is a ceiling,
+  not a promise. Keep TCP transitions, not transfer samples; admit up to
+  64 UDP transfers per second to the history queue. No DNS rows, packet
+  history, context, activity or aggregate totals. History yields to alerts
+  and can be cleared under pressure. Scope cuts hide earlier records for
+  the run. Reads exclude future, expired and disallowed rows; maintenance
+  prunes them, clearing history when disabled. A failed purge must be
+  retried. This is not secure erasure and does not delete alerts.
 - `scan_history`, `scan_findings`: reserved schema. On-demand results go
   to the caller; committed scan alerts use normal alert storage.
 - Planned `quarantine` index. Manual quarantine uses a private metadata
@@ -840,7 +891,7 @@ paths, for example, can cause writes even when no alert is raised.
 - `action_audit`: manual previews, refusals, intents and outcomes alongside
   other audited changes (P4.1.3).
 
-**Retention and admission (0.1.6).** The `alerts` thread uses
+**Alert retention and admission.** The `alerts` thread uses
 [`prune_acknowledged` and bounded writes](../../crates/store/README.md#retention).
 Unlike the legacy `prune` API, both protect unacknowledged alerts.
 
@@ -1001,6 +1052,25 @@ In the agent (P1.6.2, `crates/agent/src/alerts.rs`):
   coverage on an older agent is unknown; checking status does not trigger
   a write or scan. See [audit coverage](../../crates/agent/README.md#check-audit-coverage).
 
+**Optional network checks.** `network.list` distinguishes TCP state,
+listen and accept, UDP socket hooks, accounting, DNS packet and requester
+coverage, context, approved indicators, detection and retained reads.
+Source ages date admission to the worker queue, not delivery. A detector
+poll is a heartbeat, not a match. A history read dates neither a write nor
+a purge. The last two checks can become unknown after five idle seconds.
+`status` can report output checks even when a history read fails.
+
+- `network.socket.attached` reports the optional TCP state hook flag.
+  `network.socket.delivered` and `network.socket.lost` are aggregate socket
+  counts, not packet drops. `alerts.network_observed` and `alerts.network_lost`
+  concern detector inputs and gaps. `alerts.network_stored` and
+  `alerts.network_store_lost` concern history writes and losses, not alert commits.
+- Compare like scopes only. Page gaps distinguish tracking, ring, invalid
+  data, queues, history, traffic, DNS, store and activity. Counts can overlap
+  or saturate. An absent count is unknown. Zero reported losses or `live`
+  does not prove complete collection. See [packet losses](LINUX-SENSORS.md#udp-gaps)
+  separately.
+
 ## Last successful checks
 
 `coverage.checks[].last_success_age_s` dates the operation below, not an
@@ -1108,6 +1178,12 @@ Syte uses the following paths (ADR-0023).
   the private `quarantine/` vault. Separate pack updates are planned.
 - `/etc/syte/rules.d/`: local rules, overrides and IOC lists. Allowlist
   entries live only in the store ([ALLOWLISTS.md](ALLOWLISTS.md)).
+- `/etc/syte/network.d/`: only files named by separate [operator approvals](../../crates/agent/NETWORK-SOURCES.md)
+  for display context or audit indicators. Not a pack or a feed. Context
+  accepts a single operator-authored snapshot of up to 4,096 disjoint
+  ranges and 512 KiB. Reject overlaps and special-use space, including
+  documentation ranges. Normalize mapped peers to IPv4. A lookup cannot
+  verify labels against registries. Never store or score the estimate.
 - Local overrides apply to packaged rules. There is no separate active
   layer of downloaded packs.
 - `/run/syte/ctl.sock`: control socket.
@@ -1132,13 +1208,17 @@ existing file; older configurations can omit new optional keys.
 |---|---|---|---|---|
 | `agent.state_dir` | `/var/lib/syte` | path | store (P1.4.2, P1.6.2) | restart: the store and host id stay open in it |
 | `agent.log_level` | `info` | `error`, `warn`, `info`, `debug`, `trace` | logging (P1.4.2) | applied |
-| `agent.udp_monitor` | `false` | boolean | local UDP endpoint and length observations | restart |
-| `agent.dns_queries` | `false` | boolean; true requires `agent.udp_monitor = true` | outgoing UDP/53 question names | restart |
+| `agent.udp_monitor` | `false` | boolean | local UDP packet metadata; socket operations with `network_monitor` | restart; see scope cuts below |
+| `agent.dns_queries` | `false` | boolean; requires UDP | outgoing UDP/53 questions; selected answers with `network_monitor` | restart; see scope cuts below |
+| `agent.network_monitor` | `false` | boolean | TCP socket records and events, gates additional socket features | restart to enable |
+| `agent.network_accounting` | `false` | boolean; requires `network_monitor` | measured socket traffic | restart to enable |
+| `agent.network_detection` | `false` | boolean; requires `network_monitor` | audit live network evidence | restart to enable |
 | `agent.scan_downloads` | `false` | boolean | live checks of direct Downloads entries | restart |
 | `agent.watch_user_persistence` | `false` | boolean | selected user startup and SSH authorization metadata | restart |
 | `store.retention_ms` | `7776000000` (90 days) | 1 to 3650 days | store retention (P5.3.3) | restart: the alerts thread takes the limits at start |
 | `store.audit_retention_ms` | `31536000000` (365 days) | 1 to 3650 days | store retention (P5.3.3) | restart |
 | `store.max_bytes` | `268435456` (256 MiB) | 16 MiB to 64 GiB | alert admission and pruning by live pages | restart |
+| `store.network_history_ms` | `0` (memory only) | 0–604800000; positive requires `network_monitor` | socket history | restart to extend |
 | `pipeline.queue_capacity` | `16384` events | 1024 to 262144 | pipeline (P1.4.2) | restart: the queue is built once |
 | `pipeline.queue_bytes` | `25165824` (24 MiB) | 4 MiB to 256 MiB | pipeline (P1.4.8) | restart: the queue is built once |
 | `control.socket_path` | `/run/syte/ctl.sock` | path, at most 107 bytes | control socket (P1.4.4) | restart: bound once |
@@ -1187,10 +1267,18 @@ least one line of the longest size (1 MiB).
   with `#[serde(default, deny_unknown_fields)]` and defaults, or a field in
   an existing one, a line in `packaging/agent.toml` and a row in
   `RELOAD`. An older parser can reject new keys even at their default
-  values. Omit all four [optional monitor keys](../../crates/agent/README.md#optional-monitors)
-  on v0.1.5. In matching source builds, `status` distinguishes `requested`
-  (last accepted configuration) from `running` (startup settings) and
-  observed coverage. A mismatch is `restart_required` in either direction.
+  values. Omit unsupported keys on older agents. `status` distinguishes
+  requested and running packet and home settings from observed coverage.
+- **Network scope cuts.** While the socket monitor runs, a valid reload
+  can revoke the monitor, UDP, DNS, accounting or detection or shorten
+  retention. Disable dependent keys too. Restrictions apply before rule
+  loading and survive a refused rule replacement. They invalidate queued
+  evidence, in-memory windows and outstanding pages; sensor policy follows
+  on the reader's next pass. `network.list` reports effective scope.
+  Restoring access requires restart. With the socket monitor off
+  at startup, standalone packet settings remain restart-only. Disabling
+  socket monitoring alone does not turn off separately enabled packet
+  observations, legacy TCP tracking or the default attempt hook.
 - **Reload** (SIGHUP; `systemctl reload` sends it): the main thread reads
   the file again with the start-up checks and parser. A file that cannot
   be read, is invalid or unsafe, was removed since the agent read it, or

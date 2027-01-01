@@ -1,7 +1,7 @@
 # Syte: remaining work
 
 Start with [what works today](README.md). The `v0.1.5` tag has pack v10;
-the 0.1.6 source uses pack v12. Close the gaps in protection status and
+this source uses pack v12. Close the gaps in protection status and
 alert delivery **before adding coverage**. Audit remains the default.
 
 ## Detection handoffs
@@ -204,29 +204,31 @@ for the evidence and limits of each case.
 
 ### Wave 11a. Inbound TCP and connection history
 
-After wave 10, show in Network and the CLI which process listened, accepted
-an inbound connection or attempted an outbound connection and what happened
-next. The **network sensor lead** owns the event and evidence schema.
-(P2.2.1, P3.5.5)
+**Acceptance open for 11a–c.** Wave 10 and the safety gates still apply.
+The **network sensor lead** owns the event and evidence schema. Repeat
+[network acceptance](../../tests/integration/README.md#network-acceptance)
+on one final stock revision in isolated KVM guests. An earlier build's live
+run and synthetic checks do not qualify the [current implementation](README.md#inspect-network-activity).
+Verify both installed clients and the tray separately. (P2.2.1, P3.5.5)
 
-- **Sensor.** Add IPv4/IPv6 listen and inbound accept events. Keep typed
-  attempts, establishment, explicit failure and close in bounded history.
-  Separate history from sampled holders. Measure lost transitions, including
-  uncounted LRU evictions and closes after detachment. Missing outcomes stay
-  unknown.
-- **Identity.** Bind endpoints and direction to socket lifetime, namespace,
-  process key and event time. Handle shared and transferred sockets. A
-  key-only actor before startup seeding can prevent a later snapshot; recover
-  verified context without overwriting live evidence or backdating an image.
-  Rotate or page beyond the first 512 published processes and report gaps.
-- **Indicators and views.** Exercise local IP matching on both `net.connect`
-  and `net.accept`, not a listener alone. Show sensor, list and effective rule
-  status separately. Cite peer, direction, outcome, matched prefix, list,
-  source, generation and match time. Review licences and check trusted
-  provenance and expiry at lookup. A declared date or reload is not proof.
-  Stale, untrusted or disabled inputs must not trigger or suppress
-  independent matches. In particular, disabling `LNX-C2-0001` must not hide
-  `LNX-C2-0002` or `LNX-C2-0003` for a listed address.
+- **Sensor.** Verify optional hook compatibility across the kernel matrix,
+  including missing trampolines, helpers, BTF fields and partial attachment.
+  Check that opt-ins off leave legacy hooks and event counts intact.
+  Measure missed transitions under load, after detachment and on restart.
+  Legacy LRU evictions and skipped kernel runs are not fully countable.
+- **Identity.** Check actual callers on shared and transferred sockets,
+  key-only actors before seeding, re-exec and exit races. Never backdate an
+  image or infer current ownership, a container name or a route. Compare
+  holder samples with socket lifetimes without joining by PID or tuple.
+- **Indicators and views.** Verify sensor, list and effective rule status
+  separately. Correct the desktop destination help that excludes all
+  inbound and UDP matches. Test ordinary and approved lists separately
+  and together on `net.connect` and `net.accept`. Verify `LNX-C2-0002`
+  and `LNX-C2-0003` survive turning `LNX-C2-0001` off. Ordinary list
+  dates remain advisory, not trusted expiry. Close provenance gaps: neither
+  alert form alone shows outcome, peer, direction, matched prefix, list, source,
+  generation and match time together. Require stale or invalid approvals
+  to neither add hits nor suppress independent matches.
 
 **Exit.** Reconcile both families and directions against known guest peers,
 including refusal, close, missing transitions, PID/socket reuse, namespace
@@ -239,20 +241,26 @@ cannot prove the sending process or authorize a response.
 
 ### Wave 11b. Private traffic accounting and DNS
 
-After 11a, show per-application traffic and name evidence in Network, with
-collection scope, age and pause reason in Settings. The **observations lead**
-owns attribution and retention fields. (P2.2.4, P6.7.1, P6.7.2)
+After 11a, the **observations lead** owns attribution and retention fields.
+(P2.2.4, P6.7.1, P6.7.2)
 
-- **Traffic.** Keep UDP opt-in and DNS an additional opt-in. Attribute
-  datagrams and bounded per-peer byte and packet totals by direction,
-  lifetime and network namespace. Socket counts are not wire totals.
-- **DNS.** Separate questions from matching answers. Link only the requesting
-  application and namespace to a corresponding answer within its TTL. Mark
-  shared addresses, retries and encrypted DNS as ambiguous where necessary.
-  No payload storage.
-- **Privacy and clients.** Bound names, entries, bytes and retention time.
-  On pause, disable, access loss or scope change, invalidate affected queues,
-  cached samples and stale desktop details. Explain what remains in history.
+- **Traffic.** Reconcile caller reads and writes with separate TCP transition
+  counters. Test UDP named, connected, mapped, unknown and changing peers,
+  partial hooks, transferred descriptors and missing closes. Check per-peer
+  intervals against current-scope caller subtotals, cap eviction and gaps.
+  Per-peer packet totals are missing. Do not assume complete application
+  totals or route and tunnel coverage. A socket call is not a wire packet.
+- **DNS.** Require a unique send before naming a requester. Verify both
+  families, TTL, retries, conflicts, shared addresses, unknown callers,
+  capture loss, unsupported replies, resolver processes and encrypted DNS
+  limits. Do not infer a later visit from a name or shared address.
+- **Privacy and clients.** Test accounting-only opt-out, a valid restriction
+  with refused rules, UDP/DNS pause, access loss and expiry during slow reads.
+  Check Settings, graphs, filters, scope changes, lost cursors, retained
+  rows after restart, store pressure and failed purges. Reconcile memory
+  versus disk limits and the separate lifetime of committed alerts. Check
+  CLI text, JSON and installed Network for window versus scope totals and
+  links based on exact event, agent boot and process keys.
 
 **Exit.** Compare known counts and gaps for local traffic, forwarding,
 address changes, tunnels and recovery. Replay malformed, unanswered, expired
@@ -262,20 +270,19 @@ not prove a visit; a resolver process need not identify its caller.
 
 ### Wave 11c. Offline address context
 
-Only after application traffic and DNS attribution pass 11b, offer optional
-local IPv4/IPv6 **country, ASN and matched prefix** beside the peer in both
-clients. The **offline data lead** owns the context record. (P6.6.3)
+Keep acceptance behind 11b. The **offline data lead** owns the context
+record. Validate the local display path in both clients. (P6.6.3)
 
 - **Source review.** Follow the [research gates](../research/2026-12-26-offline-network-context-and-intelligence.md)
   and ADR-0009. Review operator-supplied snapshots, actual schemas, rights,
   credit, retention and removal. Record credential-free source and terms,
   edition, digest, trusted publication time, expiry and uncertainty.
-- **Import and display.** Validate immutable generations off the event path.
-  Show country name and code separately from the data provider, ASN and
-  ASN organization. The organization does not identify the service operator.
-  Bound parsing, lookup time, reload memory and offline cache bytes and age.
-  Normalize mapped addresses, skip special-use peers, expire at lookup and
-  invalidate on replacement. Keep only trusted, valid generations.
+- **Import and display.** Test the operator-authored format, root path
+  checks, pins and refusal limits off the event path. Compare IPv4, IPv6,
+  mapped and excluded special-use peers, country name and code, ASN,
+  organization, prefix, source, generation and dates. Check that a revoked
+  or expired snapshot cannot reach slow readers. Do not label historical
+  ownership from a current estimate or identify a service by its ASN.
 
 **Exit.** Use synthetic ranges, boundary addresses, reassignment, malformed
 files, revocation, clock errors and failed reload. Require identical results
@@ -349,6 +356,13 @@ in Alerts and the CLI. The **engine lead** owns correlation and scoring.
   Link journal authentication to session lifetimes before learning logins
   and sudo. A session leader is not authentication. Do not feed asynchronous
   first-seen results into sequences as contemporaneous events.
+- **Network audit.** Verify all [live detector criteria](../architecture/DETECTION.md#network-audit)
+  in stock guests, including baseline changes, volume spikes, repeated
+  failures and DNS bursts. Verify regular polling and novelty alone create
+  no alert, incident or notification. Check same-key exec and write-close
+  citations against unrelated, stale and reordered events. Sensitive reads
+  and authentication still need live producers; synthetic events do not
+  establish either correlation. Verify investigation links across clients.
 - **Rules.** Extend two-step equality with bounded references and thresholds.
   Count late events and per-rule evictions. Combine provenance and argument
   signals with abnormal logins, new listeners, first network use, unusual

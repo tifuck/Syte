@@ -218,7 +218,10 @@ sh scripts/vm-test.sh fedora ./target/x/prog -- ./prog --flag
 - Each run: overlay on the base image, fresh ed25519 key, NoCloud seed
   (xorriso, genisoimage or cloud-localds), user-mode network with only SSH
   forwarded on 127.0.0.1 to a free port (parallel runs do not collide),
-  serial console in the run directory. On exit, failure or a signal it
+  serial console in the run directory. This is **not egress isolation**.
+  The runner does not set `restrict=on`. Do not use it as-is for
+  [isolated network acceptance](../tests/integration/README.md#network-acceptance).
+  On exit, failure or a signal it
   kills QEMU by the pid in its pidfile, only if that process names the run
   directory, and deletes the run directory. `--keep` leaves the VM up and
   prints how to connect and how to clean up.

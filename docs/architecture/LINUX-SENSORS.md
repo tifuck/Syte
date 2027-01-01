@@ -1,10 +1,10 @@
 # Linux sensors
 
 The event path carries process exec, fork and exit, outbound TCP attempts,
-fixed system file notifications and opt-in home file notifications.
-Sampled socket holders, TCP transitions and optional UDP packets are
-separate observations, not events. The backend table also includes design
-options; see [coverage](../status/README.md) for implementation status.
+fixed system file notifications and opt-in home file notifications. The
+[opt-in socket monitor](#socket-monitor) adds TCP listen, accept and close
+events. Its records, sampled holders and packet observations are distinct
+sources. See [coverage](../status/README.md) for implementation status.
 Research basis:
 [../research/2026-12-12-os-telemetry-apis.md](../research/2026-12-12-os-telemetry-apis.md).
 Decision: [../decisions/0002-linux-telemetry-ebpf-aya-fanotify.md](../decisions/0002-linux-telemetry-ebpf-aya-fanotify.md).
@@ -13,10 +13,10 @@ Decision: [../decisions/0002-linux-telemetry-ebpf-aya-fanotify.md](../decisions/
 
 | Backend | Gives us | Needs |
 |---|---|---|
-| eBPF (aya; CO-RE field reads via C shims, ADR-0010) | process lifecycle, TCP attempts and separate TCP transitions | BTF and ring buffer; supported floor 5.14 (ADR-0011) |
+| eBPF (aya; CO-RE via C shims, ADR-0010) | process lifecycle, TCP attempts and transitions; optional TCP and UDP socket operations | BTF and ring buffer; floor 5.14 (ADR-0011) does not guarantee optional hooks |
 | fanotify | system file notifications; separate lab-only exec permission group | directory handles for notifications; `CONFIG_FANOTIFY_ACCESS_PERMISSIONS` for permission events |
 | inotify | opt-in home write-close and move-in hints | verified local homes, root in host namespaces |
-| filtered packet socket | opt-in UDP metadata and DNS questions | unambiguous host addresses, forwarding disabled |
+| filtered packet socket | opt-in UDP metadata; additional DNS questions and selected replies | unambiguous host addresses, forwarding disabled |
 | procfs | startup lineage, exec enrichment, on-demand process and socket samples | readable entries and matching process keys |
 
 Other backend options (design only):
@@ -207,9 +207,10 @@ converts it into a `process.exec` event. See the
   Loads the object from bytes the caller supplies (never a path it is
   given) and attaches the tracepoint. It waits on the ring buffer's
   descriptor (`poll`, timeout at most 100 ms). This does not bound time
-  spent in `/proc` reads. A live pass drains up to 256 main records and
-  32 separate TCP flow records. Counters distinguish malformed and no-key
-  records (read, never sent), ring and assembly losses (per-CPU counters
+  spent in `/proc` reads. A live pass drains up to 256 main records,
+  32 separate TCP flow records and 32 records per optional socket ring.
+  Counters distinguish malformed and no-key records (read, never sent),
+  ring and assembly losses (per-CPU counters
   sampled about once a second and at stop), enrichment attempts and
   shutdowns with a backlog that could not be counted. Wall time is the
   wall clock minus the record's age on `CLOCK_BOOTTIME`.
@@ -509,8 +510,10 @@ not attachment signals.
 - **Handoff.** Only the records and whether a limit was hit go to the
   [consumer](OVERVIEW.md#event-model), not the walk's detailed counters.
   The consumer timestamps the handoff once and applies up to 16 records
-  per event or idle wake. Earlier events cannot use later seed facts, and
-  keys seen in live events take precedence even if their records are gone.
+  per event or idle wake. Earlier events cannot use later seed facts. Live
+  lifecycle or snapshot evidence takes precedence even after eviction. A
+  key-only non-lifecycle event bars a seed at or before its time, not a
+  later snapshot of the same key.
   The worker logs the counters once on denied, malformed or failed reads
   or unknown stdio. Normal process exits and pid reuse alone do not warn.
   Cancellation before opening the root, between entries or during the
@@ -641,9 +644,12 @@ no events and caches nothing. The individual read limits in
 
 `processes.list` projects up to 512 live tree records, not a host census.
 It can shorten names and paths and does not include exec-only fields.
-`observations` offers `procfs::observe` the keys of that published list,
-not every tree entry. `eligible` and `offered` describe the input, not the
-rows returned. Both `/proc/<pid>/stat` reads must match the key and show a
+The same publication carries a private tail of live keys for `observations`.
+Above 512, the worker sorts by PID and start time and rotates successive
+fresh samples, resuming at the next key or its successor if it exited.
+A wire cut resumes at the first omitted process. Cached reads do not advance.
+`eligible` counts published keys, `offered` the window passed to the sampler,
+not the rows returned. Both `/proc/<pid>/stat` reads must match the key and show a
 non-exiting process. Executable metadata must match device and inode across
 readlink. These checks are not atomic and cannot detect every re-exec.
 
@@ -847,7 +853,7 @@ first, independent of the holder sample. The worker copies histories from
 sources reporting available at refresh time. They can include activity
 outside the sampled lifetimes or after the sample started. An absent list
 does not imply no activity. Times use `CLOCK_BOOTTIME`. These histories
-never feed detection or response; `net.connect` remains the IP rule input.
+never feed detection or response. The IP rule reads live events instead.
 No startup reconstruction or replay.
 
 - **TCP.** After writing an attempt to the main ring, the hook can track
@@ -875,14 +881,11 @@ No startup reconstruction or replay.
   candidates when enabled. The worker timestamps packets at read time and
   rechecks the address snapshot before publishing a batch and when idle.
   Capture, recheck or statistics failure pauses monitoring, clears recent
-  packets and retries with backoff. This does not invalidate a cached
-  `observations` response. Unsupported headers and fragments are not covered.
-  `local`, `remote`, `outbound` and payload length describe the observation,
-  not a process, delivery or a reply. With the additional `agent.dns_queries`
-  opt-in the filter can copy up to 282 payload bytes from an outbound
-  UDP/53 candidate. Only a standard query with one uncompressed IN
-  question can supply a lowercase name. No other payload is reported;
-  no DNS answers, encrypted DNS or resolver-to-application attribution.
+  packets and retries with backoff. Cached samples omit UDP activity from
+  a revoked packet window. IPv4 options, fragments and IPv6 extension
+  headers are not covered. Endpoints, direction and length describe a
+  packet, not a process or delivery. With `agent.dns_queries`, a lowercase
+  question name can appear here for up to 60 seconds, never an answer.
 
 ### UDP gaps
 
@@ -905,19 +908,92 @@ Older agents can report just the total; its causes cannot be reconstructed.
 Filtered packets, history rotation and unseen traffic during pauses do not
 count as drops.
 
+### Socket monitor
+
+`agent.network_monitor` enables separate IPv4/IPv6 records from the
+process sensor. No startup reconstruction. The [kernel hooks](../../crates/sensor-linux-ebpf/README.md)
+need matching BTF and programs. Function entry/exit probes also depend on
+trampolines and helper support, including typed socket cookies for UDP.
+Check each source in `network.list`; a working default connect hook does
+not establish this coverage. Ring, map and queue losses can differ between
+events and records. Kernel-skipped runs need not increment any counter.
+
+- **TCP.** Track an outbound `CLOSE` to `SYN_SENT` with the existing
+  attempt, never a second `net.connect`. Successful `inet_listen` and
+  `inet_accept` returns supply the actual caller and socket, not proof of
+  descriptor delivery. A passive handshake is not an accept. Follow
+  observed establishment and terminal transitions; only `SYN_SENT` to
+  `CLOSE` means explicit failure. A positive `errno` is sampled `sk_err`,
+  not the syscall result or a diagnosis. Elapsed time runs from the
+  observed start, not necessarily from the handshake. An absent close is
+  unknown, not evidence of liveness. The private 16,384-entry association
+  map refuses new entries when full. The 1 MiB record ring is independent
+  of `FLOW_EVENTS`. Listen, accept and terminal observations also compete
+  for the ordered process ring as `net.listen`, `net.accept` and `net.close`;
+  close names no process. The richer phase and counters stay on the record.
+- **UDP** also needs `agent.udp_monitor` and [host namespace checks](../../crates/agent/README.md#optional-monitors).
+  Independently attached IPv4/IPv6 wrappers report successful creation,
+  bind, send and receive, and the start of final release (unknown closer)
+  through a 256 KiB ring. A bind is not a listener. The message can name a
+  peer. The connected socket's destination at return is weaker: reconnect,
+  queued data or a corked send can make it wrong. It does not identify the
+  sender of a received datagram. Otherwise the peer stays absent, including
+  ambiguous mapped sends. Unknown peers never supply peer matches.
+  These are socket operations, not forwarded traffic. They can survive a
+  packet worker pause. A wildcard address or namespace does not establish
+  an interface, route, bridge, VPN, tunnel contents or delivery.
+- **Identity.** Use agent boot, socket namespace inode and opaque socket
+  lifetime, not a tuple alone. Caller PID and start time identify the
+  observed operation; `originator` on a later transition refers to the
+  earlier start. Neither proves current ownership of a shared or passed
+  socket. A cgroup ID is not a container name. The feed waits up to 250 ms
+  for evidence. TCP event links require matching operation, boot time,
+  endpoints and actor. A caller image needs a prior file ID and a matching
+  lifetime and file check afterwards; a first `/proc` read never backfills
+  earlier calls. Rapid exits, re-exec, tick collisions and lost events can
+  leave gaps. No inference from a holder or PID alone.
+- **Accounting** (`agent.network_accounting`) records successful UDP
+  operation lengths and positive `tcp_sendmsg`/`tcp_recvmsg` results for
+  tracked sockets, with the caller at return. TCP direction remains that
+  of the connection. Peeks, truncated reads, worker calls and paths that
+  bypass the probes can be missed. TCP deltas yield to ring pressure and
+  are limited to 4,000/s per CPU with a burst of 256. Linked TCP counter
+  differences are a separate, unattributed source. Never add the cumulative
+  close count to the calls. Neither measures packets or wire totals.
+
+### DNS evidence
+
+The [packet scope](#recent-network-activity) and both `udp_monitor` and
+`dns_queries` are required. The filter can copy up to 282 bytes of a local
+outgoing UDP/53 question and, with `network_monitor`, 512 bytes of a reply
+candidate for parsing. No raw payload is retained. Require one uncompressed
+IN question. Match by namespace, client and resolver endpoints, transaction
+ID, question and type within two seconds of the packet read. Accept only
+positive replies with 1–8 distinct unicast A or AAAA answers for that
+name and type, positive TTL, no aliases or authority records and at most
+one empty OPT. No TCP DNS, encrypted DNS or resolver-chain inference.
+
+Settle the packet window before publishing. Reused IDs within five seconds,
+conflicts, malformed candidates, loss or overflow can suppress a match.
+The matcher bounds pending questions at 128 and sends at 256. A requester
+needs one successful send within the preceding 250 ms with matching
+namespace, explicit local endpoint, resolver and length, a valid socket and
+process lifetime, no competing candidate and a complete send window. DNS
+can use send lengths for this even without accounting; the page omits
+traffic in that case. An answer can match a question without a known caller.
+A stub resolver may itself be the caller. No visit, ownership of an answer
+address or link to a later connection follows.
+
+`network.list` holds at most 64 question/answer rows, questions for up to
+five minutes and answers no longer than TTL or 60 seconds from the question.
+Packet pause or scope loss revokes that window, not unrelated TCP evidence.
+`network.dns.matched` counts matched addresses; `network.dns.lost` combines
+unsupported, unmatched, ambiguous, expired and dropped input and gaps, not
+all absent callers or unanswered queries. See [network audit](DETECTION.md#network-audit)
+for live inputs, not replay.
+
 ### Planned coverage
 
-- Connection lifecycle per process: connect, accept, listen, close for TCP
-  and UDP, IPv4 and IPv6, from socket tracepoints and kprobes
-  (`inet_sock_set_state`, connect and accept paths).
-- Per-remote-IP accounting (v1, P6.7.1): bytes and packets in and out per
-  process, via cgroup socket-buffer hooks or socket send/receive probes,
-  aggregated in eBPF maps and flushed periodically.
-- DNS (v1, P6.7.2): DNS queries and answers per process; keep an IP to
-  domain cache so alerts show names and support DGA checks. Hosts using
-  `systemd-resolved` (nss-resolve) send DNS from that service, not the app,
-  so attribute on the app's side: its connection to the local resolver, or
-  resolver uprobes. DNS over HTTPS inside an app is not visible as DNS.
 - Raw and packet sockets, promiscuous mode changes: always reported
   (sniffing indicator).
 - Later (P7.1): traffic-control or socket-filter programs for TLS SNI, JA4

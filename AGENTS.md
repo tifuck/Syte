@@ -29,7 +29,7 @@ crates/
   sensor-linux-ebpf/        kernel-side eBPF programs (MIT OR GPL-2.0-only)
   engine/                   detection: process tree, rules, IOC, YARA-X, alerts
   response/                 guarded manual actions and receipt-based recovery
-  store/                    SQLite store: alerts, incidents, allowlists, audit
+  store/                    SQLite: alerts, incidents, allowlists, audit, opt-in socket history
   agent/                    daemon: sensors, detection, store and control socket
   ctl/                      admin CLI over a unix socket (incl. update), plus
                             syte-session (login notifications and tray indicator)
@@ -40,7 +40,7 @@ packaging/                  systemd units, default agent.toml, portable bundle.s
                             install.sh, get-syte.sh, sign-release.sh, desktop/,
                             session/, alert-ack/ assets
 tests/
-  integration/              privileged sensor, daemon and CLI tests (VM only)
+  integration/              VM sensor, daemon and CLI tests; offline network verifiers
   scenarios/                benign ATT&CK emulations, one per rule (VM only)
   desktop/                  native desktop capture in a VM
   desktop-ui/               isolated UI document checks
@@ -181,6 +181,9 @@ sh scripts/tests/check-hygiene-test.sh
 sh scripts/tests/progress-test.sh
 sh scripts/tests/release-scripts-test.sh
 sh scripts/tests/release-handoff-test.sh
+python3 -I -B tests/integration/network-visibility-test.py
+python3 -I -B tests/integration/network-evidence-test.py
+python3 -I -B tests/integration/network-detection-test.py
 sh packaging/install-test.sh            # also --desktop-removal, --desktop-userns
 shellcheck scripts/*.sh scripts/hooks/pre-commit scripts/tests/*.sh packaging/get-syte.sh packaging/sign-release.sh
 ```
