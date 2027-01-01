@@ -458,6 +458,10 @@ impl Datagrams {
         self.state().dns.send(send);
     }
 
+    pub(crate) fn observe_dns_receive(&self, fact: &syte_common::NetworkFact) {
+        self.state().dns.receive(fact);
+    }
+
     /// Call on lost or incomplete send metadata before consuming more rows.
     pub(crate) fn dns_gap(&self) {
         self.state().dns.gap(crate::alerts::boot_ns());
@@ -467,13 +471,12 @@ impl Datagrams {
         self.state().dns.epoch()
     }
 
-    /// Questions and answers lost, refused or left without a unique match.
+    /// Coverage losses, not a count of negative, unsupported or unsolicited replies.
     pub(crate) fn dns_losses(&self) -> u64 {
         let state = self.state();
         let c = &state.dns.counts;
         [
-            c.unsupported,
-            c.unmatched,
+            c.refused_questions,
             c.ambiguous,
             c.expired,
             c.dropped,

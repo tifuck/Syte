@@ -432,6 +432,18 @@ impl Bridge {
                 Send::Other => {}
                 Send::Unknown => self.proof.uncertain(&fact, now),
             }
+        } else if fact.phase == NetPhase::UdpReceive
+            && fact.peer_evidence().is_some_and(|peer| peer.port() == 53)
+            && let Some(datagrams) = &self.datagrams
+        {
+            let policy = self.network.policy();
+            if policy.generation == self.generation
+                && policy.active
+                && policy.dns
+                && policy.accounting
+            {
+                datagrams.observe_dns_receive(&fact);
+            }
         }
         if self.held.len() == FACTS
             && let Some(old) = self.held.pop_front()
@@ -499,10 +511,15 @@ impl Bridge {
             datagrams.dns_gap();
         }
         let policy = self.network.policy();
-        if !policy.active || !policy.dns {
+        if !policy.active || !policy.dns || policy.generation != self.generation {
             return;
         }
         let through = self.proof.watermark(now);
+        // A prior drain cannot exclude a competing operation in this batch.
+        // Wait within the existing lag bound, then emit without attribution.
+        if through.is_some() && !self.proof.current(&sends, now) {
+            return;
+        }
         if let Some((epoch, rows)) = datagrams.drain_dns(through) {
             for mut row in rows {
                 if self.proof.contested(&row) {
@@ -741,6 +758,9 @@ fn send(f: &NetworkFact) -> Send {
         remote,
         bytes,
         requester: f.process,
+        message_peer: f.peer_source == Some(PeerSource::Message)
+            && f.actor == NetActor::Caller
+            && f.valid(),
     })
 }
 
