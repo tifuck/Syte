@@ -508,8 +508,35 @@ document.addEventListener('DOMContentLoaded', () => {
         assert(requests === prior + 1 && document.activeElement === tab && find('Stop following') && q('.net-app') &&
           has('Following every 5 s'), 'Follow stopped, lost the tab or did not renew access');
       }
+      // The read has started, but its promise has not yet resumed. Tab into
+      // the scope disclosure or select History and inspect a record meanwhile.
+      for (const inspectHistory of [false, true]) {
+        const prior = requests;
+        next();
+        assert(requests === prior + 1, 'Missing in-flight Follow read');
+        const selected = find(inspectHistory ? 'History' : 'Applications');
+        if (inspectHistory) {
+          selected.focus();
+          selected.click();
+          assert(document.activeElement === selected, 'Selecting a tab to stop Follow lost focus');
+        }
+        const summary = q(inspectHistory ? '.net-results summary' : '.net-evidence summary');
+        summary.focus();
+        summary.click();
+        await ready();
+        assert(selected.getAttribute('aria-pressed') === 'true' && !find('Stop following') && summary.parentElement?.open &&
+          document.activeElement === summary, 'Late Follow reply interrupted keyboard inspection');
+        summary.click();
+        tab.focus();
+        tab.click();
+        find('Follow traffic').focus();
+        click('Follow traffic');
+        await ready();
+        tab.focus();
+      }
       change = p => { p.generation = '42'; };
       next();
+      q('.net-evidence summary').focus();
       await ready();
       assert(clean() && has('Network scope changed'), 'Following across a policy change');
     } finally {
