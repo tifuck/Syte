@@ -190,20 +190,22 @@ can read **host-wide** data. Neither client enables monitoring.
   Socket namespace IDs do not identify a container, interface or tunnel.
 - **Traffic.** Add `agent.network_accounting` for measured upload/download
   intervals and rates. Application bars and text subtotals use displayed
-  buckets, not the whole history. `syte-ctl network --json` also reports
-  current-scope `totals` across peers, including unfinished seconds. Keep
+  buckets, not the whole history. **Applications → Running totals** and
+  `syte-ctl network` show current-scope byte totals across peers, including
+  unfinished seconds (`totals` in JSON). Direction filters omit them. Keep
   caller operations separate from unattributed socket counter differences.
   Both can miss bytes. Neither reports packet totals or wire traffic.
 - **DNS.** With both `udp_monitor` and `dns_queries`, the socket page can
   show [questions and matched answers](../architecture/LINUX-SENSORS.md#dns-evidence)
-  with TTL. Only a unique, verified send can add a requester, which may be
-  a resolver. No proof of a visit, encrypted DNS visibility or payload storage.
+  with TTL. Only verified sends identifying one caller can add a requester,
+  which may be a resolver. No proof of a visit, encrypted DNS visibility or
+  payload storage.
 - **Investigation.** Filter the displayed page by protocol, direction or
   process, for example `syte-ctl network --protocol tcp --direction inbound`.
   Desktop adds peer and image search, interval bars and foreground refresh.
-  An exact current-boot process key can open Processes. An event key can
-  open a loaded alert citing it; it is not an alert ID. Inspect committed
-  alerts and incident membership separately. Only [approved local data](../../crates/agent/NETWORK-SOURCES.md)
+  An exact current-boot process key can open Processes. From a retained
+  event key, check alerts that explicitly cite it and then confirmed incident
+  membership. An event key is not an alert ID. Only [approved local data](../../crates/agent/NETWORK-SOURCES.md)
   can label a record peer with a current country, ASN and organization
   estimate, prefix, source and dates. No provider, download, location-based
   risk or claim to identify the operator of a service.

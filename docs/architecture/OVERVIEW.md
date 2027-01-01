@@ -875,8 +875,10 @@ paths, for example, can cause writes even when no alert is raised.
   across agent runs with an independent cursor. Memory alone keeps up to
   1,024 records for at most five minutes. Disk keeps at most 1,024 records
   and 512 KiB of JSON (2 KiB each). Configured wall-clock age is a ceiling,
-  not a promise. Keep TCP transitions, not transfer samples; admit up to
-  64 UDP transfers per second to the history queue. No DNS rows, packet
+  not a promise. Keep TCP transitions, not transfer samples. Sample up to
+  four eligible UDP operations per stream per second before admitting up
+  to 64 operations per second. Reserve 64 of the 256 queue slots for
+  transitions. Coalesced repeats are not losses. No DNS rows, packet
   history, context, activity or aggregate totals. History yields to alerts
   and can be cleared under pressure. Scope cuts hide earlier records for
   the run. Reads exclude future, expired and disallowed rows; maintenance
@@ -1058,10 +1060,15 @@ coverage, context, approved indicators, detection and retained reads.
 Source ages date admission to the worker queue, not delivery. A detector
 poll is a heartbeat, not a match. A history read dates neither a write nor
 a purge. The last two checks can become unknown after five idle seconds.
-`status` can report output checks even when a history read fails.
+`status` can report output checks even when a history read fails. A failed
+purge degrades `network_history` until maintenance succeeds. With history
+off or paused, `network_purge` reports the failure separately without
+reenabling reads or counting an invented row loss.
 
-- `network.socket.attached` reports the optional TCP state hook flag.
-  `network.socket.delivered` and `network.socket.lost` are aggregate socket
+- The `network_monitor` coverage check reports TCP state hook health.
+  `network.socket.udp_excluded` counts exclusions and unsupported endpoints
+  separately from losses. `network.socket.delivered` and
+  `network.socket.lost` are aggregate socket
   counts, not packet drops. `alerts.network_observed` and `alerts.network_lost`
   concern detector inputs and gaps. `alerts.network_stored` and
   `alerts.network_store_lost` concern history writes and losses, not alert commits.

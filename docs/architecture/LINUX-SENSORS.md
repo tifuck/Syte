@@ -976,11 +976,17 @@ one empty OPT. No TCP DNS, encrypted DNS or resolver-chain inference.
 Settle the packet window before publishing. Reused IDs within five seconds,
 conflicts, malformed candidates, loss or overflow can suppress a match.
 The matcher bounds pending questions at 128 and sends at 256. A requester
-needs one successful send within the preceding 250 ms with matching
+needs a successful send within the preceding 250 ms with matching
 namespace, explicit local endpoint, resolver and length, a valid socket and
-process lifetime, no competing candidate and a complete send window. DNS
-can use send lengths for this even without accounting; the page omits
-traffic in that case. An answer can match a question without a known caller.
+process lifetime and a complete send window. Competing sends rule out
+attribution except for an isolated A/AAAA pair with two distinct compatible
+sends from the same process and socket. A refused reply can prevent an
+address link without invalidating an independently verified question.
+Without accounting only UDP/53 send lengths are requested for DNS, and the
+page omits traffic. An answer can match a question without a known caller.
+The send watermark is provisional. Backlog can make requester coverage
+unknown; a late record invalidates previous proof without implying that the
+operation was lost. Ordinary UDP pressure is separate from the DNS queue.
 A stub resolver may itself be the caller. No visit, ownership of an answer
 address or link to a later connection follows.
 
