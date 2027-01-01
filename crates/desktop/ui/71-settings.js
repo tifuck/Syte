@@ -2,11 +2,18 @@
   'use strict';
   const { register, el, items, button, icon, go, refresh } = window.Desktop;
 
-  function panel(title, symbol) {
-    const box = el('section', 'panel');
+  function panel(title, symbol, preview) {
     const heading = el('h3', '', title);
     heading.prepend(icon(symbol));
-    box.append(heading);
+    if (preview === undefined) {
+      const notice = el('section', 'panel');
+      notice.append(heading);
+      return notice;
+    }
+    const box = el('details', 'settings-group');
+    const summary = el('summary');
+    summary.append(heading, preview);
+    box.append(summary);
     return box;
   }
 
@@ -23,7 +30,8 @@
   }
 
   function preferences() {
-    const box = panel('Rule list', 'rules');
+    const order = el('small', '', rulePreferences.order);
+    const box = panel('Rule list', 'rules', order);
     const feedback = el('p', 'muted', 'Auto fits the window. Your choices reset when you close it.');
     feedback.setAttribute('role', 'status');
     for (const [name, key, choices] of [
@@ -36,6 +44,7 @@
       select.value = rulePreferences[key];
       select.addEventListener('change', () => {
         rulePreferences[key] = choices[select.selectedIndex];
+        order.textContent = rulePreferences.order;
         const rows = rulePreferences.pageSize === 'Auto' ? 'fit to window' : `up to ${rulePreferences.pageSize} rows`;
         feedback.textContent = `This window: ${rulePreferences.order}, ${rows}. Closing the window resets these choices.`;
       });
@@ -47,8 +56,9 @@
   }
 
   function response(config, values) {
-    const box = panel('Rule behavior', 'shield');
-    box.firstChild.append(el('small', '', 'Read only'));
+    const mode = config.effective_mode === 'audit' ? 'Report only' : 'Default off';
+    const box = panel('Rule behavior', 'shield', el('small', '', mode));
+    box.append(el('small', '', 'Read only'));
     const note = config.effective_mode === 'audit' ? 'By default, rules report matches without stopping them automatically.' :
       'Off is the default for rules, not a privacy pause. Collection and file checks can continue.';
     box.append(el('p', '', note), facts([
@@ -137,7 +147,8 @@
   // The record of the last administrator or timer check. Never a live check,
   // never an install: both need root outside this window.
   function updates(signal) {
-    const box = panel('Updates', 'refresh');
+    const version = el('small');
+    const box = panel('Updates', 'refresh', version);
     const state = el('p', 'muted', 'Reading update status…');
     state.setAttribute('role', 'status');
     box.append(state);
@@ -151,6 +162,8 @@
         const checked = s.checked_at !== null;
         const available = !checked ? 'Not checked yet' : s.update_available ? 'Yes' : s.error || !s.verified ? 'Unknown' : 'No';
         const installFailed = s.error === 'update installation failed; check installed version and service state';
+        version.textContent = s.error ? 'Update issue' : available === 'Yes' ? 'Update available' :
+          available === 'No' ? s.current_version : available;
         state.replaceWith(facts([
           [installFailed ? 'Last observed version' : 'Installed version', s.current_version],
           ['Update available', available],
@@ -163,6 +176,7 @@
         ]), el('p', 'muted', 'A saved signature check does not confirm installation or current service health.')));
       } catch {
         if (signal.aborted) return;
+        version.textContent = 'Unavailable';
         state.textContent = 'Update status unavailable. Check the desktop and CLI versions.';
       }
       box.append(commands);
@@ -193,10 +207,10 @@
     if (snapshot.stale) return stale();
     const timer = setTimeout(stale, 60000 - snapshot.age);
     ctx.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
-    const monitoring = panel('Monitoring', 'host');
-    const header = el('div', 'shell-row');
-    header.append(monitoring.firstChild, Desktop.health(ctx.status));
-    monitoring.append(header, details('Coverage and alert delivery', agentCoverage.report(ctx, snapshot, true)), networkScope(ctx));
+    const problems = ctx.status.health_problems;
+    const monitoring = panel('Monitoring', 'host', el('small', problems?.length ? 'shell-warning' : '',
+      !problems ? 'Unknown' : problems.length ? 'Limited' : 'Active'));
+    monitoring.append(Desktop.health(ctx.status), details('Coverage and alert delivery', agentCoverage.report(ctx, snapshot, true)), networkScope(ctx));
     agent.append(monitoring);
     try {
       if (typeof Desktop.config !== 'function') {

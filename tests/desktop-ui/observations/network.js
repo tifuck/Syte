@@ -417,6 +417,10 @@ document.addEventListener('DOMContentLoaded', () => {
       rows()[2].includes('(source not reported)') && !rows()[2].includes('not listed'), 'Wrong activity, interval, source or omitted count');
     assert(has('not alerts or threat verdicts') && has('Not the first contact ever on this host') && has('Polling and keepalives') && has('activity 0') &&
       !has('Open alert') && !has('example.com') && !has('severity'), 'Missing activity limits or unrelated claims');
+    const filters = q('.net-filters [aria-controls="traffic-options"]');
+    assert(filters?.getAttribute('aria-expanded') === 'false', 'Traffic filters must start collapsed');
+    filters.click();
+    assert(filters.getAttribute('aria-expanded') === 'true', 'Traffic filters did not open');
     for (const s of ['Protocol', 'Activity kind']) {
       const control = q(`select[aria-label="${s}"]`);
       control.focus();

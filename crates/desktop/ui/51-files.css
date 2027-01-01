@@ -1,6 +1,6 @@
-.obs-files .obs-grid { grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr) minmax(80px, .4fr); }
+.obs-files .obs-grid { grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr) minmax(106px, .5fr); }
 .obs-files .obs-record .obs-extra { color: var(--muted); }
 @container (max-width: 480px) {
-  .obs-files .obs-grid { grid-template-columns: minmax(0, 1fr) auto; }
-  .obs-files .obs-record .obs-extra { display: none; }
+  .obs-files .obs-grid { grid-template-columns: minmax(0, 1fr) minmax(0, .85fr) auto; }
+  .obs-files .obs-record .obs-extra { font-size: 12px; }
 }

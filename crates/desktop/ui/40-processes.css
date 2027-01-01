@@ -20,7 +20,7 @@
   .processes-route .proc-inspector { grid-row: 1 / -1; }
 }
 
-.processes-route .proc-tools, .processes-route .proc-options, .processes-route .proc-filters,
+.processes-route .proc-tools, .processes-route .proc-filters,
 .processes-route .proc-modes, .processes-route .proc-modes button {
   display: flex;
   align-items: center;
@@ -30,8 +30,7 @@
 .processes-route .proc-tools label { position: relative; flex: 1; min-width: 0; }
 .processes-route .proc-tools label svg { position: absolute; left: 12px; top: calc(50% - 7px); color: var(--muted); pointer-events: none; }
 .processes-route .proc-tools input { width: 100%; padding-left: 35px; }
-.processes-route .proc-toggle { display: none; }
-.processes-route .proc-filters, .processes-route .proc-modes { gap: 3px; white-space: nowrap; }
+.processes-route .proc-modes { gap: 3px; white-space: nowrap; }
 .processes-route .proc-filters button, .processes-route .proc-modes button {
   border: none;
   padding-inline: 10px;
@@ -41,28 +40,26 @@
 }
 .processes-route .proc-tools button[aria-pressed=false]:not(:hover) { color: var(--muted); background: transparent; }
 .processes-route .proc-modes { padding-inline-start: 10px; border-left: 1px solid var(--line); }
-@media (max-width: 1179px) {
-  .processes-route .proc-tools { gap: 7px; }
-  .processes-route .proc-toggle { display: block; white-space: nowrap; }
-  .processes-route .proc-toggle[aria-expanded=false] + .proc-options { display: none; }
-  .processes-route .proc-options {
-    position: absolute;
-    top: calc(100% + 6px);
-    right: 0;
-    z-index: 2;
-    display: grid;
-    width: min(308px, 100%);
-    max-height: 50vh;
-    overflow: auto;
-    padding: 10px;
-    background: var(--panel);
-    border: 1px solid var(--edge);
-    border-radius: 12px;
-    box-shadow: 0 10px 30px rgb(0 0 0 / 30%);
-  }
-  .processes-route .proc-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); white-space: normal; }
-  .processes-route .proc-filters button { padding-inline: 4px; }
+.processes-route .proc-toggle { display: block; white-space: nowrap; }
+.processes-route .proc-toggle[aria-expanded=false] + .proc-options { display: none; }
+.processes-route .proc-options {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 2;
+  display: grid;
+  gap: 10px;
+  width: min(308px, 100%);
+  max-height: 50vh;
+  overflow: auto;
+  padding: 10px;
+  background: var(--panel);
+  border: 1px solid var(--edge);
+  border-radius: 12px;
+  box-shadow: 0 10px 30px rgb(0 0 0 / 30%);
 }
+.processes-route .proc-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); white-space: normal; }
+.processes-route .proc-filters button { padding-inline: 4px; }
 @media (max-width: 519px) {
   .processes-route .proc-modes { padding: 0; border: 0; }
   .processes-route .proc-modes button { width: var(--control); padding: 0; justify-content: center; }
@@ -87,7 +84,7 @@
 .processes-route .proc-empty button { margin-top: 12px; }
 .processes-route .proc-row {
   display: grid;
-  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr) 158px;
+  grid-template-columns: minmax(0, 1fr) auto;
   gap: 16px;
   align-items: center;
   padding: 0 20px;
@@ -95,7 +92,7 @@
   border-radius: 0;
   text-align: left;
 }
-.processes-route .proc-name strong, .processes-route .proc-name small, .processes-route .proc-family span,
+.processes-route .proc-name strong, .processes-route .proc-name small,
 .processes-route .proc-hive h3 span:first-child, .processes-route .proc-map-info strong {
   display: block;
   white-space: nowrap;
@@ -103,8 +100,6 @@
   text-overflow: ellipsis;
 }
 .processes-route .proc-name small { margin-top: 4px; direction: rtl; text-align: left; }
-.processes-route .proc-family { font-size: 13px; }
-.processes-route .proc-family span + span { margin-top: 4px; }
 .processes-route .proc-matches {
   justify-self: end;
   font-size: 13px;
@@ -116,7 +111,6 @@
 }
 @container (max-width: 540px) {
   .processes-route .proc-row { grid-template-columns: minmax(0, 1fr) auto; gap: 8px; padding-inline: 14px; }
-  .processes-route .proc-family { display: none; }
 }
 
 .processes-route .proc-hive {

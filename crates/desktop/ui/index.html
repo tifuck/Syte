@@ -19,22 +19,19 @@
       Syte
       <button id="close-nav" class="icon-button" aria-label="Close navigation"></button>
     </div>
-    <button id="host" aria-haspopup="dialog">
+    <button id="host" aria-haspopup="dialog" title="This device">
       <span class="host-dot"></span>
-      <span><strong>This device</strong><small id="connection">Connecting…</small></span>
+      <span><span class="sr-only">This device: </span><span id="connection">Connecting…</span></span>
     </button>
     <nav id="sections" aria-label="Sections"></nav>
     <button id="modes" aria-haspopup="dialog">
-      <span><strong id="effective">Not reported</strong><small id="configured">Response mode</small></span>
+      <span id="effective">Not reported</span><span id="configured" class="sr-only">Response mode</span>
     </button>
   </aside>
   <div id="workspace">
     <header id="topbar">
       <button id="menu" class="icon-button" aria-label="Open navigation" aria-haspopup="dialog"></button>
       <h1 id="screen-title" tabindex="-1">Overview</h1>
-      <button id="search" aria-label="Search commands and loaded alerts" aria-keyshortcuts="Control+k" aria-haspopup="dialog">
-        <span>Search Syte</span><kbd>Ctrl K</kbd>
-      </button>
       <div id="screen-tools"></div>
       <label id="range-control">
         <select id="range" aria-label="Filter loaded alerts by last seen">
@@ -44,6 +41,7 @@
           <option value="0">All loaded</option>
         </select>
       </label>
+      <button id="search" class="icon-button" aria-label="Search commands and loaded alerts" aria-keyshortcuts="Control+k" aria-haspopup="dialog"></button>
       <button id="refresh" class="icon-button" title="Refresh" aria-label="Refresh"></button>
       <button id="bell" class="icon-button" aria-label="Notifications" title="Notifications" aria-haspopup="dialog"></button>
     </header>

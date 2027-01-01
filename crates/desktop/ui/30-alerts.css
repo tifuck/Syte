@@ -31,6 +31,7 @@
   white-space: nowrap;
 }
 .alert-page .alert-filters button span { font-size: 13px; font-weight: 450; margin-left: 3px; }
+.alert-page .alert-filters button[aria-pressed="false"] span { position: absolute; clip-path: inset(50%); }
 .alert-page .alert-error { padding: var(--gap); overflow: auto; }
 .alert-page .alert-error button { margin-top: 12px; }
 .alert-page .alert-empty {
@@ -67,6 +68,7 @@
 .alert-page .alert-row small { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .alert-page .alert-row .alert-state { flex: none; }
 .alert-page .alert-row .alert-tag { flex: none; max-width: 45%; }
+.alert-page .alert-row .alert-tag span { display: none; }
 .alert-page .alert-row .alert-target { flex: 1; }
 .alert-page .alert-row time {
   grid-area: 1 / 2 / 3;
@@ -85,7 +87,6 @@
   .alert-page .alert-filters { padding: 8px; gap: 2px; justify-content: space-between; }
   .alert-page .alert-filters button { padding-inline: 6px; font-size: 13px; }
   .alert-page .alert-row { padding-inline: 14px; column-gap: 10px; }
-  .alert-page .alert-row .alert-tag span { display: none; }
 }
 @container (max-width: 402px) {
   .alert-page .alert-filters button { flex: 1 0 auto; padding-inline: 3px; }

@@ -132,8 +132,8 @@ the shell in place; a failed renewal or changed run stops Follow.
   reject with `title` and `message` on failure, boot mismatch or a different
   `config.reloads` or `coverage.generation` value. Compare generation strings
   without converting to numbers, including across pages if the status counter
-  is absent. The sidebar shows effective and configured modes only with a
-  matching status counter.
+  is absent. The sidebar shows the effective mode and its dialog shows the
+  configured mode only with a matching status counter.
   A stale rule or configuration publication clears the cached configuration
   and both routes until refresh; stale is not replaced by unrelated read
   failures, and a deferred refresh keeps it. Buttons explain modes; rule order
@@ -190,7 +190,7 @@ the shell in place; a failed renewal or changed run stops Follow.
   (SYN)** matches `syn_sent`, `syn_recv` and `new_syn_recv`. Neither
   includes UDP or unknown states. Older TCP listeners can still match
   **TCP listeners**. Never join holder states to alert evidence.
-  Network → **Recent activity** reads `tcp_flows` and `udp_activity`
+  Network → sample details → **Recent activity** reads `tcp_flows` and `udp_activity`
   independently of those holders. Each optional list is newest first,
   limited to 64. Omitted is not empty. Reject invalid state or time order,
   unpaired socket counters and malformed DNS names. Show status gaps and

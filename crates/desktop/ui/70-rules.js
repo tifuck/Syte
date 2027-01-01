@@ -134,9 +134,8 @@ function checkRuleSnapshot(status, snapshot, first) {
   function row(rule, select) {
     const item = button('', select, 'rules-row');
     const name = el('span');
-    const severity = rule.severity === 'info' ? 'Informational' : `${capitalize(rule.severity)} severity`;
-    name.append(el('strong', '', text(rule.title)), el('small', '', `${severity} · ${capitalize(rule.status)}`));
-    item.title = `${text(rule.title)} · ${text(rule.id)}`;
+    name.append(el('strong', '', text(rule.title)));
+    item.title = [text(rule.title), text(rule.id), capitalize(rule.severity), capitalize(rule.status)].join(' · ');
     const mode = el('span', rule.effective_mode === 'audit' ? 'rules-mode rules-audit' : 'rules-mode muted', modeName(rule.effective_mode));
     item.append(name, mode, el('span', 'sr-only', `Rule ID: ${text(rule.id)}`));
     return item;
@@ -239,10 +238,9 @@ function checkRuleSnapshot(status, snapshot, first) {
         filter('mode', 'All modes', ['audit', 'off'], update));
       return box;
     }
-    const options = filterOptions();
     const refine = button('Filters', () => Desktop.modal('Filter rules', filterOptions()), 'rules-refine');
     refine.setAttribute('aria-haspopup', 'dialog');
-    controls.append(label, options, refine);
+    controls.append(label, refine);
     const list = el('div', 'rules-list');
     list.setAttribute('role', 'group');
     list.setAttribute('aria-label', 'Matching rules. Use arrow keys to select and Enter to inspect.');
@@ -309,8 +307,6 @@ function checkRuleSnapshot(status, snapshot, first) {
           [r.title, r.id, r.source, ...items(r.techniques)].some(s => text(s).toLowerCase().includes(needle))));
       const index = matches.indexOf(selected);
       if (index < 0) detail.hidden = true;
-      options.children[0].value = filters.status;
-      options.children[1].value = filters.mode;
       refine.textContent = filters.status || filters.mode ? 'Filtered' : 'Filters';
       coverage.textContent = next === null ? `${first.total} ${first.total === 1 ? 'rule' : 'rules'} loaded` : `${loaded.length} of ${first.total} loaded`;
       more.hidden = next === null;

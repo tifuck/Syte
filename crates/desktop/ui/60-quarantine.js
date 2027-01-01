@@ -4,8 +4,8 @@
   const filters = { query: '', choice: '' };
 
   register('quarantine', (root, ctx) => {
-    const notice = el('small', 'records-vault-notice', 'History only. Files in quarantine aren’t shown.');
-    notice.append(el('span', '', ' You can’t restore or delete files here.'));
+    const notice = el('small', 'records-vault-notice', 'Quarantine and restore history only.');
+    notice.append(el('span', '', ' Files can’t be managed here.'));
     return RecordViews.audit(root, ctx, filters, notice);
   });
 })();

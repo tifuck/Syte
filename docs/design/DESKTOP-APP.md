@@ -80,9 +80,9 @@ switches (ADR-0006). The 216 px sidebar becomes 188 px below 1060 px, and a
 drawer at 760 px or less or below 500 px tall. The toolbar holds the title,
 command search (Ctrl K), applicable alert range, refresh and notifications.
 
-Overview leads with monitoring status and alerts to review. Place recent
-alerts beside the last-seen chart and stack them on narrow windows. Keep
-the parent map and monitoring details one expansion away. Show routine
+Overview uses one column for monitoring status and up to three open alerts.
+Keep the last-seen chart, parent map and monitoring details one expansion
+away. Settings shows a single line per group until opened. Show routine
 history limits beside alerts, not as device-wide errors.
 
 Lead with the program, finding, file or requested action. Keep exact IDs

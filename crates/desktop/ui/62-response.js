@@ -40,7 +40,7 @@ const RecordViews = (() => {
       facts.push(['Entry ID', allowlist.id], ['Scope', allowlist.scope]);
     }
     const technical = [['Action', action], ['Sequence', seq], ['Actor', actor], ['Outcome', outcome]];
-    return { choice: outcome, title, alertId, facts, technical, actor: actors[actor], recorded: timestamp(at), badge: dry_run ? 'Dry run' : '' };
+    return { choice: outcome, title, alertId, facts, technical, recorded: timestamp(at), badge: dry_run ? 'Dry run' : '' };
   }
 
   function audit(root, ctx, state, quarantine) {
@@ -48,8 +48,8 @@ const RecordViews = (() => {
       name: quarantine ? 'quarantine' : 'response', read: Desktop.actions, collection: 'actions',
       source: quarantine ? 'Quarantine actions' : 'Action history', project: action,
       filter: 'outcomes', choices: quarantine ? outcomes.slice(1) : outcomes,
-      columns: [quarantine ? 'Request' : 'Action', 'Requested by', 'Result', 'Recorded (UTC)'],
-      context: quarantine || el('small', '', 'Past requests and their results. Pending requests have no confirmed result.'),
+      columns: [quarantine ? 'Request' : 'Action', 'Result', 'Recorded (UTC)'],
+      context: quarantine || el('small', '', 'Past requests, not current device status.'),
       note: 'This record describes a past request, not the current state. The log omits names, targets and reasons.'
     });
   }
@@ -137,7 +137,7 @@ const RecordViews = (() => {
         .map(row => ({ id: row.seq ?? row.id, ...spec.project(row, now) }));
       if (before !== state.before) state.selected = undefined;
       state.before = before;
-      coverage.textContent = before ? 'Older records' : data.next_before ? 'Latest records' : '';
+      coverage.textContent = before ? 'Older records' : '';
       paging.replaceChildren();
       if (before) paging.append(button('Newest', () => load()));
       if (data.next_before) paging.append(button('Older', () => load(data.next_before)));
@@ -228,7 +228,7 @@ const RecordViews = (() => {
           const outcome = el('span', 'records-outcome');
           outcome.append(tag(record));
           if (record.badge) outcome.append(el('small', '', record.badge));
-          item.append(main, el('span', 'records-actor', record.actor), outcome,
+          item.append(main, outcome,
             el('span', 'records-time', record.recorded));
         } else {
           item.append(el('strong', 'records-value', record.value), tag(record),

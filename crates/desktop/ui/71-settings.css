@@ -1,23 +1,21 @@
 .settings-view {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--gap);
-  padding: clamp(12px, 3vh, 28px) var(--gutter);
-  max-width: 1320px;
+  padding: clamp(16px, 6vh, 72px) var(--gutter);
+  max-width: 780px;
   margin: auto;
 }
-.settings-stack { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
 .settings-view section { padding: 20px; }
 .settings-view section > * + * { margin-top: 14px; }
-.settings-view section > details + details { margin-top: 0; }
-.settings-view section:has(> details:last-child) { padding-bottom: 8px; }
+.settings-group { border-bottom: 1px solid var(--line); }
+.settings-group > summary { min-height: 72px; gap: 16px; }
+.settings-group > summary::before { order: 1; }
+.settings-group > summary small { margin-left: auto; text-align: right; }
+.settings-group > :not(summary) { margin-bottom: 16px; }
+.settings-group > details { margin-bottom: 0; }
 .settings-view h3 { display: flex; align-items: center; gap: 10px; }
 .settings-view h3 .icon { color: var(--accent); }
-.settings-view h3 small { margin-left: auto; font-weight: 400; }
 .settings-view p.muted, .settings-view .mono { font-size: 13px; }
 .settings-view .shell-details > :not(summary) { margin-bottom: 14px; }
 .settings-view .shell-details > :empty { margin-bottom: 0; }
-.settings-view .shell-health { margin: 0; }
 .settings-view h4 { margin: 18px 0 0; font-weight: 600; }
 .settings-view .net-scope p + p { margin-top: 8px; }
 .settings-view dl { display: grid; grid-template-columns: minmax(0, 48%) minmax(0, 1fr); gap: 10px 14px; align-items: baseline; }
@@ -45,15 +43,9 @@
   .settings-view section { padding: 16px; }
   .settings-view select { width: 136px; }
   .settings-view dl:has(.settings-mode) { grid-template-columns: minmax(0, 1fr) auto; }
-  .settings-view dd { text-wrap: balance; }
   .settings-view section > * + * { margin-top: 12px; }
 }
 @media (max-height: 650px) {
   .settings-view { padding-block: 10px; }
-  .settings-view section { padding-block: 12px; }
-  .settings-view section > * + * { margin-top: 8px; }
-  .settings-view section > .shell-details > summary { min-height: var(--control); padding-block: 7px; }
-}
-@media (max-width: 859px) {
-  .settings-view { grid-template-columns: minmax(0, 1fr); }
+  .settings-group > summary { min-height: 52px; }
 }

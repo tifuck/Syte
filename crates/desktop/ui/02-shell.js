@@ -191,7 +191,7 @@ window.Desktop = (() => {
       item.open = name === mode;
       return item;
     });
-    modal('Response mode', el('strong', '', byId('effective').textContent),
+    modal('Response mode', el('strong', '', byId('effective').textContent), el('small', '', byId('configured').textContent),
       el('p', '', 'Definitions only. Changing policy requires administrator access outside this window.'),
       ...definitions, button('View settings', () => go('settings')));
   }
@@ -612,7 +612,7 @@ window.Desktop = (() => {
   document.addEventListener('DOMContentLoaded', () => {
     for (const [group, entries] of Object.entries(groups)) {
       const section = byId('sections');
-      section.append(el('h2', '', group));
+      section.append(el('h2', 'sr-only', group));
       for (const [id, label] of Object.entries(entries)) {
         const node = button(label, () => go(id));
         node.prepend(icon(id, 18));

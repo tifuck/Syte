@@ -28,8 +28,8 @@ ordinary Ctrl+K search and bell use records retained in this window, not
 a query of the whole store. The badge and bell count open and reopened
 alerts in range, not Activity, unknown states or incidents.
 
-Overview leads with monitoring status and alerts to review. Choose an alert
-or a bar in **Alerts over time** to investigate. Open **Process map** for
+Overview shows monitoring status and up to three open alerts. Choose an alert
+or expand **Alert history** to investigate a time period. Open **Process map** for
 observed programs grouped by parent, or **Monitoring details** for startup
 checks, sensor totals and gaps. Use the plus and minus controls to show or
 hide details. The status is not a guarantee that the device is safe.
@@ -86,7 +86,7 @@ snapshot; reconnect rather than treating it as an offline view. A failed
 alert continuation can leave previous records visible with a warning.
 Refresh stale or partial results; a missing count is not zero.
 
-Open **Monitoring details** on Overview or **Coverage and alert delivery**
+Open **Monitoring details** on Overview or **Monitoring → Coverage and alert delivery**
 in Settings for required and optional **Coverage checks**.
 **Last successful check** names the [operation](../../docs/architecture/OVERVIEW.md#last-successful-checks)
 when its age is known. This is history at the snapshot, not current health
@@ -99,7 +99,8 @@ losses since startup; recovery cannot account for earlier gaps.
 **Last manual scan** reports matches and gaps, not file names. A complete
 scan can include matches. Queued findings do not confirm stored alerts.
 
-In **Network**, open **Recent activity** and choose **TCP outcomes** or
+In **Network**, expand the sample details or limits next to **Filters**
+for **IP checks** and **Recent activity**. Choose **TCP outcomes** or
 **UDP / DNS**. When reported, **Drop sources** and **Failed stats reads**
 show [gaps since startup](../../docs/architecture/LINUX-SENSORS.md#udp-gaps),
 not counts for the displayed packets. The **UDP** filter in the main list
@@ -113,6 +114,9 @@ For `LNX-C2-0002` (shared-memory path) and
 `LNX-C2-0003` (memfd or deleted executable), compare parent and destination
 with expected builds or updates. Check each rule's effective mode separately.
 Neither confirms when an executable was unlinked.
+
+**Filters** reveals sorting and grouping on Processes, Network and Files
+where available. On Rules it opens status and mode filters.
 
 **Processes** lists observed lifetimes, not a complete inventory. Look for
 a program name, then open **Technical details** for the process ID and
@@ -146,7 +150,7 @@ not establish whether monitoring is active.
 This is a separate, read-only `network.list` snapshot. **Network sample**
 returns to the sampled connections and listeners even when an older agent
 or CLI cannot serve this request. No holder or legacy packet count is
-used to fill in missing evidence. **Settings → Network monitoring → Check network scope** shows
+used to fill in missing evidence. **Settings → Monitoring → Network monitoring → Check network scope** shows
 only the policy, checks, reasons, ages and losses from a fresh network read.
 No option changes collection. An administrator controls `agent.network_monitor`,
 `agent.network_accounting`, `agent.network_detection`, `agent.udp_monitor`,

@@ -28,11 +28,14 @@
   function inventory(data, ctx) {
     const rows = new Map();
     let chainTruncated = false;
+    const binaries = new Map();
     for (const p of data.processes) {
       const id = key(p.key);
       if (!id || rows.has(id)) throw Object.assign(new Error('Invalid or duplicate process key.'), { title: 'Invalid snapshot' });
       const name = text(p.name ?? p.exe ?? 'Unnamed process') || 'Unnamed process';
       const binary = text(p.exe);
+      if (!binaries.has(name)) binaries.set(name, binary);
+      else if (binaries.get(name) !== binary) binaries.set(name, null);
       const uid = text(p.uid);
       const unit = text(p.unit);
       const tty = p.tty != null || p.has_tty === true;
@@ -40,6 +43,7 @@
       rows.set(id, { id, p, name, binary, unit, uid, tty, search, children: [], links: [] });
     }
     for (const row of rows.values()) {
+      row.sameName = binaries.get(row.name) === null;
       const parent = rows.get(key(row.p.parent));
       if (parent && parent !== row) {
         row.parent = parent;
@@ -147,19 +151,14 @@
     name.append(el('strong', '', row.name));
     const byParent = state.group === 'Parent';
     const source = byParent ? groupLabel(row) : context(row);
-    if (source && source !== row.name) {
+    if (source && source !== row.name && (state.group !== 'Binary' || row.binary !== source || row.sameName)) {
       const subtitle = el('small');
       const value = el('bdi', '', source);
       value.dir = 'ltr';
       subtitle.append(value);
       name.append(subtitle);
     }
-    const family = el('span', 'proc-family muted');
-    const related = byParent ? context(row) : row.parent && `Parent: ${row.parent.name}`;
-    if (related) family.append(el('span', '', related));
-    const children = row.children.length;
-    if (children) family.append(el('span', '', children === 1 ? '1 child process' : `${children} child processes`));
-    cell.append(name, family);
+    cell.append(name);
     if (row.links.length) cell.append(el('span', 'proc-matches', matchLabel(row)));
     return cell;
   }
@@ -336,8 +335,7 @@
     const warnings = [];
     if (changed) warnings.push('The host or boot changed. Your previous selection was cleared.');
     if (data.seeding) warnings.push('Syte is still collecting processes at startup.');
-    if (data.incomplete) warnings.push('Some processes may be missing.');
-    if (data.truncated) warnings.push('Only part of the list was returned.');
+    if (data.incomplete || data.truncated) warnings.push('Some processes may be missing.');
     if (chainTruncated) warnings.push('Some alerts have incomplete process chains. Matches may be missing.');
     if (ctx.newerError) warnings.push('Alert matches are unavailable until the alert list refreshes.');
 
@@ -430,10 +428,8 @@
       const b = button(filterNames[name], () => {
         state.filter = name;
         draw();
-        if (toggle.offsetWidth) {
-          expand(false);
-          toggle.focus();
-        }
+        expand(false);
+        toggle.focus();
       });
       if (name === 'Alerts') {
         b.disabled = Boolean(ctx.alertError);

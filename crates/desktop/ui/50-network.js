@@ -402,14 +402,13 @@ const observationScreen = (() => {
     const main = el('span', 'obs-main');
     const service = row.service || 'No service reported';
     const primary = group ? service : row.title;
-    const secondary = group ? row.title : row.file ? row.subtitle : row.service;
     main.append(el('strong', '', primary));
-    if (secondary && secondary !== primary) main.append(el('small', '', secondary));
-    const extra = el('span', 'obs-extra', row.file ? (group ? row.subtitle : service) : row.subtitle);
+    if (group && row.title !== primary) main.append(el('small', '', row.title));
+    const extra = el('span', 'obs-extra', row.file ? row.usage || '' : row.subtitle);
     if (row.peer) extra.append(el('small', '', ` ${row.peer}`));
     const tag = el('span', 'obs-tag', row.size || `${row.tag} · ${row.port}`);
     if (order === 'PID') tag.append(el('small', '', `PID ${row.key.pid}`));
-    else if (row.usage) tag.append(el('small', '', row.usage));
+    cell.title = row.file ? row.subtitle : [row.service, row.peer].filter(Boolean).join(' · ');
     cell.append(main, extra, tag);
     cell.tabIndex = -1;
     cell.setAttribute('aria-pressed', 'false');
@@ -452,7 +451,16 @@ const observationScreen = (() => {
       (selected || list.querySelector('button')).focus();
     }, 'obs-show shell-link'));
     bar.append(field, toggle, options);
-    if (destination) bar.append(destination);
+    if (destination) {
+      disclosure.querySelector('.obs-notes').prepend(destination);
+      const heading = disclosure.querySelector('summary');
+      if (!state && destination.querySelector('.obs-warning')) {
+        heading.classList.add('obs-warning');
+        heading.querySelector('.obs-full').textContent = 'IP check limits';
+        heading.querySelector('.obs-brief').textContent = 'Limits';
+        heading.setAttribute('aria-label', 'IP check limits and sample details');
+      }
+    }
     bar.append(status);
 
     const browser = el('div', 'obs-browser');
@@ -499,7 +507,7 @@ const observationScreen = (() => {
     }
 
     function dismiss(e) {
-      if (!disclosure.contains(e.target)) disclosure.open = false;
+      if (!disclosure.contains(e.target) && !e.target.closest('dialog')) disclosure.open = false;
       if (e.target !== toggle && !options.contains(e.target)) expand(false);
     }
     for (const type of ['pointerdown', 'focusin']) document.addEventListener(type, dismiss, { signal: origin.signal });
@@ -538,7 +546,7 @@ const observationScreen = (() => {
       toggle.textContent = active ? `Filters (${active})` : 'Filters';
       announce(`${state} ${hits.length} of ${rows.length} ${screen.title.toLowerCase()}`);
       primary.textContent = filters.group ? 'Service' : screen.columns[0];
-      extra.textContent = filters.group && screen.route === 'files' ? 'Path' : screen.columns[1];
+      extra.textContent = screen.columns[1];
       columns.hidden = !hits.length;
       const index = hits.findIndex(row => row.id === filters.id);
       if (index < 0) filters.open = false;

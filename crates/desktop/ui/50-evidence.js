@@ -369,6 +369,16 @@ const networkEvidence = (() => {
     controls.setAttribute('role', 'group');
     controls.setAttribute('aria-label', 'Network views');
     const filters = el('div', 'net-line net-filters');
+    const options = el('div', 'net-line');
+    options.id = 'traffic-options';
+    options.hidden = true;
+    const refine = button('Filters', () => {
+      options.hidden = !options.hidden;
+      refine.setAttribute('aria-expanded', String(!options.hidden));
+    });
+    refine.setAttribute('aria-expanded', 'false');
+    refine.setAttribute('aria-controls', options.id);
+    filters.append(refine, options);
     const results = el('div', 'panel net-results');
     const paging = el('div', 'net-line');
     const older = button('Older records', () => load(true));
@@ -393,7 +403,7 @@ const networkEvidence = (() => {
       s.setAttribute('aria-label', label);
       for (const [value, name] of choices) s.append(new Option(name, value));
       s.addEventListener('change', draw);
-      filters.append(s);
+      options.append(s);
       return s;
     }
     const protocol = select('Protocol', [['', 'All protocols'], ['tcp', 'TCP'], ['udp', 'UDP']]);
@@ -539,6 +549,9 @@ const networkEvidence = (() => {
       direction.hidden = dns || activity;
       kind.hidden = !activity;
       span.hidden = !app;
+      refine.hidden = dns;
+      const active = [protocol, direction, kind, span].filter(s => !s.hidden && s.selectedIndex > 0).length;
+      refine.textContent = active ? `Filters (${active})` : 'Filters';
       paging.hidden = tab !== 'History' || !page.next_before;
       seek.hidden = !search.value.trim() && !protocol.value && !direction.value;
       search.placeholder = dns ? 'Requester PID or resolver' : 'Search apps or addresses';

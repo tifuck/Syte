@@ -25,7 +25,7 @@
 
   observationScreen({
     route: 'files', title: 'Program files', detail: 'File details',
-    columns: ['Program file', 'Service', 'Size and process'],
+    columns: ['Program file', 'Usage', 'Size'],
     source: 'Each row shows the program file reported for one process in this sample.',
     scope: 'The same file can appear under several processes. This is not a disk inventory or a history of file changes.',
     note: 'Mode bits describe owner, group and others, not effective access. File owner and group IDs are not reported.',

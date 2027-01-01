@@ -85,7 +85,8 @@ assistive technology and live opt-in behavior still need guest verification.
 ## Recent activity
 
 Run `window.checkObservations()` on Network for each case. At 450×300 and
-1280×800, tab to **Recent activity**, open it with Enter and switch between
+1280×800, open the sample details or limits when rows are present.
+Tab to **Recent activity**, open it with Enter and switch between
 **TCP outcomes** and **UDP / DNS** with the keyboard. Tab to the records,
 scroll to the end and press Escape. Check focus returns to the opener and
 the holder selection is unchanged.

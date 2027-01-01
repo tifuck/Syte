@@ -20,7 +20,11 @@ window.addEventListener('DOMContentLoaded', () => {
         if (document.activeElement !== range || option.textContent !== label || option.label !== (compact ? short : label) ||
             live.textContent !== `${label} · ${count} loaded alerts in selected range`) throw new Error(`Wrong range: ${live.textContent}`);
         const chart = document.querySelector('section.ov-activity');
-        const heading = chart?.querySelector('header > h2');
+        const history = chart?.closest('details');
+        if (!history?.querySelector('summary')?.offsetHeight) throw new Error('Missing alert history control');
+        if (!history.open) history.querySelector('summary').click();
+        if (!history.open) throw new Error('Alert history did not open');
+        const heading = chart.querySelector('header > h2');
         if (!heading?.id || !heading.offsetHeight || heading.textContent !== 'Alerts over time' ||
             chart.getAttribute('aria-labelledby') !== heading.id || document.getElementById(heading.id) !== heading) {
           throw new Error('Activity section not named by its visible heading');
@@ -332,6 +336,11 @@ window.addEventListener('DOMContentLoaded', () => {
           return;
         }
         if (settings) {
+          for (const panel of [page.querySelector('.settings-mode').closest('details'), box.closest('.settings-group')]) {
+            assert(!panel.open && panel.querySelector('summary').offsetHeight, 'Missing settings disclosure');
+            panel.querySelector('summary').click();
+            assert(panel.open, 'Cannot expand policy or monitoring');
+          }
           const terms = [...page.querySelectorAll('dl > dt')].filter(dt => modeLabels.includes(dt.textContent));
           const modes = optional ? ['off', 'off'] : ['audit', 'protect'];
           assert(terms.length === 2 && terms[0].parentElement === terms[1].parentElement, 'Missing or duplicate response modes');

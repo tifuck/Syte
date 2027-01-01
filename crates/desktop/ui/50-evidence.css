@@ -82,7 +82,8 @@
   .net-evidence .net-line h2 { display: none; }
   .net-evidence .net-line button { padding-inline: 8px; font-size: 13px; }
   .net-evidence .net-line select { font-size: 13px; }
-  .net-evidence .net-line input { flex-basis: 100%; }
+  .net-evidence .net-line input { min-width: 0; flex-basis: 120px; }
+  .net-evidence #traffic-options { flex-basis: 100%; }
 }
 @media (max-height: 499px) {
   .net-evidence .net-report summary { min-height: 28px; }
