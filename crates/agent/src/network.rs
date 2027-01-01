@@ -10,9 +10,9 @@ mod journal;
 mod traffic;
 
 pub(crate) use feed::{Feed, Inputs, Sources, Tap, log_lists};
-pub(crate) use health::OutputSample;
 #[cfg(test)]
 pub(crate) use health::SocketCounters;
+pub(crate) use health::{AuthHealth, AuthStatus, OutputSample};
 pub(crate) use history::PendingHistory;
 pub use history::{HistoryRead, Retained};
 
@@ -96,6 +96,8 @@ pub(crate) struct Permit {
     // Set only when names or peer context are part of the value.
     names: Option<u64>,
     context: Option<u64>,
+    // A page check must not outlive consent or its source.
+    auth: Option<AuthStatus>,
 }
 
 impl Permit {
@@ -107,6 +109,7 @@ impl Permit {
             wall_expires: None,
             names: scope.names,
             context: None,
+            auth: None,
         }
     }
 
@@ -117,6 +120,9 @@ impl Permit {
         if scope.stopped
             || scope.generation != self.generation
             || at.as_nanos() >= self.expires
+            || self
+                .auth
+                .is_some_and(|status| scope.auth_status() != Some(status))
             || self
                 .wall_expires
                 .is_some_and(|end| wall.as_unix_nanos() >= end)
@@ -133,10 +139,27 @@ impl Permit {
     }
 }
 
+/// The requested switches, including those represented only by a check on the wire.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Requested {
+    coverage: NetworkCoverage,
+    auth: bool,
+}
+
+impl From<&Config> for Requested {
+    fn from(file: &Config) -> Self {
+        Self {
+            coverage: NetworkCoverage::from(file),
+            auth: file.agent().network_auth,
+        }
+    }
+}
+
 struct Scope {
     settings: NetworkCoverage,
+    auth: Option<Arc<AuthHealth>>,
     // The last valid file, for reporting only. Never widens `settings`.
-    requested: NetworkCoverage,
+    requested: Requested,
     // The packet window that names in this view belong to ([`Names`]).
     names: Option<u64>,
     udp_verified: bool,
@@ -147,10 +170,11 @@ struct Scope {
 }
 
 impl Scope {
-    fn new(settings: NetworkCoverage, since: MonoTime) -> Self {
+    fn new(requested: Requested, since: MonoTime) -> Self {
         Self {
-            requested: settings.clone(),
-            settings,
+            settings: requested.coverage.clone(),
+            auth: requested.auth.then(Arc::default),
+            requested,
             names: None,
             udp_verified: false,
             restricted: false,
@@ -158,6 +182,12 @@ impl Scope {
             since,
             stopped: false,
         }
+    }
+
+    fn auth_status(&self) -> Option<AuthStatus> {
+        self.auth
+            .as_ref()
+            .map(|health| health.status(self.since.as_nanos()))
     }
 
     fn active(&self) -> bool {
@@ -171,6 +201,7 @@ impl Scope {
     fn for_names(&self, epoch: u64) -> Self {
         Self {
             settings: self.settings.clone(),
+            auth: self.auth.clone(),
             requested: self.requested.clone(),
             names: Some(epoch),
             ..*self
@@ -356,7 +387,7 @@ impl Network {
             boot,
             hooks,
             udp_slots: Arc::default(),
-            scope: RwLock::new(Scope::new(NetworkCoverage::from(config), since)),
+            scope: RwLock::new(Scope::new(Requested::from(config), since)),
             inbox: Mutex::default(),
             wake: Condvar::new(),
             journal: Mutex::default(),
@@ -394,10 +425,16 @@ impl Network {
             .generation
     }
 
+    pub(crate) fn auth_health(&self) -> Option<Arc<AuthHealth>> {
+        self.0.scope.read().ok()?.auth.clone()
+    }
+
     /// Whether [`Self::restrict`] would change anything.
     pub(crate) fn narrows(&self, file: &Config) -> bool {
         let scope = self.0.scope.read().unwrap_or_else(PoisonError::into_inner);
-        !scope.stopped && scope.settings.clone().restrict(file)
+        !scope.stopped
+            && ((scope.auth.is_some() && !file.agent().network_auth)
+                || scope.settings.clone().restrict(file))
     }
 
     /// Wait until everything submitted so far was recorded and handed to the
@@ -421,12 +458,16 @@ impl Network {
     /// Expanding an opt-in requires a new worker after restart. With a store,
     /// go through `alerts::NetworkControl`, which also tells the consumers.
     pub fn restrict(&self, file: &Config) -> bool {
+        let mut revoked_auth = false;
         self.change(|s| {
-            s.requested = NetworkCoverage::from(file);
+            s.requested = Requested::from(file);
+            // Authentication is not socket history. Revoke its page permits
+            // and age without losing independently authorized records.
+            revoked_auth = !s.requested.auth && s.auth.take().is_some();
             let changed = s.settings.restrict(file);
             s.restricted |= changed;
             changed
-        })
+        }) || revoked_auth
     }
 
     /// Invalidate even queued evidence on pause. UDP needs fresh verification on resume.
@@ -782,9 +823,17 @@ impl Network {
             seen[Source::History as usize] = now.0.as_nanos();
         }
         self.outputs(&scope, &mut health, &mut page, sample, read);
+        permit.auth = scope.auth_status();
+        if let Some(AuthStatus::Admitted(at)) = permit.auth
+            && at <= now.0.as_nanos()
+            && now.0.as_nanos() - at < LIVE_NS
+        {
+            permit.expires = permit.expires.min(at.saturating_add(LIVE_NS));
+        }
         page.coverage.checks = health::overlay(
             &page.coverage,
             &scope.requested,
+            permit.auth,
             &health,
             &seen,
             now.0.as_nanos(),

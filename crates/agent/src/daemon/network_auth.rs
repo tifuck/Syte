@@ -25,6 +25,7 @@ use syte_sensor_linux::exec::ExecCounters;
 use syte_sensor_linux::procfs::{NS_PER_TICK, parse::parse_stat};
 
 use crate::alerts::{HealthFlags, boot_ns, health_clock};
+use crate::network::{AuthHealth, AuthStatus};
 use crate::runner::MAX_POLL_TIMEOUT;
 use crate::stage::Consumer;
 
@@ -62,9 +63,14 @@ impl Consent {
         std::mem::replace(&mut *enabled, false)
     }
 
-    pub(super) fn sensor(self: &Arc<Self>, exec: Arc<ExecCounters>) -> Box<dyn Sensor> {
+    pub(super) fn sensor(
+        self: &Arc<Self>,
+        exec: Arc<ExecCounters>,
+        health: Arc<AuthHealth>,
+    ) -> Box<dyn Sensor> {
         Box::new(Auth {
             exec,
+            health,
             name: Ident::new("network_auth")
                 .unwrap_or_else(|_| unreachable!("literal sensor name")),
             consent: Arc::clone(self),
@@ -133,6 +139,7 @@ struct Auth {
     name: Ident,
     consent: Arc<Consent>,
     exec: Arc<ExecCounters>,
+    health: Arc<AuthHealth>,
 }
 
 impl Auth {
@@ -160,7 +167,7 @@ impl Sensor for Auth {
         // correlate with. Wait through initial attachment without journal I/O.
         let started = Instant::now();
         let mut journal = None;
-        watch(ctx, &self.consent, || {
+        watch(ctx, &self.consent, &self.health, || {
             if !self.attached() {
                 if journal.is_some() || started.elapsed() >= Duration::from_secs(10) {
                     return Err(SensorError::Failed(MessageText::from(
@@ -172,9 +179,13 @@ impl Sensor for Auth {
             }
             let journal = match &mut journal {
                 Some(reader) => reader,
-                None => journal.insert(journal::Journal::open()?),
+                None => {
+                    let opened = journal::Journal::open()?;
+                    self.health.set(AuthStatus::Waiting);
+                    journal.insert(opened)
+                }
             };
-            journal.next()
+            journal.next(&self.health)
         })
     }
 }
@@ -185,13 +196,24 @@ fn unavailable() -> SensorError {
     ))
 }
 
+// Includes a panic caught by the sensor runner.
+struct Running<'a>(&'a AuthHealth);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.set(AuthStatus::Stopped);
+    }
+}
+
 // None means an idle poll, Some(None) a refused record. Bound work even
 // if the journal supplies a continuous stream of malformed entries.
 fn watch(
     ctx: SensorContext<'_>,
     consent: &Consent,
+    health: &AuthHealth,
     mut next: impl FnMut() -> Result<Option<Option<SensorEvent>>, SensorError>,
 ) -> Result<(), SensorError> {
+    let _running = Running(health);
     let mut burst = 0;
     while !ctx.stop_requested() && consent.enabled() {
         let record = next().inspect_err(|_| {
@@ -200,8 +222,10 @@ fn watch(
         if let Some(event) = record {
             ctx.seen(1);
             if let Some(event) = event.filter(|_| !ctx.stop_requested() && consent.enabled()) {
-                if !ctx.emit(event) {
-                    break;
+                match ctx.try_emit(event) {
+                    Ok(()) => health.set(AuthStatus::Admitted(boot_ns())),
+                    Err(syte_common::SendError::Full) => health.set(AuthStatus::QueueFull),
+                    Err(syte_common::SendError::Closed) => break,
                 }
             } else {
                 ctx.filtered(1);
@@ -613,7 +637,10 @@ mod journal {
             }
         }
 
-        pub(super) fn next(&mut self) -> Result<Option<Option<SensorEvent>>, SensorError> {
+        pub(super) fn next(
+            &mut self,
+            health: &AuthHealth,
+        ) -> Result<Option<Option<SensorEvent>>, SensorError> {
             // SAFETY: live handle owned solely by this thread.
             match unsafe { (self.api.sd_journal_next)(self.handle) } {
                 0 => {
@@ -622,7 +649,10 @@ mod journal {
                     // SAFETY: same handle; wait bounded by the sensor poll budget.
                     match unsafe { (self.api.sd_journal_wait)(self.handle, timeout) } {
                         0 | 1 => (),
-                        2 => self.reset()?, // rotation: no replay across invalidation
+                        2 => {
+                            health.set(AuthStatus::Waiting);
+                            self.reset()?; // rotation: no replay across invalidation
+                        }
                         _ => return Err(unavailable()),
                     }
                     return Ok(None);
@@ -632,13 +662,14 @@ mod journal {
             }
             let now = Clock::now()?;
             if !now.agrees(self.start) {
+                health.set(AuthStatus::Waiting);
                 self.reset()?;
                 return Ok(Some(None));
             }
-            Ok(Some(self.event(now)))
+            Ok(Some(self.event(now, health)))
         }
 
-        fn event(&mut self, now: Clock) -> Option<SensorEvent> {
+        fn event(&mut self, now: Clock, health: &AuthHealth) -> Option<SensorEvent> {
             let (mut mono, mut wall) = (0, 0);
             // SAFETY: valid out slots. A NULL boot-id output requires the
             // current boot (sd_journal_get_monotonic_usec returns -ESTALE otherwise).
@@ -650,14 +681,19 @@ mod journal {
             if !valid {
                 return None;
             }
-            self.report()?.event(
-                self.start,
-                now,
-                mono.checked_mul(1_000)?,
-                wall.checked_mul(1_000)?,
-                process,
-                same_image,
-            )
+            self.report()
+                .or_else(|| {
+                    health.set(AuthStatus::Unstructured);
+                    None
+                })?
+                .event(
+                    self.start,
+                    now,
+                    mono.checked_mul(1_000)?,
+                    wall.checked_mul(1_000)?,
+                    process,
+                    same_image,
+                )
         }
     }
 }
@@ -1063,13 +1099,16 @@ mod tests {
         let mut consumer = gate.guard(Box::new(move |e: Event| tx.send(e.key()).unwrap()));
         consumer.consume_stamped(queued.clone(), None, &HealthFlags::default(), &mut stamps);
         assert_eq!(rx.try_recv().unwrap(), queued.key());
-        watch(ctx, &gate, || {
+        watch(ctx, &gate, &AuthHealth::default(), || {
             assert!(gate.narrow(&off));
             Ok(Some(Some(event.clone())))
         })
         .unwrap();
         assert!(!gate.narrow(&opted_in()) && !gate.enabled());
-        watch(ctx, &gate, || panic!("journal touched after opt-out")).unwrap();
+        watch(ctx, &gate, &AuthHealth::default(), || {
+            panic!("journal touched after opt-out")
+        })
+        .unwrap();
         consumer.consume(queued.clone());
         consumer.consume_stamped(queued, None, &HealthFlags::default(), &mut stamps);
         assert!(rx.try_recv().is_err());
@@ -1079,6 +1118,32 @@ mod tests {
         consumer.consume_stamped(ordinary.clone(), None, &HealthFlags::default(), &mut stamps);
         assert_eq!(rx.try_recv().unwrap(), ordinary.key());
         assert!(sink.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn full_queue_never_marks_a_verified_report_as_admitted() {
+        struct Full;
+        impl EventSink for Full {
+            fn try_send(&self, _: SensorEvent) -> Result<(), SendError> {
+                Err(SendError::Full)
+            }
+        }
+        let gate = Consent::startup(&opted_in()).unwrap();
+        let counters = SensorCounters::new();
+        let stop = StopSignal::new();
+        let health = AuthHealth::default();
+        let ctx = SensorContext::new(&Full, &counters, &stop);
+        let mut event = Some(accepted(report(fields).unwrap()));
+        watch(ctx, &gate, &health, || {
+            if let Some(event) = event.take() {
+                return Ok(Some(Some(event)));
+            }
+            assert_eq!(health.status(0), AuthStatus::QueueFull);
+            stop.request();
+            Ok(None)
+        })
+        .unwrap();
+        assert_eq!(health.status(0), AuthStatus::Stopped);
     }
 
     #[test]
@@ -1094,10 +1159,20 @@ mod tests {
             Some(Some(accepted(report(fields).unwrap()))),
         ]
         .into_iter();
-        let result = watch(ctx, &gate, || records.next().ok_or_else(unavailable));
+        let health = AuthHealth::default();
+        health.set(AuthStatus::Waiting);
+        let result = watch(ctx, &gate, &health, || {
+            if records.len() == 0 {
+                assert!(matches!(health.status(0), AuthStatus::Admitted(t) if t > 0));
+            } else {
+                assert_eq!(health.status(0), AuthStatus::Waiting);
+            }
+            records.next().ok_or_else(unavailable)
+        });
         assert_eq!(result, Err(unavailable()));
+        assert_eq!(health.status(0), AuthStatus::Stopped);
         assert!(!gate.enabled());
-        let counts = counters.status(gate.sensor(Arc::default()).name().clone());
+        let counts = counters.status(gate.sensor(Arc::default(), Arc::default()).name().clone());
         assert_eq!(
             (counts.seen, counts.filtered, counts.sent, counts.dropped),
             (2, 1, 1, 0)
@@ -1105,7 +1180,13 @@ mod tests {
         assert_eq!(sink.0.lock().unwrap().len(), 1);
         let active = Consent::startup(&opted_in()).unwrap();
         stop.request();
-        watch(ctx, &active, || panic!("journal touched after stop")).unwrap();
-        active.sensor(Arc::default()).run(ctx).unwrap();
+        watch(ctx, &active, &AuthHealth::default(), || {
+            panic!("journal touched after stop")
+        })
+        .unwrap();
+        active
+            .sensor(Arc::default(), Arc::default())
+            .run(ctx)
+            .unwrap();
     }
 }

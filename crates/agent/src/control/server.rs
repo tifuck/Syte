@@ -3266,6 +3266,7 @@ fn production_status_has_room_for_opt_ins_and_detects_stopped_workers() {
             "network_monitor",
             "network_detection",
             "network_indicators",
+            "network_auth",
             "network_history",
         ] {
             assert_eq!(
