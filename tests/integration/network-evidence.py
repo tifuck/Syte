@@ -903,20 +903,62 @@ def check_ambiguity(page, local, remote, keys, before, last_send):
             and number(first['at']) < number(second['at']), 'wrong ambiguous DNS socket or caller order')
 
 
-def check_requester(items, send, key, ns):
+def check_requester(page, key, ns, local, remote, opening, start, wire):
+    query, reply, name, qtype, answer = wire
+    items = [d for d in page['dns'] if d['local'] == local and d['remote'] == remote]
+    observed(any('answer' not in item for item in items), 'no DNS question')
+    require(len(items) == 2 and sum('answer' in item for item in items) == 1, 'extra or duplicate DNS evidence')
     question, = [item for item in items if 'answer' not in item]
     response, = [item for item in items if 'answer' in item]
-    require(number(question['at']) <= number(response['at']), 'DNS reply before question')
-    delta = number(send['at']) - number(question['at'])
-    print('  DNS send minus question (ns):', delta, flush=True)
+    asked, answered, sample = number(question['at']), number(response['at']), number(page['at'])
+    require(start <= asked <= answered < asked + 2 * base.SECOND, 'wrong DNS question or reply time')
+    require(response['answer'] == answer and response['ttl_s'] == 5
+            and sample < number(response['expires']) <= answered + 5 * base.SECOND, 'wrong DNS address or TTL')
     for item in items:
+        require(item['question'] == name and item['qtype'] == qtype, 'incorrect DNS question or type')
         if 'requester' in item:
             require(item['requester'] == key and item['netns'] == ns, 'wrong DNS requester or namespace')
-            require(-250_000_000 <= delta <= 0, 'DNS requester outside preceding send window')
-    return all('requester' in item for item in items)
+    clean(page)
+    send = operation(page, 'udp_send', local, remote, 'outbound', 'caller', key, ns, start)
+    check_lifecycle(page, local, send['socket'], key, ns, opening, start)
+    require(send.get('traffic') == dict(source='syscall', sent=str(len(query))), 'wrong DNS send measurement')
+    sent = number(send['at'])
+    print('  DNS send minus question (ns):', sent - asked, flush=True)
+    if not any('requester' in item for item in items):
+        return False
+    require(all('requester' in item for item in items) and key['pid'] > 0
+            and 0 < number(key['start_ns']) <= min(sent, asked), 'partial or impossible DNS requester')
+    checks = base.indexed(page['coverage']['checks'])
+    require('next_before' not in page and not page['gaps']['cursor_lost'] and sample >= asked + 2 * base.SECOND
+            and all(page['coverage'][k] for k in ('udp', 'accounting', 'dns')) and not page['coverage']['paused']
+            and all(checks.get(k, {}).get('state') == 'live' for k in
+                    ('udp_monitor', 'network_accounting', 'dns_queries', 'dns_requester'))
+            and checks['dns_requester']['reason'] == 'sends_complete', 'incomplete DNS observation window')
+
+    # The single query uses an exclusive client. Count competing returns
+    # before checking caller, socket or length, including unknown callers.
+    calls = [r['fact'] for r in page['records'] if r['boot_id'] == page['boot_id']
+             and r['fact']['connection'].get('local') == local]
+    reads = [fact for fact in calls if fact['phase'] == 'udp_receive']
+    require(sum(f['phase'] == 'udp_send' for f in calls) == 1 and len(reads) <= 1, 'ambiguous DNS operations')
+    skew = 250_000_000
+    if sent <= asked or not reads:
+        require(asked - skew <= sent <= asked, 'DNS requester outside preceding send window')
+    else:
+        # A late return is not proof by proximity. A successful recvfrom
+        # can itself precede the reply packet's observation by the worker.
+        require(reads[0]['connection'].get('remote') == remote and reads[0]['actor'] == 'caller'
+                and reads[0].get('socket') == send['socket'], 'unverified DNS receive peer, caller or socket')
+        read = operation(page, 'udp_receive', local, remote, 'inbound', 'caller', key, ns, start)
+        require(sent <= answered <= asked + skew and sent <= number(read['at']) <= asked + skew,
+                'DNS corroboration outside drained window')
+        require(read.get('traffic') == dict(source='syscall', received=str(len(reply))), 'wrong DNS receive length')
+        print('  DNS late return corroborated by one measured receive:', len(reply), 'bytes', flush=True)
+    return True
 
 
 def dns(reader, family, ambiguous=False):
+    opening = now()
     with socket.socket(family, socket.SOCK_DGRAM) as client, socket.socket(family, socket.SOCK_DGRAM) as sink:
         base.loopback_sender(client)
         sink.settimeout(4)
@@ -926,7 +968,8 @@ def dns(reader, family, ambiguous=False):
             if error.errno == errno.EADDRINUSE:
                 raise Unavailable('exclusive loopback UDP/53 unavailable') from error
             raise
-        query, reply, name, qtype, answer = dns_payload(family, ambiguous)
+        wire = dns_payload(family, ambiguous)
+        query, reply, name, qtype, _ = wire
         local, remote = base.endpoint(client), base.endpoint(sink)
         before = reader.page()['gaps'].get('dns') if reader.scope['dns'] else None
         start = now()
@@ -967,17 +1010,8 @@ def dns(reader, family, ambiguous=False):
         page = reader.wait(lambda p: any('answer' in d for d in matching(p)) and rows(p, 'udp_send', *background),
                            'missing DNS reply or concurrent local UDP control', 4, required=True)
         operation(page, 'udp_send', *background, 'outbound', 'caller', key, reader.ns, start)
-        items = matching(page)
-        observed(any('answer' not in item for item in items), 'no DNS question')
-        require(len(items) == 2, 'extra or duplicate DNS evidence')
-        for item in items:
-            require(item['question'] == name and item['qtype'] == qtype and number(item['at']) >= start,
-                    'incorrect DNS question or time')
-        send = operation(page, 'udp_send', local, remote, 'outbound', 'caller', key, reader.ns, start)
-        credited = check_requester(items, send, key, reader.ns)
-        response, = [d for d in items if 'answer' in d]
-        require(response['answer'] == answer and response['ttl_s'] == 5, 'wrong DNS address or TTL')
-        clean(page)
+        credited = check_requester(page, key, reader.ns, local, remote, opening, start, wire)
+        response, = [d for d in matching(page) if 'answer' in d]
         expires = number(response['expires'])
         time.sleep(max(0, (expires - now()) / base.SECOND) + 0.1)
         require(not any('answer' in d for d in matching(reader.page())), 'DNS answer survived TTL')

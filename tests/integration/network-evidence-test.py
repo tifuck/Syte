@@ -41,6 +41,31 @@ def page(scope, *records):
                 gaps=dict(cursor_lost=False, **dict.fromkeys(net.GAPS, '0')))
 
 
+def dns_page(sent, received=None):
+    query, reply, name, qtype, answer = net.dns_payload(socket.AF_INET6)
+    opened = record(1, 'udp_open', PARENT, at='6', connection=dict(protocol='udp'))
+    bind = record(2, 'udp_bind', PARENT, at='7', connection=dict(protocol='udp', local=LOCAL))
+    send = record(3, 'udp_send', PARENT, at=sent, traffic=dict(source='syscall', sent=str(len(query))))
+    data = page(net.DNS, send, bind, opened)
+    if received is not None:
+        read = record(4, 'udp_receive', PARENT, at=received, traffic=dict(source='syscall', received=str(len(reply))),
+                      connection=dict(send['fact']['connection'], direction='inbound'))
+        data['records'].insert(0, read)
+    data['at'] = '2250000010'
+    question = dict(at='250000010', local=LOCAL, remote=PEER, question=name, qtype=qtype, requester=PARENT, netns='42')
+    response = dict(question, at='250000020', answer=answer, ttl_s=5, expires='5250000020')
+    data['dns'] = [response, question]
+    for source in ('udp_monitor', 'network_accounting', 'dns_queries', 'dns_requester'):
+        reason = 'sends_complete' if source == 'dns_requester' else 'attached'
+        data['coverage']['checks'].append(dict(name=source, state='live', reason=reason, required=False))
+    return data
+
+
+def requester(data, key=PARENT):
+    with redirect_stdout(io.StringIO()):
+        return net.check_requester(data, key, '42', LOCAL, PEER, 6, 8, net.dns_payload(socket.AF_INET6))
+
+
 def validate(data, scope, **params):
     net.check_page(data, scope, 'current', 0, params)
 
@@ -371,18 +396,77 @@ class EvidenceChecks(unittest.TestCase):
                     validate(data, net.DNS)
 
     def test_dns_only_preceding_send_can_support_requester(self):
-        question = dict(at='250000010', requester=PARENT, netns='42')
-        reply = dict(question, at='250000020', answer='192.0.2.8')
-        with redirect_stdout(io.StringIO()):
-            for at in ('10', '250000010'):
-                self.assertTrue(net.check_requester([reply, question], dict(at=at), PARENT, '42'))
-            for at in ('9', '250000011'):
-                with self.assertRaisesRegex(RuntimeError, 'preceding send'):
-                    net.check_requester([reply, question], dict(at=at), PARENT, '42')
-            with self.assertRaisesRegex(RuntimeError, 'wrong DNS requester'):
-                net.check_requester([reply, question], dict(at='10'), CHILD, '42')
-            del question['requester'], reply['requester']
-            self.assertFalse(net.check_requester([reply, question], dict(at='250000011'), PARENT, '42'))
+        for at in ('10', '250000010'):
+            self.assertTrue(requester(dns_page(at)))
+        for at in ('9', '250000011'):
+            with self.assertRaisesRegex(RuntimeError, 'preceding send'):
+                requester(dns_page(at))
+        with self.assertRaisesRegex(RuntimeError, 'wrong DNS requester'):
+            requester(dns_page('10'), CHILD)
+        data = dns_page('250000011')
+        for item in data['dns']:
+            del item['requester']
+        self.assertFalse(requester(data))
+
+    def test_dns_late_send_requires_an_independent_measured_reply(self):
+        for stamp in ('250000011', '250000019', '250000021', '500000010'):
+            data = dns_page('250000011', stamp)
+            validate(data, net.DNS)
+            self.assertTrue(requester(data))
+
+    def test_dns_late_send_rejects_missing_or_conflicting_receipts(self):
+        late = '250000011'
+        with self.assertRaisesRegex(RuntimeError, 'preceding send'):
+            requester(dns_page(late))
+        inbound = dict(protocol='udp', direction='inbound', local=LOCAL, remote=PEER)
+        for change in (dict(socket=dict(SOCK, lifetime='91')), dict(socket=dict(SOCK, netns='43')),
+                       dict(process=dict(PARENT, start_ns='4')), dict(actor='unknown'), dict(peer_source='connected_socket'),
+                       dict(connection=dict(inbound, remote=LOCAL)), dict(connection=dict(inbound, local=PEER)),
+                       dict(traffic={}), dict(traffic=dict(source='syscall', received='1')),
+                       dict(at='250000010'), dict(at='500000011')):
+            data = dns_page(late, '250000021')
+            data['records'][0]['fact'].update(change)
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                requester(data)
+        with self.assertRaisesRegex(RuntimeError, 'drained window'):
+            requester(dns_page('250000021', '250000022'))
+        data = dns_page(late, '250000021')
+        data['records'].insert(0, dict(data['records'][0], seq='5'))
+        with self.assertRaisesRegex(RuntimeError, 'ambiguous DNS'):
+            requester(data)
+        data = dns_page(late, '250000021')
+        data['dns'][0].update(at='500000011', expires='5500000011')
+        with self.assertRaisesRegex(RuntimeError, 'drained window'):
+            requester(data)
+
+    def test_dns_neither_order_can_ignore_identity_loss_or_ambiguity(self):
+        for sent in ('250000009', '250000011'):
+            for change in (dict(process=dict(PARENT, start_ns='4')), dict(socket=dict(SOCK, lifetime='91')),
+                           dict(socket=dict(SOCK, netns='43')), dict(peer_source='connected_socket'),
+                           dict(traffic=dict(source='syscall', sent='1'))):
+                data = dns_page(sent, '250000021')
+                data['records'][1]['fact'].update(change)
+                with self.subTest(sent=sent, change=change), self.assertRaises(RuntimeError):
+                    requester(data)
+            data = dns_page(sent, '250000021')
+            competing = dict(data['records'][1]['fact'], actor='unknown')
+            del competing['process']
+            data['records'].insert(0, dict(boot_id='current', seq='5', fact=competing))
+            with self.assertRaisesRegex(RuntimeError, 'duplicate udp_send'):
+                requester(data)
+            data = dns_page(sent, '250000021')
+            for bad in (dict(data, at='2250000009'), dict(data, next_before='1'),
+                        dict(data, gaps=dict(data['gaps'], ring='1')), dict(data, dns=data['dns'] * 2),
+                        dict(data, coverage=dict(data['coverage'], accounting=False))):
+                with self.assertRaises(RuntimeError):
+                    requester(bad)
+            data['coverage']['checks'][-1].update(state='unknown', reason='sends_incomplete')
+            with self.assertRaisesRegex(RuntimeError, 'incomplete DNS observation'):
+                requester(data)
+            data = dns_page(sent, '250000021')
+            data['dns'][0]['expires'] = data['at']
+            with self.assertRaisesRegex(RuntimeError, 'TTL'):
+                requester(data)
 
     def test_ambiguous_dns_requires_gap_and_no_false_requester(self):
         data = page(net.DNS, record(2, 'udp_send', CHILD, at='75'), record(1, 'udp_send', PARENT))
