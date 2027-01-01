@@ -3,22 +3,24 @@
 Use the restricted user NIC (restrict=on; only the runner's SSH forward), no
 --keep. Stock release with require-exec-sensor, both binaries and rules from
 the same checkout. SHA is the verified embedded object SHA-256; IMAGE_PIN is
-the Debian image SHA-512. Needs BTF, iproute2, Python sqlite3, an ext/XFS/
-Btrfs root and free loopback UDP/53. Stages root-owned copies at installed
-paths in the guest, not a package installer or service-manager test.
+the Debian image SHA-512. Needs BTF, iproute2, dummy interfaces, Python 3.13
+with sqlite3 and netns support, an ext/XFS/Btrfs root and free loopback UDP/53.
+Stage 6 reserves 65 seconds for five 13-second gaps, plus setup and readback.
+Stages root-owned copies at installed paths in the guest, not a package
+installer or service-manager test.
 
-sh scripts/vm-test.sh --accel kvm --check --pin "$IMAGE_PIN" --timeout 480 debian13 \
+sh scripts/vm-test.sh --accel kvm --check --pin "$IMAGE_PIN" --timeout 600 debian13 \
   "$B/syte-agent" "$B/syte-ctl" rules tests/integration/network-visibility.py \
   tests/integration/network-evidence.py tests/integration/network-detection.py \
-  -- setsid --fork --wait timeout -k 20 440 env \
+  -- setsid --fork --wait timeout -k 20 560 env \
   AGENT_SUM="$(sha256sum < "$B/syte-agent" | cut -d' ' -f1)" \
   CTL_SUM="$(sha256sum < "$B/syte-ctl" | cut -d' ' -f1)" \
   PACK_SUM="$(sha256sum < rules/pack.manifest | cut -d' ' -f1)" \
   python3 -I -B network-detection.py --in-disposable-vm "$SHA"
 
 0 all checks passed, 1 contradiction or harness failure, 2 missing evidence.
-First-peer and periodic findings are transient. Without per-signal evidence
-this test reports them UNAVAILABLE even if their inputs and no-alert checks pass.
+Activity is transient. Check the notification input stream (not a desktop),
+the stored alert and incident inventories, and the raw page against both CLI views.
 """
 
 import datetime
@@ -28,6 +30,7 @@ import json
 import os
 import re
 import runpy
+import select
 import signal
 import socket
 import sqlite3
@@ -49,6 +52,8 @@ CONFIG, CONTROL = ETC / 'agent.toml', RUN / 'ctl.sock'
 APPROVAL = ETC / 'network-indicators.approved'
 ORDINARY = ETC / 'rules.d/local-ordinary.ioc.txt'
 LOCAL, LISTED, EXTRA, DOC = '127.0.0.1', '127.0.0.2', '127.0.0.3', '192.0.2.77'
+SOURCE = '192.0.2.78'
+PEERS = (DOC, *(f'192.0.2.{i}' for i in range(100, 132)))
 DIRECT = 'LNX-C2-0001'
 TITLE = 'Network connection with an IP address on an indicator list'
 DETECT = dict(net.TCP, detection=True)
@@ -262,6 +267,7 @@ class Session:
 
         wait(ready, 'TCP sensor, requested datagram monitor or store unavailable')
         self.generation = None
+        self.reported_activity = False
         if scope['enabled']:
             observed('alerts.network_observed' in values, 'network detection not connected to alert path')
             page = self.page()
@@ -278,6 +284,10 @@ class Session:
         if self.generation is None:
             self.generation = generation
         net.check_page(data, self.scope, self.boot, self.generation, {})
+        check_scope(data)
+        if self.scope['detection'] and not data['coverage']['paused']:
+            require('activity' in data or not self.reported_activity, 'activity field disappeared')
+            self.reported_activity = 'activity' in data
         require(not data['gaps']['cursor_lost'] and not data['coverage']['paused'], 'network page lost or paused')
         return data
 
@@ -287,12 +297,12 @@ class Session:
     def consumed(self, minimum=1):
         wait(lambda: status()[1]['alerts.network_observed'] >= minimum, 'no detector input evidence')
 
-    def opt_out(self):
+    def opt_out(self, scope=net.OFF):
         generation = base.number(ctl('config', 'show')['generation'])
-        configure(self.state, net.OFF)
+        configure(self.state, scope)
         self.agent.send_signal(signal.SIGHUP)
         wait(lambda: base.number(ctl('config', 'show')['generation']) == generation + 1, 'opt-out reload refused')
-        old, self.generation, self.scope = self.generation, None, net.OFF
+        old, self.generation, self.scope = self.generation, None, scope
         self.page()
         require(self.generation > old, 'network generation not invalidated')
 
@@ -333,11 +343,14 @@ def running(state, scope):
 
 
 def local_socket(address=LOCAL, port=0, kind=socket.SOCK_STREAM):
-    require(address in (LOCAL, LISTED, EXTRA, DOC), 'unexpected fixture address')
+    require(address in (LOCAL, LISTED, EXTRA, SOURCE, *PEERS), 'unexpected fixture address')
     sock = socket.socket(socket.AF_INET, kind)
     try:
         sock.settimeout(4)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b'lo\0')
+        if address.startswith('127.'):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b'lo\0')
+        else:
+            require(not os.path.samefile('/proc/self/ns/net', '/proc/1/ns/net'), 'expected isolated network')
         sock.bind((address, port))
         return sock
     except BaseException:
@@ -346,7 +359,7 @@ def local_socket(address=LOCAL, port=0, kind=socket.SOCK_STREAM):
 
 
 def refuse(reserved):
-    with local_socket() as caller:
+    with local_socket(SOURCE if reserved.getsockname()[0] == DOC else LOCAL) as caller:
         require(caller.connect_ex(reserved.getsockname()) == errno.ECONNREFUSED, 'expected local refusal')
         return base.endpoint(caller)
 
@@ -426,6 +439,7 @@ def connected(state):
         require(sent['peer_source'] == 'connected_socket' and sent['socket'] == received['socket'],
                 'wrong connected send evidence')
         item, = settle(['network:listed-peer'])
+        session.page()  # A listed loopback peer must still not become first-peer activity.
         p = verify_alert(item, session.boot, 'network:listed-peer', 'medium')
         require(item['alert']['proc']['key'] == session.owner and 'UDP send' in p['title']
                 and 'connected socket' in p['title'] and p['evidence']['connections'] == [sent['connection']],
@@ -433,28 +447,45 @@ def connected(state):
 
 
 @contextmanager
-def local_route():
-    # A guest-only local route, not an interface address; no packet leaves lo.
-    def route(action):
-        sp.run(['/usr/sbin/ip', '-4', 'route', action, 'local', DOC + '/32', 'dev', 'lo'], check=True, timeout=5)
-    route('add')
+def dummy_network(addresses=(DOC,)):
+    # Only the single-threaded controller moves. The agent stays in the guest's
+    # initial namespace. Every destination is assigned locally before any send.
+    def ip(*args):
+        sp.run(['/usr/sbin/ip', *args], check=True, timeout=5)
+
+    original = os.open('/proc/self/ns/net', os.O_RDONLY)
     try:
-        yield
+        os.unshare(os.CLONE_NEWNET)
+        try:
+            require([name for _, name in socket.if_nameindex()] == ['lo'], 'unexpected interface')
+            ip('link', 'set', 'lo', 'up')
+            ip('link', 'add', 'fixture0', 'type', 'dummy')
+            ip('link', 'set', 'fixture0', 'up')
+            for addr in (SOURCE, *addresses):
+                ip('address', 'add', addr + '/32', 'dev', 'fixture0')
+            yield str(os.stat('/proc/self/ns/net').st_ino)
+        finally:
+            os.setns(original, os.CLONE_NEWNET)
     finally:
-        route('del')
+        os.close(original)
 
 
 def failures(state):
     lists()
-    with local_route(), running(state, DETECT) as session, local_socket(DOC) as target:
+    with running(state, DETECT) as session, dummy_network() as ns, local_socket(DOC) as target:
         peer = base.endpoint(target)
         lifetimes = set()
+        first_at = None
         for i in range(5):
             local = refuse(target)
             fact, = session.find('failed', local, peer)
-            require(fact['process'] == session.owner and fact['connection']['direction'] == 'outbound',
+            require(fact['socket']['netns'] == ns and fact['process'] == session.owner
+                    and fact['connection']['direction'] == 'outbound',
                     'wrong refused actor')
             lifetimes.add(fact['socket']['lifetime'])
+            if i == 0:
+                attempt, = session.find('attempt', local, peer)
+                first_at = attempt['at']
             if i == 3:
                 session.consumed(4)
                 settle([])
@@ -462,39 +493,144 @@ def failures(state):
         item, = settle(['network:failures'])
         p = verify_alert(item, session.boot, 'network:failures', 'low')
         require(p['evidence']['connections'][0]['remote'] == peer, 'wrong failure peer')
+        page = session.page()
+        if 'activity' in page:
+            row, = page['activity']
+            require(row['kind'] == 'first_peer' and row['at'] == first_at and row['peer'] == peer
+                    and row['protocol'] == 'tcp' and 'peer_source' not in row and row['netns'] == ns
+                    and row['process'] == session.owner, 'wrong TCP first contact')
+            activity_cli(page)
 
 
 def periodic_window(times):
     require(len(times) == 6, 'need six periodic sends')
     gaps = [b - a for a, b in zip(times, times[1:])]
-    observed(all(10 * base.SECOND <= gap <= 300 * base.SECOND and abs(gap - gaps[0]) <= gaps[0] // 20
-                 for gap in gaps), 'insufficient periodic timing precision')
+    require(all(10 * base.SECOND <= gap <= 300 * base.SECOND and abs(gap - gaps[0]) <= gaps[0] // 20
+                for gap in gaps), 'insufficient periodic timing precision')
+
+
+def check_scope(page):
+    scope = page['coverage']
+    if scope['paused'] or not scope['enabled'] or not scope['detection']:
+        require('activity' not in page, 'activity exposed outside detection scope')
+    if 'activity' in page:
+        require(base.number(page['gaps']['activity']) == 0, 'activity lost')
+        previous = base.number(page['at'])
+        for row in net.bounded(page['activity'], 64):
+            at = base.number(row['at'])
+            require(0 < at <= previous and base.number(page['at']) - at < 1800 * base.SECOND,
+                    'stale or out-of-order activity')
+            require(not row['peer'].startswith(('127.', '[::1]:', '[::ffff:127.')), 'loopback activity')
+            previous = at
+
+
+def check_pattern(page, owner, ns, port, times, contacts=1):
+    check_scope(page)
+    periodic_window(times)
+    rows = page['activity']
+    # Per-process omissions count displaced rows once, not once per visible
+    # contact. Beyond 32 distinct peers the count is only a lower bound.
+    known = min(32, contacts)
+    omitted = max(0, known - 8)
+    peers = PEERS[omitted:known][::-1]
+    expected = [('first_peer', p) for p in peers]
+    expected.insert(len(peers) - int(DOC in peers), ('periodic', DOC))
+    require(len(rows) == len(expected), 'missing or duplicate activity')
+    for row, (kind, address) in zip(rows, expected, strict=True):
+        require(row['kind'] == kind and row['process'] == owner and row['netns'] == ns
+                and row['protocol'] == 'udp' and row['peer'] == f'{address}:{port}'
+                and row['peer_source'] == 'message', 'wrong activity source, peer or caller')
+        first = kind == 'first_peer'
+        require(base.number(row.get('omitted', '0')) == (omitted if first else 0)
+                and row.get('incomplete', False) is (first and contacts > 32), 'wrong per-process omissions')
+        if first:
+            require({'started', 'interval_ns', 'samples'}.isdisjoint(row), 'period fields on first peer')
+            if address == DOC:
+                require(base.number(row['at']) == times[0], 'wrong first contact time')
+        else:
+            require(base.number(row['started']) == times[0] and base.number(row['at']) == times[-1]
+                    and base.number(row['interval_ns']) == times[1] - times[0]
+                    and type(row['samples']) is int and row['samples'] == len(times) >= 6,
+                    'periodic evidence disagrees with measured sends')
+
+
+def check_quiet(boot, incidents, counts, readable):
+    require(incidents['boot_id'] == boot and incidents['incidents'] == []
+            and incidents['more'] is False, 'activity created an incident')
+    require(all(counts['alerts.' + key] == 0 for key in ('raised', 'stored', 'published', 'publish_failed'))
+            and not readable, 'activity reached notification feed or feed lost')
+
+
+@contextmanager
+def quiet_feed(session):
+    # Subscribe to the same live stream used for notifications. A disconnect
+    # or a loss message is not a successful silence check.
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(5)
+        client.connect(str(CONTROL))
+        client.sendall(b'{"v":1,"id":"1","type":"alerts.tail","body":{}}\n')
+        with client.makefile('rb', buffering=0) as stream:
+            reply = json.loads(stream.readline(4096))
+            require(reply['v'] == 1 and reply['id'] == '1' and reply['type'] == 'subscribed'
+                    and reply['body']['boot_id'] == session.boot, 'notification subscription failed')
+            yield
+            settle([])
+            check_quiet(session.boot, ctl('incidents', 'list'), status()[1], select.select([client], [], [], 0.2)[0])
+
+
+def activity_run(session, sender, ns):
+    start, port = time.monotonic(), 0
+    for i in range(6):
+        time.sleep(max(0, start + 13 * i - time.monotonic()))
+        with local_socket(DOC, port, socket.SOCK_DGRAM) as sink:
+            port = sink.getsockname()[1]
+            net.message(sender, sink, 73, to=sink.getsockname(), named=True)
+        if i == 4:
+            time.sleep(1.2)
+            require(not any(r['kind'] == 'periodic' for r in session.page().get('activity', [])),
+                    'periodic finding before six sends')
+    time.sleep(1.2)
+    page = session.page()
+    sends = net.rows(page, 'udp_send', base.endpoint(sender), f'{DOC}:{port}')
+    require(len(sends) == 6 and all(f['process'] == session.owner and f['actor'] == 'caller'
+                                  and f['socket']['netns'] == ns and f['peer_source'] == 'message' for f in sends),
+            'missing or misattributed periodic inputs')
+    times = sorted(base.number(f['at']) for f in sends)
+    periodic_window(times)
+    if 'activity' not in page:
+        return port, False
+    check_pattern(page, session.owner, ns, port, times)
+    activity_cli(page)
+    # Exercise exact displacement and the detector limit separately, keeping
+    # the same port and operation so this does not trigger a service change.
+    for count, address in enumerate(PEERS[1:], 2):
+        with local_socket(address, port, socket.SOCK_DGRAM) as sink:
+            net.message(sender, sink, 73, to=sink.getsockname(), named=True)
+        if count in (9, 33):
+            time.sleep(1.2)
+            page = session.page()
+            check_pattern(page, session.owner, ns, port, times, count)
+            activity_cli(page)
+    return port, True
 
 
 def pattern(state):
     lists()
-    with local_route(), running(state, UDP) as session, local_socket(kind=socket.SOCK_DGRAM) as sender:
-        start, port = time.monotonic(), 0
-        # Six sends, 13 s apart. Rebinding the same service spans >60 s
-        # before a new bind. Keep both the actor and namespace unchanged.
-        for i in range(6):
-            time.sleep(max(0, start + 13 * i - time.monotonic()))
-            with local_socket(DOC, port, socket.SOCK_DGRAM) as sink:
-                port = sink.getsockname()[1]
-                net.message(sender, sink, 73, to=sink.getsockname(), named=True)
-                if i == 5:
-                    with local_socket(DOC, 0, socket.SOCK_DGRAM) as changed:
-                        session.find('udp_bind', base.endpoint(changed))
-        page = session.page()
-        sends = net.rows(page, 'udp_send', base.endpoint(sender), f'{DOC}:{port}')
-        observed(len(sends) == 6, 'periodic inputs missing')
-        require(all(f['process'] == session.owner for f in sends), 'periodic caller changed')
-        periodic_window(sorted(base.number(f['at']) for f in sends))
+    with (running(state, UDP) as session, dummy_network(PEERS) as ns,
+          local_socket(SOURCE, kind=socket.SOCK_DGRAM) as sender):
+        require(ns != session.ns, 'traffic not isolated')
+        with quiet_feed(session):
+            port, reported = activity_run(session, sender, ns)
+        # Only after the no-alert check, change the mature bind baseline.
+        new_port = next(p for p in range(41000, 41003) if p not in (port, sender.getsockname()[1]))
+        with local_socket(DOC, new_port, socket.SOCK_DGRAM) as changed:
+            session.find('udp_bind', base.endpoint(changed))
         session.consumed(6)
         item, = settle(['network:udp-bind-change'])
         verify_alert(item, session.boot, 'network:udp-bind-change', 'info')
-        print('PASS 6 bind info, periodic inputs and no persisted novelty or periodic alerts', flush=True)
-        raise net.Unavailable('first-peer and periodic are transient; no per-finding runtime counters')
+        observed(reported, 'network.list omitted activity')
+        session.opt_out(net.UDP)
+        activity_cli(session.page())
 
 
 def dns(state):
@@ -561,6 +697,41 @@ def history(state, opt_out=False):
         require(status()[1]['alerts.raised'] == 0, 'history replayed into detection')
 
 
+def compare_activity(raw, parsed, text):
+    require(('activity' in raw) == ('activity' in parsed) and raw.get('activity') == parsed.get('activity'),
+            'CLI JSON activity differs from network.list')
+    loss = raw['gaps'].get('activity')
+    require(parsed['gaps'].get('activity') == loss and f' activity={loss or "unknown"} cursor_lost=' in text,
+            'CLI activity gap mismatch')
+    shown = re.findall(r'^  \S+ ((?:first_peer|periodic) at_ns=[^\n]+\n    process=[^\n]+)$', text, re.M)
+    if 'activity' not in raw:
+        reason = ('unavailable, not reported by this agent' if raw['coverage']['detection']
+                  else 'not available, detection is off')
+        require(not shown and 'Activity: ' + reason in text, 'CLI wrong activity availability')
+        return
+    rows = raw['activity']
+    require(f'Activity: {len(rows)}/{len(rows)} informational, not alerts or verdicts' in text,
+            'CLI activity count or label mismatch')
+    expected = []
+    for row in rows:
+        proc = row['process']
+        line = f'{row["kind"]} at_ns={row["at"]} {row["protocol"]} peer={row["peer"]}'
+        if row['protocol'] == 'udp':
+            line += f' peer_source={row["peer_source"]}'
+        line += f' netns={row["netns"]}\n    process={raw["boot_id"]}/{proc["pid"]}@{proc["start_ns"]}'
+        line += ' exe_id=' + row.get('executable', 'unknown')
+        if row['kind'] == 'periodic':
+            line += f' started_ns={row["started"]} interval_ns={row["interval_ns"]} samples={row["samples"]}'
+        if row.get('incomplete') or base.number(row.get('omitted', '0')):
+            line += ' omitted_for_process=' + ('>=' if row.get('incomplete') else '') + row.get('omitted', '0')
+        expected.append(line)
+    require(shown == expected, 'CLI text activity differs from network.list')
+
+
+def activity_cli(page):
+    compare_activity(page, ctl('network'), command('network'))
+
+
 def compare_cli(raw, parsed, text):
     for name in ('boot_id', 'generation', 'records', 'traffic', 'dns', 'gaps', 'next_before'):
         require(raw.get(name) == parsed.get(name), 'CLI JSON differs from network.list: ' + name)
@@ -571,7 +742,9 @@ def compare_cli(raw, parsed, text):
         require(raw['coverage'][key] == parsed['coverage'][key], 'CLI policy mismatch')
     expected = ' '.join(f'{k}={str(raw["coverage"][k]).lower()}' for k in policy)
     require('Policy (not coverage): ' + expected + '\n' in text, 'CLI text policy mismatch')
-    gaps = ' '.join(f'{k}={str(raw["gaps"].get(k, "unknown")).lower()}' for k in (*net.GAPS, 'cursor_lost'))
+    compare_activity(raw, parsed, text)
+    names = (*net.GAPS, 'activity', 'cursor_lost')
+    gaps = ' '.join(f'{k}={str(raw["gaps"].get(k, "unknown")).lower()}' for k in names)
     require('Gaps: ' + gaps + '\n' in text, 'CLI text gap mismatch')
 
     def sources(page):

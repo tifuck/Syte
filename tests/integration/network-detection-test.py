@@ -66,10 +66,88 @@ class DetectionChecks(unittest.TestCase):
         for gap in (10, 13, 300):
             detect.periodic_window([n * gap * detect.base.SECOND for n in range(6)])
         for times in ([0, 9, 18, 27, 36, 45], [0, 20, 40, 60, 80, 102], [0, 301, 602, 903, 1204, 1505]):
-            with self.assertRaises(detect.net.Unavailable):
+            with self.assertRaisesRegex(RuntimeError, 'timing precision'):
                 detect.periodic_window([t * detect.base.SECOND for t in times])
         with self.assertRaisesRegex(RuntimeError, 'six'):
             detect.periodic_window(list(range(5)))
+
+    def activity(self):
+        times = [(1 + i * 13) * detect.base.SECOND for i in range(6)]
+        first = dict(kind='first_peer', process=OWNER, at=str(times[0]), wall='100', netns='42',
+                     protocol='udp', peer='192.0.2.77:45300', peer_source='message')
+        periodic = dict(first, kind='periodic', at=str(times[-1]), started=str(times[0]),
+                        interval_ns=str(13 * detect.base.SECOND), samples=6)
+        data = dict(boot_id=BOOT, at=str(times[-1] + 1000), activity=[periodic, first],
+                    coverage=dict(detect.UDP, paused=False), gaps=dict(activity='0'))
+        return data, (OWNER, '42', 45300, times)
+
+    def test_activity_matches_only_the_measured_run(self):
+        data, args = self.activity()
+        detect.check_pattern(data, *args)
+        for change in (dict(samples=5), dict(interval_ns='1'), dict(started='2'), dict(netns='41'),
+                       dict(process=dict(OWNER, start_ns='1')), dict(peer_source='connected_socket'),
+                       dict(protocol='tcp'), dict(kind='first_peer'), dict(peer='127.0.0.1:45300')):
+            bad = copy.deepcopy(data)
+            bad['activity'][0].update(change)
+            with self.assertRaises(RuntimeError):
+                detect.check_pattern(bad, *args)
+        with self.assertRaisesRegex(RuntimeError, 'activity lost'):
+            detect.check_pattern(dict(data, gaps=dict(activity='1')), *args)
+        with self.assertRaisesRegex(RuntimeError, 'missing'):
+            detect.check_pattern(dict(data, activity=[]), *args)
+
+    def test_displacement_and_peer_saturation_are_separate_from_page_loss(self):
+        for count, hidden in ((9, 1), (33, 24)):
+            data, args = self.activity()
+            periodic, first = data['activity']
+            peers = detect.PEERS[hidden:hidden + 8][::-1]
+            data['activity'] = [dict(first, peer=f'{peer}:45300', at=str(args[-1][-1] + 10 - i),
+                                     omitted=str(hidden), incomplete=count == 33)
+                                for i, peer in enumerate(peers)] + [periodic]
+            detect.check_pattern(data, *args, count)
+            for change in (dict(omitted='0'), dict(incomplete=count != 33)):
+                bad = copy.deepcopy(data)
+                bad['activity'][2].update(change)
+                with self.assertRaisesRegex(RuntimeError, 'omissions'):
+                    detect.check_pattern(bad, *args, count)
+
+    def test_no_activity_even_empty_when_disabled_or_paused(self):
+        data, _ = self.activity()
+        for policy in (detect.net.OFF, detect.net.UDP, detect.UDP):
+            scope = dict(policy, paused=policy == detect.UDP)
+            detect.check_scope(dict(coverage=scope))
+            for rows in ([], data['activity']):
+                with self.assertRaisesRegex(RuntimeError, 'outside detection scope'):
+                    detect.check_scope(dict(data, coverage=scope, activity=rows))
+
+    def test_notification_feed_and_incidents_must_stay_empty(self):
+        counts = dict.fromkeys(('alerts.raised', 'alerts.stored', 'alerts.published', 'alerts.publish_failed'), 0)
+        empty = dict(boot_id=BOOT, incidents=[], more=False)
+        detect.check_quiet(BOOT, empty, counts, False)
+        for key in counts:
+            with self.assertRaisesRegex(RuntimeError, 'notification'):
+                detect.check_quiet(BOOT, empty, dict(counts, **{key: 1}), False)
+        with self.assertRaisesRegex(RuntimeError, 'notification'):
+            detect.check_quiet(BOOT, empty, counts, True)
+        with self.assertRaisesRegex(RuntimeError, 'incident'):
+            detect.check_quiet(BOOT, dict(empty, incidents=[{}]), counts, False)
+
+    def test_cli_activity_count_identity_period_and_lower_bound(self):
+        data, _ = self.activity()
+        data['activity'][1].update(omitted='24', incomplete=True)
+        text = ('Gaps: activity=0 cursor_lost=false\nActivity: 2/2 informational, not alerts or verdicts\n'
+                '  UTC periodic at_ns=66000000000 udp peer=192.0.2.77:45300 peer_source=message netns=42\n'
+                f'    process={BOOT}/41@10000000 exe_id=unknown started_ns=1000000000 '
+                'interval_ns=13000000000 samples=6\n'
+                '  UTC first_peer at_ns=1000000000 udp peer=192.0.2.77:45300 peer_source=message netns=42\n'
+                f'    process={BOOT}/41@10000000 exe_id=unknown omitted_for_process=>=24\n')
+        detect.compare_activity(data, data, text)
+        for old, new in [('samples=6', 'samples=7'), ('>=24', '24'), ('activity=0', 'activity=1'),
+                         ('2/2', '0/2'), ('netns=42', 'netns=41')]:
+            with self.assertRaises(RuntimeError):
+                detect.compare_activity(data, data, text.replace(old, new))
+        with self.assertRaisesRegex(RuntimeError, 'JSON'):
+            detect.compare_activity(data, dict(data, activity=[]), text)
 
     def test_store_privacy_opt_out_and_response(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -101,7 +179,8 @@ class DetectionChecks(unittest.TestCase):
                 'Policy (not coverage): enabled=true udp=false dns=false accounting=false detection=true '
                 'history_ms=0 paused=false\nCoverage: tcp_listen state=live reason=attached required=false '
                 'last_success_age_s=0\nGaps: tracking=unknown ring=unknown invalid=unknown queue=unknown '
-                'history=unknown traffic=unknown dns=unknown store=unknown cursor_lost=false\n'
+                'history=unknown traffic=unknown dns=unknown store=unknown activity=unknown cursor_lost=false\n'
+                'Activity: unavailable, not reported by this agent\n'
                 f'  2026-01-01T00:00:00Z listen boot={BOOT} seq=1 at_ns=50 tcp direction=unknown '
                 'local=127.0.0.1:45300 peer=unknown netns=42 lifetime=17\n'
                 f'    actor=caller process={BOOT}/41@10000000 exe_id=unknown\n')
