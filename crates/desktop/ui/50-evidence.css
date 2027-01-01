@@ -1,4 +1,4 @@
-.net-evidence { max-width: var(--content-width); margin-inline: auto; align-content: start; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; }
+.net-evidence { max-width: var(--content-width); margin-inline: auto; align-content: start; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 12px; }
 .net-evidence > :not(.net-tabs, .net-report), .net-evidence .net-report:has(details[open], button) { grid-column: 1 / -1; }
 .net-evidence .net-line, .net-evidence .net-app header {
   display: flex;
@@ -8,8 +8,8 @@
 }
 .net-evidence .net-state { margin-right: auto; font-size: 13px; }
 .net-evidence .net-state:not(:first-child) { margin-left: 6px; }
-.net-evidence .net-line h2 { font-size: 18px; }
-.net-evidence .net-line input { flex: 1 1 180px; max-width: clamp(320px, 33vw, 440px); }
+.net-evidence .net-line h2 { font-size: 16px; }
+.net-evidence .net-line input { flex: 1 1 180px; max-width: 320px; }
 .net-evidence .net-filters > button { margin-left: auto; }
 .net-evidence .net-tabs button { border-color: transparent; }
 .net-evidence .net-tabs button[aria-pressed="false"]:not(:hover) { background-color: transparent; color: var(--muted); }
@@ -19,19 +19,19 @@
 .net-evidence .net-report summary:not(:hover) { color: var(--muted); font-weight: 500; }
 .net-evidence .net-report p { margin-bottom: 8px; max-width: 90ch; }
 .net-evidence .net-report button { margin: 8px 8px 0 0; }
-.net-evidence .net-results { padding: 4px var(--gap); }
-.net-evidence .net-results > p, .net-evidence .net-results > small, .net-evidence .net-results > h3 { display: block; padding-block: 14px; }
+.net-evidence .net-results { padding: 0 12px; }
+.net-evidence .net-results > p, .net-evidence .net-results > small, .net-evidence .net-results > h3 { display: block; padding-block: 8px; }
 .net-evidence .net-results > details, .net-evidence .net-name, .net-evidence .net-app { border-top: 1px solid var(--line2); }
 .net-evidence .net-results > :first-child { border-top: none; }
 .net-evidence .net-results details > :not(summary), .net-evidence .net-app section { margin-bottom: 8px; font-size: 13px; }
 .net-evidence .net-results .shell-link { background: transparent; border-color: transparent; color: var(--accent); }
 .net-evidence .net-results .shell-link:hover { background: var(--raise); }
-.net-evidence .net-name, .net-evidence .net-app { padding: 10px 0; }
-.net-evidence .net-name strong, .net-evidence .net-app h3 { margin-right: auto; font-size: 15px; unicode-bidi: isolate; }
-.net-evidence .net-app p, .net-evidence .net-name p { margin-block: 4px; }
+.net-evidence .net-name, .net-evidence .net-app { padding: 6px 0; }
+.net-evidence .net-name strong, .net-evidence .net-app h3 { margin-right: auto; font-size: 14px; unicode-bidi: isolate; }
+.net-evidence .net-app p, .net-evidence .net-name p { margin-block: 0; }
 .net-evidence .net-name details, .net-evidence .net-app details { border-top: 0; }
-.net-evidence .net-name summary, .net-evidence .net-app summary { font-size: 13px; padding-block: 6px; font-weight: 500; }
-.net-evidence .net-app section { padding: 10px 0; }
+.net-evidence .net-name summary, .net-evidence .net-app summary { font-size: 13px; min-height: 28px; font-weight: 500; }
+.net-evidence .net-app section { padding: 6px 0; }
 .net-evidence .net-app details small { display: block; }
 .net-evidence .net-plot { margin: 12px 0; }
 .net-evidence .net-totals { border-top: 1px solid var(--line); padding-block: var(--gap); }
@@ -66,8 +66,8 @@
 .net-evidence .net-sent meter::-webkit-meter-optimum-value { background: var(--text); }
 .net-evidence .net-received meter::-webkit-meter-optimum-value { background: var(--accent); }
 .net-evidence .net-received { color: var(--accent); }
-.net-evidence .net-app header { column-gap: 16px; }
-.net-evidence .net-app > :not(header) { margin-left: 56px; }
+.net-evidence .net-app header { column-gap: 10px; }
+.net-evidence .net-app > :not(header) { margin-left: 32px; }
 @media (max-width: 939px) {
   .net-evidence { grid-template-columns: minmax(0, 1fr); gap: 8px; }
 }

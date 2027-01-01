@@ -28,8 +28,8 @@
 }
 .processes-route .proc-tools { grid-column: 1 / -1; position: relative; min-width: 0; }
 .processes-route .proc-tools label { position: relative; flex: 1; max-width: var(--search-width); min-width: 0; }
-.processes-route .proc-tools label svg { position: absolute; left: 12px; top: calc(50% - 7px); color: var(--muted); pointer-events: none; }
-.processes-route .proc-tools input { width: 100%; padding-left: 35px; }
+.processes-route .proc-tools label svg { position: absolute; left: 10px; top: calc(50% - 7px); color: var(--muted); pointer-events: none; }
+.processes-route .proc-tools input { width: 100%; padding-left: 32px; }
 .processes-route .proc-modes { gap: 3px; white-space: nowrap; }
 .processes-route .proc-filters button, .processes-route .proc-modes button {
   border: none;
@@ -55,7 +55,7 @@
   padding: 10px;
   background: var(--panel);
   border: 1px solid var(--edge);
-  border-radius: 12px;
+  border-radius: 10px;
   box-shadow: 0 10px 30px rgb(0 0 0 / 30%);
 }
 .processes-route .proc-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); white-space: normal; }
@@ -72,7 +72,7 @@
   align-items: safe center;
   gap: 8px;
   flex: none;
-  padding: 8px 16px;
+  padding: 2px var(--row-inset);
   max-height: 16vh;
   overflow: auto;
   font-size: 13px;
@@ -85,13 +85,12 @@
 .processes-route .proc-row {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
-  gap: 16px;
+  gap: 10px;
   align-items: center;
   padding: 0 var(--row-inset);
-  border: none;
-  border-radius: 16px;
   text-align: left;
 }
+.processes-route .proc-name { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); align-items: baseline; gap: 14px; }
 .processes-route:not(.proc-inspecting) .proc-row[aria-pressed=true]:not(:hover) { background: transparent; color: var(--text); }
 .processes-route .proc-name strong, .processes-route .proc-name small,
 .processes-route .proc-hive h3 span:first-child, .processes-route .proc-map-info strong {
@@ -100,16 +99,17 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.processes-route .proc-name small { margin-top: 4px; direction: rtl; text-align: left; }
+.processes-route .proc-name small { direction: rtl; text-align: left; }
 .processes-route .proc-matches {
   justify-self: end;
-  font-size: 13px;
-  font-weight: 550;
+  font-weight: 500;
   color: var(--tone);
   white-space: nowrap;
 }
 @container (max-width: 540px) {
-  .processes-route .proc-row { gap: 8px; padding-inline: 12px; }
+  .processes-route .proc-name { display: flex; gap: 10px; }
+  .processes-route .proc-name strong { flex: none; max-width: 70%; }
+  .processes-route .proc-name small { flex: 1; }
 }
 
 .processes-route .proc-hive {
@@ -117,9 +117,9 @@
   flex: none;
   flex-wrap: wrap;
   align-items: center;
-  gap: 20px 12px;
+  gap: 16px 12px;
   margin: auto 0;
-  padding: 16px;
+  padding: 12px;
 }
 /* Keep the SVG at its natural size, even when a dense group needs panning. */
 .processes-route .proc-hive section { flex: none; min-width: 136px; margin-inline: auto; }
@@ -137,7 +137,7 @@
 .processes-route .proc-hive h3 span:first-child { direction: rtl; }
 .processes-route .proc-hive h3 span:last-child { color: var(--muted); flex: none; }
 .processes-route .proc-hive svg { display: block; height: auto; margin: auto; }
-.processes-route .proc-map-info { flex: none; padding: 12px 18px; border-top: 1px solid var(--line); }
+.processes-route .proc-map-info { flex: none; padding: 8px 12px; border-top: 1px solid var(--line); }
 .processes-route .proc-undated { --tone: var(--line); }
 .processes-route .proc-tone-0 { --tone: #3a4668; }
 .processes-route .proc-tone-1 { --tone: #4b5b8e; }
@@ -160,29 +160,30 @@
 
 .processes-route .proc-detail { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
 .processes-route .proc-detail:focus-visible { outline-offset: -4px; }
-.processes-route .proc-detail header, .processes-route .proc-detail section { padding: var(--gap); }
+.processes-route .proc-detail header, .processes-route .proc-detail section { padding: 10px 14px; }
 .processes-route .proc-detail > :not(header) { border-top: 1px solid var(--line2); }
-.processes-route .proc-detail h2 { font-size: 22px; }
-.processes-route .proc-detail header .tile { width: 52px; height: 52px; margin-bottom: 14px; border-radius: 16px; font-size: 21px; }
-.processes-route .proc-detail header p { margin-top: 4px; }
-.processes-route .proc-detail header .proc-note { margin-top: 12px; font-size: 13px; }
-.processes-route .proc-detail h3 { margin-bottom: 6px; }
+.processes-route .proc-detail h2 { padding-top: 2px; font-size: 16px; }
+.processes-route .proc-detail header .tile { float: left; width: 26px; height: 26px; margin-right: 10px; }
+.processes-route .proc-detail header h2 + p { clear: left; padding-top: 6px; }
+.processes-route .proc-detail header p { font-size: 13px; }
+.processes-route .proc-detail header .proc-note { margin-top: 6px; }
+.processes-route .proc-detail h3 { margin-bottom: 2px; }
 .processes-route .proc-close { float: right; margin-left: 10px; background: transparent; border-color: transparent; color: var(--muted); }
 .processes-route .proc-relative, .processes-route .proc-link {
   display: grid;
   width: 100%;
-  padding: 8px 0;
+  padding: 4px 0;
   border: none;
   text-align: left;
   color: var(--accent);
 }
 .processes-route .proc-relative { grid-template-columns: 64px minmax(0, 1fr); align-items: center; }
-.processes-route .proc-link { gap: 3px; }
-.processes-route .proc-detail > details { padding: 8px var(--gap); }
+.processes-route .proc-link { gap: 1px; }
+.processes-route .proc-detail > details { padding: 2px 14px; }
 .processes-route .proc-detail details, .processes-route .proc-detail section p { font-size: 13px; }
 .processes-route .proc-detail summary { font-weight: 550; }
-.processes-route .proc-detail details p, .processes-route .proc-detail details dl { margin: 8px 0; }
-.processes-route .proc-detail dl { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 10px; }
+.processes-route .proc-detail details p, .processes-route .proc-detail details dl { margin: 4px 0 8px; }
+.processes-route .proc-detail dl { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 6px 10px; }
 .processes-route .proc-detail dt { color: var(--muted); }
 .processes-route .proc-detail dd { user-select: text; }
 .processes-route .proc-inspector footer {
@@ -191,7 +192,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 10px var(--gap);
+  padding: 6px 14px;
   border-top: 1px solid var(--line);
 }
 .processes-route .proc-inspector footer button { padding-inline: 9px; font-size: 13px; }
@@ -200,7 +201,7 @@
   .processes-route { gap: 6px; }
   .processes-route .proc-status:not(:empty) { padding: 2px 10px; }
   .processes-route .proc-status button { min-height: 32px; }
-  .processes-route .proc-map-info, .processes-route .proc-inspector footer { padding: 4px 12px; }
+  .processes-route .proc-map-info, .processes-route .proc-inspector footer { padding: 2px 12px; }
 }
-.processes-route .proc-detail :is(.proc-link, .proc-relative) { padding: 9px 12px; margin-inline: -12px; width: calc(100% + 24px); background: transparent; border-radius: 12px; }
+.processes-route .proc-detail :is(.proc-link, .proc-relative) { padding: 4px 8px; margin-inline: -8px; width: calc(100% + 16px); background: transparent; }
 .processes-route .proc-detail :is(.proc-link, .proc-relative):hover { background: var(--raise); }

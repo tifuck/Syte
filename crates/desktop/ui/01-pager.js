@@ -59,6 +59,7 @@ window.createPager = (list, signal, options) => {
     total.textContent = `/ ${pages}`;
     previous.disabled = start === 0;
     next.disabled = end === count;
+    jump.style.setProperty('--digits', String(pages).length);
     jump.disabled = pages === 1;
   }
 

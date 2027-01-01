@@ -10,7 +10,7 @@
       notice.append(heading);
       return notice;
     }
-    const box = el('details', 'settings-group');
+    const box = el('details', 'settings-group fold');
     const summary = el('summary');
     summary.append(heading, preview);
     box.append(summary);
