@@ -35,8 +35,9 @@
 //!
 //! # Bounds
 //!
-//! One request channel of [`WRITES_MAX`] + [`READS_MAX`] + 2 entries.
-//! One place is reserved for a manual finish and another for stop. The
+//! One request channel of [`WRITES_MAX`] + [`READS_MAX`] + 3 entries.
+//! One place is reserved for a manual finish, another for stop and one for
+//! the single request that connects the network history. The
 //! writer reserves the finish place before approving an intent. Only its
 //! sequence can claim it until the finish and its answer are both dropped.
 //! Writes and ordinary clients cannot take either reserve. An ordinary
@@ -250,6 +251,12 @@
 //! the triggering event. `alerts.exec_ioc_*` counts the executable checks
 //! and, by reason, the execs that were not checked.
 //!
+//! Manual scans share the writer but not the live event queue. Each wake
+//! services live work first, then at most half of [`WRITES_MAX`] findings
+//! in FIFO order while both the slot and byte counts are below half. The
+//! rest stay in the original bounded inbox. An idle consumer polls again
+//! after [`SCAN_POLL`]; it does not need another event or producer wake.
+//!
 //! # Live sequences
 //!
 //! [`LiveRules`] correlates each original event once. Partial sequences and
@@ -268,6 +275,17 @@
 //! while at most half of [`WRITES_MAX`] is queued, so a burst of new paths
 //! does not refuse its own alerts. `alerts.first_seen_*` counts the paths
 //! and the execs without a statement.
+//!
+//! # Network evidence
+//!
+//! With the network opt-ins, [`AlertPath::connect_network`] adds retained
+//! socket records to the `alerts` thread and audit detection to the live
+//! consumer. The `network` module docs state the startup, scope change and
+//! shutdown calls. Records are written only while no request waits, never
+//! retried, and make way for alerts that need their space. For a TCP start
+//! the separately approved indicators can add rule matches; the ordinary IP
+//! lists match as without the opt-ins. `alerts.network_*` counts what was
+//! observed and lost. Without the opt-ins none of this runs.
 //!
 //! # Shutdown
 //!
@@ -325,6 +343,8 @@ use exec_ioc::{Checked, ExecIoc};
 mod first_seen;
 use first_seen::{Batch, FirstSeen, Held, Seen};
 mod live;
+mod network;
+pub use network::{NetworkControl, NetworkLink};
 #[cfg(feature = "preexec-lab")]
 mod preexec;
 #[cfg(feature = "preexec-lab")]
@@ -345,6 +365,9 @@ const RETRY_MAX: usize = 2;
 const RETRY_BYTES_MAX: usize = 2 << 20;
 const RETRY_AGE: Duration = Duration::from_secs(1);
 const RETRY_DELAY: Duration = Duration::from_millis(10);
+
+/// How long an idle consumer waits to check for scan write capacity.
+const SCAN_POLL: Duration = Duration::from_millis(5);
 
 /// Ordinary client requests at once, excluding the reserved manual finish.
 /// Each holds one channel place until the `alerts` thread takes it, and one answer
@@ -406,7 +429,8 @@ pub const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 /// milliseconds of work (module docs, retention).
 pub const PRUNE_BATCH: usize = 256;
 
-/// Writes, ordinary clients, one manual finish and one stop request.
+/// Writes, ordinary clients, one manual finish and one stop request. The
+/// channel has one more entry, for the only [`Request::Network`].
 const CHANNEL_CAPACITY: usize = WRITES_MAX + READS_MAX + 2;
 
 /// Not a SQLite sequence (positive signed integers only).
@@ -910,6 +934,16 @@ impl Delivery {
         }
     }
 
+    fn abandon_scans(&self) {
+        if let Some(inbox) = self.scans.get() {
+            inbox.close();
+            let abandoned = inbox.drain().len();
+            if abandoned != 0 {
+                self.failure(abandoned as u64);
+            }
+        }
+    }
+
     // Logging may block on the journal. Only the daemon and store owner
     // call this, never a producer or a status reader.
     fn report(&self) {
@@ -1052,6 +1086,8 @@ struct Shared {
     exec_ioc: Arc<exec_ioc::Stats>,
     first_seen: Arc<first_seen::Stats>,
     live: Arc<live::Stats>,
+    /// Set once by [`AlertPath::connect_network`].
+    network: OnceLock<Arc<network::Link>>,
     /// The newest set the `alerts` thread built, until the consumer takes
     /// it; `allowlist_ready` is raised after it is put in.
     allowlist: Mutex<Option<Arc<Allowlist>>>,
@@ -1180,6 +1216,8 @@ enum Request {
         bytes: usize,
     },
     Client(ClientRequest, Reply),
+    /// The receiving ends of the network history, not a write.
+    Network(Box<network::history::History>),
     #[cfg(feature = "preexec-lab")]
     PreExec(Box<preexec::Submission>),
     Stop,
@@ -1239,6 +1277,8 @@ pub struct AlertPath {
     write_bytes_max: usize,
     /// Without a baseline until [`AlertService::start`] sets it.
     first_seen: FirstSeen,
+    /// Set by [`Self::connect_network`], taken by [`LiveRules::new`].
+    network: Option<Box<network::detect::Detection>>,
     shared: Arc<Shared>,
 }
 
@@ -1259,6 +1299,7 @@ impl AlertPath {
             next_health: [0; HEALTH_KINDS.len()],
             write_bytes_max: WRITE_BYTES_MAX,
             first_seen: FirstSeen::default(),
+            network: None,
             shared,
         }
     }
@@ -1307,6 +1348,17 @@ impl AlertPath {
             return false;
         }
         true
+    }
+
+    /// Whether fewer than `limit` writes, and as large a part of their
+    /// bytes, are queued. A failed writer never frees its slots: let
+    /// [`Self::submit`] count refusals then.
+    fn has_room(&self, limit: usize) -> bool {
+        let shared = &self.shared;
+        shared.failed.load(Ordering::Acquire)
+            || (shared.writes_queued.load(Ordering::Acquire) < limit
+                && shared.write_bytes.load(Ordering::Acquire)
+                    < self.write_bytes_max / WRITES_MAX * limit)
     }
 
     /// Carries out what the alerter decided for one match. `cited` are the
@@ -1422,10 +1474,19 @@ impl AlertPath {
     }
 
     /// Raises the matches of one evaluated event. Never blocks.
-    fn rule_hits(&mut self, matches: &EventMatches<'_>, event: &Event, stamper: &mut EventStamper) {
+    fn rule_hits(
+        &mut self,
+        matches: &EventMatches<'_>,
+        event: &Event,
+        approval: Option<&network::detect::Approval<'_>>,
+        stamper: &mut EventStamper,
+    ) {
         for (_, hit) in matches.iter() {
-            let outcome = self.alerter().rule_match(&hit);
-            let cited = if matches!(outcome, AlertOutcome::Raise(_)) {
+            let mut outcome = self.alerter().rule_match(&hit);
+            let cited = if let AlertOutcome::Raise(raise) = &mut outcome {
+                if let Some(approval) = approval {
+                    approval.annotate(hit.rule, &mut raise.event);
+                }
                 vec![event.clone()]
             } else {
                 Vec::new()
@@ -1450,15 +1511,14 @@ impl AlertPath {
                 break;
             };
             let hits = rules.generation().confirmed(&matches);
-            self.rule_hits(&hits, matches.event(), stamper);
+            self.rule_hits(&hits, matches.event(), None, stamper);
         }
         self.first_seen = first_seen;
     }
 
     /// Stores and raises the first-seen paths still on their way, for at
     /// most [`first_seen::FINISH_GRACE`]; the rest is counted.
-    fn finish_first_seen(&mut self, stamper: &mut EventStamper) {
-        let deadline = Instant::now() + first_seen::FINISH_GRACE;
+    fn finish_first_seen(&mut self, stamper: &mut EventStamper, deadline: Instant) {
         self.poll_first_seen(stamper, true);
         while self.first_seen.wait().is_some() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
@@ -1604,6 +1664,8 @@ pub(crate) struct LiveRules {
     scans: Arc<Inbox>,
     exec: ExecIoc,
     live: live::Live,
+    /// Opt-in network detection; never without a store.
+    network: Option<Box<network::detect::Detection>>,
 }
 
 impl LiveRules {
@@ -1612,7 +1674,8 @@ impl LiveRules {
         path: Option<AlertPath>,
         scans: Arc<Inbox>,
     ) -> (Self, Option<Arc<LocalActivity>>) {
-        let output = path.ok_or_else(|| Arc::new(LocalActivity::new()));
+        let mut output = path.ok_or_else(|| Arc::new(LocalActivity::new()));
+        let network = output.as_mut().ok().and_then(|path| path.network.take());
         let local = output.as_ref().err().cloned();
         let shared = match &output {
             Ok(path) => &path.shared,
@@ -1634,6 +1697,7 @@ impl LiveRules {
                 scans,
                 exec,
                 live,
+                network,
             },
             local,
         )
@@ -1641,24 +1705,46 @@ impl LiveRules {
 }
 
 impl LiveRules {
-    /// Raises the scan matches waiting; without a store they are only
-    /// counted with the rule matches.
-    fn raise_scans(&mut self, stamper: &mut EventStamper) {
-        let findings = self.scans.drain();
-        match &mut self.output {
-            Ok(path) => {
-                path.shared.delivery.observe_scans();
-                for finding in &findings {
-                    path.scan_finding(finding, |alert| stamper.stamp(alert));
+    fn delivery(&self) -> &Delivery {
+        match &self.output {
+            Ok(path) => &path.shared.delivery,
+            Err(local) => &local.stats.shared.delivery,
+        }
+    }
+
+    /// Bound work per turn even if the writer keeps up or every finding
+    /// is suppressed. Never take a dedupe ticket for deferred work.
+    fn raise_scans(&mut self, stamper: &mut EventStamper, last: bool) -> Option<Duration> {
+        self.delivery().observe_scans();
+        // Only after the last live and health writes may scans use all slots.
+        let divisor = if last { 1 } else { 2 };
+        let limit = WRITES_MAX / divisor;
+        for _ in 0..limit {
+            let ready = match &self.output {
+                Ok(path) => {
+                    let shared = &path.shared;
+                    // A failed writer can never return its outstanding slots.
+                    // Let submit count refusals rather than polling forever.
+                    shared.failed.load(Ordering::Acquire)
+                        || (shared.writes_queued.load(Ordering::Acquire) < limit
+                            && shared.write_bytes.load(Ordering::Acquire)
+                                < path.write_bytes_max / divisor)
                 }
+                Err(_) => true,
+            };
+            let (next, more) = self.scans.try_take(ready);
+            let Some(finding) = next else {
+                return more.then_some(SCAN_POLL);
+            };
+            match &mut self.output {
+                Ok(path) => path.scan_finding(&finding, |alert| stamper.stamp(alert)),
+                Err(local) => local.missed(1),
             }
-            Err(local) => {
-                local.stats.shared.delivery.observe_scans();
-                if !findings.is_empty() {
-                    local.missed(findings.len() as u64);
-                }
+            if !more {
+                return None;
             }
         }
+        Some(SCAN_POLL)
     }
 
     /// Signal a work or state budget loss once per event. Capacity evictions
@@ -1681,6 +1767,16 @@ impl LiveRules {
             self.sequences.clear();
             self.exec_digests.clear();
             self.publication = Arc::downgrade(rules);
+        }
+    }
+
+    fn raise_network(&mut self, stamper: &mut EventStamper, last: bool) -> Option<Duration> {
+        match (&mut self.network, &mut self.output) {
+            (Some(network), Ok(path)) => {
+                network.sync();
+                network.turn(path, stamper, last)
+            }
+            _ => None,
         }
     }
 
@@ -1871,15 +1967,14 @@ impl LiveRules {
     }
 }
 
-impl Consumer for LiveRules {
-    fn consume(&mut self, _event: Event) {}
-
-    fn consume_stamped(
+impl LiveRules {
+    fn evaluate(
         &mut self,
         event: Event,
         tree: Option<&ProcessTree>,
         flags: &HealthFlags,
         stamper: &mut EventStamper,
+        network: &mut Option<Box<network::detect::Detection>>,
     ) {
         self.live.submit_file(&event);
         let rules = self.state.rules();
@@ -1893,10 +1988,31 @@ impl Consumer for LiveRules {
         self.sync_publication(&rules);
         let generation = rules.generation();
         let evicted = self.sequences.evicted();
-        let sequences = generation.correlate(&event, tree, &mut self.scratch, &mut self.sequences);
+        let approved = network.as_mut().and_then(|n| n.indicators(&event));
+        let mut approval = None;
+        let (sequences, matches) = if let Some((indicators, now)) = approved {
+            // The same two passes, and what the approved lists add.
+            let hits = generation.network_matches(
+                &event,
+                tree,
+                &mut self.scratch,
+                &mut self.sequences,
+                indicators,
+                now,
+            );
+            if hits.approved_exhausted {
+                self.evaluation_loss(flags, true);
+            }
+            approval = network::detect::Approval::new(hits.lookup, hits.ordinary, hits.added);
+            (hits.sequences, hits.single)
+        } else {
+            let sequences =
+                generation.correlate(&event, tree, &mut self.scratch, &mut self.sequences);
+            let matches = generation.rule_matches_with(&event, tree, &mut self.scratch, known);
+            (sequences, matches)
+        };
         self.publish_sequences();
         let lost = self.sequences.evicted() != evicted;
-        let matches = generation.rule_matches_with(&event, tree, &mut self.scratch, known);
         let held = match (&matches, seen) {
             (Ok(hits), Seen::Candidate) => {
                 generation.first_seen_matches(hits, tree, &mut self.scratch)
@@ -1938,7 +2054,8 @@ impl Consumer for LiveRules {
                 return;
             }
         };
-        path.rule_hits(&matches, &event, stamper);
+        path.rule_hits(&matches, &event, approval.as_ref(), stamper);
+        let direct = network::detect::listed(&matches);
         if seen == Seen::Candidate
             && let Ok(held) = held
         {
@@ -1948,6 +2065,30 @@ impl Consumer for LiveRules {
             });
             path.first_seen.add(&event, held);
         }
+        if direct && let Some(network) = network {
+            network.reported(event.key());
+        }
+    }
+}
+
+impl Consumer for LiveRules {
+    fn consume(&mut self, _event: Event) {}
+
+    fn consume_stamped(
+        &mut self,
+        event: Event,
+        tree: Option<&ProcessTree>,
+        flags: &HealthFlags,
+        stamper: &mut EventStamper,
+    ) {
+        // Its indicators stay borrowed while the matches are raised.
+        let mut network = self.network.take();
+        if let Some(network) = &mut network {
+            network.sync();
+            network.observe(&event);
+        }
+        self.evaluate(event, tree, flags, stamper, &mut network);
+        self.network = network;
     }
 
     fn idle(&mut self) {
@@ -1956,10 +2097,12 @@ impl Consumer for LiveRules {
         if !self.sequences.is_empty() {
             self.idle_sequences(health_clock().0);
         }
+        if let Some(network) = &mut self.network {
+            network.idle(health_clock().0);
+        }
     }
 
     fn health(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) -> Option<Duration> {
-        self.raise_scans(stamper);
         let items = self.live.drain();
         self.raise_live(items, stamper);
         let checks = self.exec.drain();
@@ -1971,27 +2114,57 @@ impl Consumer for LiveRules {
             }
             Err(_) => (None, None),
         };
+        let network = self.raise_network(stamper, false);
+        let scans = self.raise_scans(stamper, false);
         let sequences = self.sequence_wait();
-        [gate, seen, sequences, self.exec.wait(), self.live.wait()]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            gate,
+            seen,
+            network,
+            scans,
+            sequences,
+            self.exec.wait(),
+            self.live.wait(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn finish(&mut self, flags: &HealthFlags, stamper: &mut EventStamper) {
         // Seal admission before the last drain. A producer still finishing
         // a file must report a dropped finding, not a queued one.
         self.scans.close();
-        self.raise_scans(stamper);
         let checks = self.exec.finish();
         let items = self.live.drain();
         self.raise_live(items, stamper);
         self.raise_execs(checks, stamper);
         let items = self.live.finish();
         self.raise_live(items, stamper);
+        // Share the existing final first-seen grace. Only shutdown can
+        // wait for the writer; account once for anything still pending.
+        let deadline = Instant::now() + first_seen::FINISH_GRACE;
         if let Ok(path) = &mut self.output {
-            path.finish_first_seen(stamper);
+            path.finish_first_seen(stamper, deadline);
             path.finish(flags, stamper);
+        }
+        while let Some(wait) = self.raise_network(stamper, true) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                if let Some(network) = &mut self.network {
+                    network.abandon();
+                }
+                break;
+            }
+            thread::sleep(wait.min(left));
+        }
+        while let Some(wait) = self.raise_scans(stamper, true) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                self.delivery().abandon_scans();
+                break;
+            }
+            thread::sleep(wait.min(left));
         }
     }
 }
@@ -2130,14 +2303,7 @@ impl AlertStats {
     /// A timed-out consumer may still drain concurrently. Only findings
     /// this drain takes were abandoned; refusals are counted separately.
     pub(crate) fn abandon_scans(&self) {
-        let delivery = &self.shared.delivery;
-        if let Some(inbox) = delivery.scans.get() {
-            inbox.close();
-            let abandoned = inbox.drain().len();
-            if abandoned != 0 {
-                delivery.failure(abandoned as u64);
-            }
-        }
+        self.shared.delivery.abandon_scans();
     }
 
     pub(crate) fn report_delivery(&self) {
@@ -2241,6 +2407,7 @@ impl AlertStats {
         .chain(s.exec_ioc.counters())
         .chain(s.first_seen.counters())
         .chain(s.live.counters())
+        .chain(s.network.get().into_iter().flat_map(|n| n.counters()))
         .filter_map(|(name, value)| {
             Some(Counter {
                 name: Ident::new(name).ok()?,
@@ -2398,6 +2565,27 @@ struct Worker {
     /// the cap (logging only).
     prune_failing: bool,
     capping: bool,
+    /// Retained network records, from [`Request::Network`] until history is
+    /// off and cleared.
+    network: Option<Box<network::history::History>>,
+}
+
+/// Runs an alert write, once more if the only thing in its way was space
+/// that retained network records can give up.
+fn write_first<T>(
+    store: &mut Store,
+    network: Option<&mut network::history::History>,
+    now: impl FnOnce() -> (MonoTime, WallTime),
+    mut write: impl FnMut(&mut Store) -> syte_store::Result<T>,
+) -> syte_store::Result<T> {
+    match write(store) {
+        Err(syte_store::Error::Capacity)
+            if network.is_some_and(|n| n.yield_room(store, now().1)) =>
+        {
+            write(store)
+        }
+        result => result,
+    }
 }
 
 impl Worker {
@@ -2438,6 +2626,7 @@ impl Worker {
                     self.cancel_intent(seq);
                 }
             }
+            Request::Network(history) => self.network = Some(history),
             #[cfg(feature = "preexec-lab")]
             Request::PreExec(submission) => submission.run(self),
             Request::Stop => {}
@@ -2447,15 +2636,24 @@ impl Worker {
     fn store(&mut self, alert: &Event, cited: &[Event], then: Option<AlertUpdate>, bytes: usize) {
         let key = alert.key();
         let s = &self.shared;
+        let max_bytes = self.retention.max_bytes;
+        let mut network = self.network.as_deref_mut();
         let result = retry_write(s, &s.store_failed, bytes, || {
-            self.store
-                .store_alert_bounded(alert, cited, self.retention.max_bytes)
+            write_first(
+                &mut self.store,
+                network.as_deref_mut(),
+                self.clock,
+                |store| store.store_alert_bounded(alert, cited, max_bytes),
+            )
         });
         let generation = match result {
             Ok((_, generation)) => generation,
             Err(error) => return self.write_failed(key, &error, false),
         };
         bump(&s.stored);
+        if let Some(network) = &mut self.network {
+            network.alert_stored();
+        }
         self.publish(key);
         let changes = self.incidents.raised(alert);
         self.group(changes);
@@ -2478,8 +2676,14 @@ impl Worker {
         mut write: impl FnMut(&mut Store) -> syte_store::Result<Option<syte_store::AlertChange>>,
     ) {
         let s = &self.shared;
+        let mut network = self.network.as_deref_mut();
         let result = retry_write(s, &s.update_failed, size_of::<AlertUpdate>(), || {
-            write(&mut self.store)
+            write_first(
+                &mut self.store,
+                network.as_deref_mut(),
+                self.clock,
+                &mut write,
+            )
         });
         match result {
             Ok((Some(_), generation)) => {
@@ -3225,6 +3429,22 @@ impl Worker {
         }
     }
 
+    /// Removes network records that are due, before the next request.
+    fn maintain_network(&mut self) {
+        if let Some(network) = &mut self.network
+            && !network.maintain(&mut self.store, (self.clock)().1, self.retention.max_bytes)
+        {
+            self.network = None;
+        }
+    }
+
+    /// The network history's turn: no request waits.
+    fn turn_network(&mut self) {
+        if let Some(network) = &mut self.network {
+            network.turn(&mut self.store, self.clock, self.retention.max_bytes);
+        }
+    }
+
     /// One bounded batch. Even when more work remains, yield to requests
     /// and avoid a tight loop on an idle, over-budget store.
     fn prune(&mut self) {
@@ -3362,6 +3582,7 @@ fn serve(mut worker: Worker, requests: Receiver<Request>) {
         if worker.incidents_at.is_some_and(|at| at <= Instant::now()) {
             worker.expire_incidents();
         }
+        worker.maintain_network();
         if worker.prune_at.is_some_and(|at| at <= Instant::now()) {
             worker.prune();
         }
@@ -3373,6 +3594,7 @@ fn serve(mut worker: Worker, requests: Receiver<Request>) {
             worker.refresh_at,
             worker.incidents_at,
             worker.prune_at,
+            worker.network.as_ref().map(|network| network.wake()),
             retry,
             #[cfg(feature = "preexec-lab")]
             worker.sweep_preexec(Instant::now()),
@@ -3388,6 +3610,7 @@ fn serve(mut worker: Worker, requests: Receiver<Request>) {
                     if retry.is_some_and(|at| at <= Instant::now()) {
                         worker.reconcile_manual();
                     }
+                    worker.turn_network();
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -3447,6 +3670,10 @@ fn serve(mut worker: Worker, requests: Receiver<Request>) {
     // client, but it cannot leave the writer waiting for another finish.
     worker.shared.finish.store(0, Ordering::Release);
     worker.finish_incidents();
+    if let Some(mut network) = worker.network.take() {
+        let max_bytes = worker.retention.max_bytes;
+        network.finish(&mut worker.store, worker.clock, max_bytes, deadline);
+    }
     worker.shared.delivery.report();
 }
 
@@ -3473,7 +3700,7 @@ impl AlertService {
     pub fn start(dir: &Path, retention: Retention) -> Result<(Self, AlertPath), StartError> {
         let claim = Claim::take(dir).ok_or_else(|| StartError::Owned(dir.to_path_buf()))?;
         let store = Store::open(dir).map_err(StartError::Store)?;
-        let (requests, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        let (requests, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY + 1);
         let (forget, forgotten) = mpsc::sync_channel(FEEDBACK_MAX);
         let shared = Arc::new(Shared::default());
         let first_seen = FirstSeen::load(&store, Arc::clone(&shared.first_seen));
@@ -3500,6 +3727,7 @@ impl AlertService {
             prune_at: Some(Instant::now()),
             prune_failing: false,
             capping: false,
+            network: None,
         };
         worker.refresh_allowlist(health_clock().1);
         worker.recover_incidents(health_clock().1);

@@ -39,13 +39,46 @@
 //!
 //! Built for `bpfel-unknown-none` by `scripts/ebpf-build.sh`. On the host
 //! this binary is an empty stub so `cargo build --workspace` still works.
-#![cfg_attr(target_arch = "bpf", no_std, no_main)]
+#![cfg_attr(target_arch = "bpf", no_std, no_main, feature(asm_experimental_arch))]
 // The eBPF boundary (AGENTS.md section 9): helper calls, the shim calls,
 // raw scratch-buffer access and the generated program entry are `unsafe`.
 #![cfg_attr(target_arch = "bpf", allow(unsafe_code))]
 
 #[cfg(not(target_arch = "bpf"))]
 fn main() {}
+
+#[cfg(target_arch = "bpf")]
+mod udp_sensor;
+
+// Rust's BPF target does not expose AtomicU64 read-modify-write. Use BPF's
+// aligned 64-bit instructions; tracing hooks can nest on the same CPU.
+#[cfg(target_arch = "bpf")]
+mod atomic {
+    use core::arch::asm;
+
+    #[inline(always)]
+    unsafe fn load(slot: *mut u64) -> u64 {
+        let value;
+        // SAFETY: callers supply a live, naturally aligned u64 map slot.
+        unsafe {
+            asm!("{value} = *(u64 *)({slot} + 0)", value = out(reg) value, slot = in(reg) slot, options(nostack))
+        };
+        value
+    }
+
+    #[inline(always)]
+    pub unsafe fn count(slot: *mut u64) {
+        // SAFETY: a stable per-CPU array slot. XADD cannot lose a nested
+        // increment. Reserve the whole high half for overflow (more than
+        // all in-flight increments); the reader rejects such samples.
+        unsafe {
+            if load(slot) < 1 << 63 {
+                asm!("lock *(u64 *)({slot} + 0) += {one}", slot = in(reg) slot,
+                    one = in(reg) 1u64, options(nostack));
+            }
+        }
+    }
+}
 
 #[cfg(target_arch = "bpf")]
 mod program {
@@ -291,7 +324,7 @@ mod program {
             if let Some(drops) = EXEC_RECORD_DROPS.get_ptr_mut(index) {
                 // SAFETY: both indexes exist and the per-CPU slot is only
                 // touched by this program on this CPU.
-                unsafe { *drops += 1 };
+                unsafe { crate::atomic::count(drops) };
             }
         }
         0
@@ -605,7 +638,7 @@ mod program {
             // SAFETY: every `counts` index exists and the per-CPU slot is
             // only touched on this CPU; each program writes only its own
             // indexes.
-            unsafe { *n += 1 };
+            unsafe { crate::atomic::count(n) };
         }
     }
 
@@ -739,20 +772,29 @@ mod program {
         if FLOW_STATE.remove(&key).is_ok() {
             flow_count(flow_counts::MISSED);
         }
-        if let Err(index) = tcp_connect(key, old) {
+        let observed = read_connect(key);
+        let sent = match observed {
+            Ok(Some((record, _))) => send_connect(key, old, record),
+            Ok(None) => Ok(()),
+            Err(index) => Err(index),
+        };
+        if let Err(index) = sent {
             if let Some(n) = CONNECT_COUNTS.get_ptr_mut(index) {
                 // SAFETY: every `connect::counts` index exists and the
                 // per-CPU slot is only touched by this program on this CPU.
-                unsafe { *n += 1 };
+                unsafe { crate::atomic::count(n) };
             }
         }
+        // Independent admission, after the legacy ring and FLOW_STATE. Only
+        // this invocation can supply the optional record's timestamp.
+        tcp::attempt(key, old, observed);
         0
     }
 
-    /// Sends the record of a socket entering `SYN_SENT`; when it is not
-    /// sent, the index to count it under. Other protocols are ignored.
+    /// Other protocols are ignored. Keep the caller flags for the optional
+    /// stream's stricter worker filter without changing the connect ABI.
     #[inline(always)]
-    fn tcp_connect(key: u64, old: i32) -> Result<(), u32> {
+    fn read_connect(key: u64) -> Result<Option<(ConnectRecord, u32)>, u32> {
         use connect::counts;
         let sock = key as usize as *const c_void;
         // SAFETY (every shim call in this function): `sock` and `task` are
@@ -765,7 +807,7 @@ mod program {
             return Err(counts::UNREADABLE);
         }
         if peer.protocol != IPPROTO_TCP {
-            return Ok(());
+            return Ok(None);
         }
         // TCP enters SYN_SENT only in the context of the task that
         // connects, which is a process unless it is a kernel thread.
@@ -795,11 +837,19 @@ mod program {
             pid: pid_tgid as u32,
             remote_addr,
         };
+        Ok(Some((r, task_flags)))
+    }
+
+    #[inline(always)]
+    fn send_connect(key: u64, old: i32, r: ConnectRecord) -> Result<(), u32> {
+        use connect::counts;
+        let sock = key as usize as *const c_void;
         if EXEC_RECORDS.query(BPF_RB_AVAIL_DATA) > CONNECT_RING_SHARE {
             return Err(counts::OUTPUT);
         }
         EXEC_RECORDS.output(&r, 0).map_err(|_| counts::OUTPUT)?;
         let mut socket = 0;
+        // SAFETY: the shim only probe-reads the socket into writable storage.
         if old != CLOSE || unsafe { am_flow_socket(sock, &mut socket) } != 0 || socket == 0 {
             flow_count(flow_counts::INVALID);
         } else if FLOW_STATE
@@ -831,7 +881,7 @@ mod program {
     fn flow_count(index: u32) {
         if let Some(n) = FLOW_COUNTS.get_ptr_mut(index) {
             // SAFETY: this program's per-CPU slot at a flow_counts index.
-            unsafe { *n += 1 };
+            unsafe { crate::atomic::count(n) };
         }
     }
 
@@ -851,9 +901,17 @@ mod program {
             }
             return;
         };
-        // SAFETY: copy the initialized map value during this lookup's RCU
-        // lifetime, before any mutation. TCP serializes a socket's transitions.
-        let mut tracked = unsafe { ptr.read() };
+        // Unlike TCP_STATE an LRU can recycle the slot for an unrelated
+        // key during the read. Never dereference it directly. Only this
+        // sock's serialized SYN_SENT can insert its key; a second lookup
+        // after the copy detects eviction. The mutation must succeed too.
+        // SAFETY: probe-read the fixed-size integer record into the stack.
+        let Ok(mut tracked) = (unsafe { aya_ebpf::helpers::bpf_probe_read_kernel(ptr) }) else {
+            return flow_count(flow_counts::INVALID);
+        };
+        if FLOW_STATE.get_ptr(&key).is_none() {
+            return flow_count(flow_counts::MISSED);
+        }
         let mut socket = 0;
         // SAFETY: helper without arguments.
         let now = unsafe { bpf_ktime_get_boot_ns() };
@@ -916,6 +974,10 @@ mod program {
         if FLOW_EVENTS.output(&event.to_bytes(), 0).is_err() {
             flow_count(flow_counts::LOST);
         }
+    }
+
+    mod tcp {
+        include!("tcp_sensor.rs");
     }
 
     #[panic_handler]

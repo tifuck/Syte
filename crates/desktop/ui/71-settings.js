@@ -108,6 +108,29 @@
     return box;
   }
 
+  function networkScope(ctx) {
+    const box = panel('Network monitoring', 'network');
+    const note = el('p', 'muted', 'Socket monitoring, accounting, audit detection and local retention are opt-in. Check effective scope and source ages without changing policy.');
+    const result = el('div');
+    result.setAttribute('role', 'status');
+    const read = button('Check network scope', async () => {
+      if (ctx.signal.aborted || !read.isConnected || read.disabled) return;
+      read.disabled = true;
+      result.textContent = 'Reading network scope…';
+      try {
+        const page = await Desktop.network({ limit: 1 });
+        if (!ctx.signal.aborted && box.isConnected) result.replaceChildren(networkEvidence.scope(page));
+      } catch (error) {
+        if (ctx.signal.aborted || !box.isConnected) return;
+        result.textContent = error.title === 'Incompatible response' ? 'Network scope unavailable on this version.' : 'Network scope unavailable. Refresh to retry.';
+      } finally {
+        read.disabled = false;
+      }
+    });
+    box.append(note, read, result, button('Traffic & history', () => go('network', 'evidence')));
+    return box;
+  }
+
   function capabilities(list) {
     const box = panel('Startup capabilities', 'info');
     box.append(el('p', 'muted', 'These probes describe host support, not current sensor health.'),
@@ -182,7 +205,7 @@
     ctx.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
     const coverage = panel('Coverage and delivery', 'overview');
     coverage.append(agentCoverage.report(ctx, snapshot, true));
-    agent.append(coverage);
+    agent.append(coverage, networkScope(ctx));
     try {
       if (typeof Desktop.config !== 'function') {
         throw new Error('This client cannot read running settings. Check the desktop, CLI and agent versions.');

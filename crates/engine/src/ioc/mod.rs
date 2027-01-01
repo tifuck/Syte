@@ -39,6 +39,7 @@ mod check;
 mod diag;
 mod hash;
 pub mod limits;
+pub mod network;
 mod parse;
 mod set;
 

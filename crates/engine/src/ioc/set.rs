@@ -17,7 +17,7 @@ use crate::rules::{Cidr, PackStatus, Source};
 
 /// Generations handed out to sets: unique and increasing within the
 /// process.
-static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+pub(super) static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// A matched entry's list and label, kept once per distinct pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -33,6 +33,92 @@ The types describe the wire format, not which events a sensor produces:
   Live `Exec.fileless` requires zero links at exec and verified `/proc`
   evidence. Startup tree hints are not exec events. `net.connect` records
   a TCP attempt, not delivery or success.
+- `network.rs`: separate opt-in evidence, not events or sampled holders.
+  The read-only v1 `network.list` request (`NetworkParams`) accepts an
+  optional exclusive positive decimal `before` and numeric `limit` (1–64,
+  default 64). One `network` reply (`NetworkPage`) gives `boot_id`, `at`,
+  `wall`, `generation`, optional `next_before`, `records`, `traffic`, optional
+  `totals`, `dns`, optional `context` and `activity`, `coverage` and `gaps`.
+  Each evidence list holds at most 64 entries, never truncated. All `u64`
+  fields are decimal strings;
+  `at` and other monotonic times use BOOTTIME nanoseconds, `wall` uses
+  Unix nanoseconds. Optional fields are omitted, not zero-filled.
+  - `NetworkRecord` is `boot_id`, `seq`, `fact`, optional `event` and
+    `executable`. `seq` descends within each run. In memory `next_before`
+    is the last `seq`; in persistent history it is a separate store cursor.
+    Check `valid_for(&params)` and, when paging, `continues(&previous,
+    &params)`. Discard cached results on access loss, pause, boot or policy
+    generation change. A lost cursor is a gap, not an end-of-history claim.
+    TCP `transfer` samples feed memory and detection, not new disk records.
+    Durable history keeps TCP transitions and their original counters. At
+    most 64 UDP operations (`udp_send`, `udp_receive`, `transfer`) are
+    admitted to it per BOOTTIME second; excess counts in `gaps.store`.
+    Open, bind and close do not use that allowance.
+  - `NetworkFact` carries `at`, `wall`, `phase`, `connection`, `actor` and
+    optional `socket` (`netns`, opaque `lifetime`), `process`, `cgroup`,
+    `ifindex`, `started`, positive `errno`, `traffic`. Phases: `listen`,
+    `accept`, `attempt`, `established`, `failed`, `closed`, `udp_open`,
+    `udp_bind`, `udp_send`, `udp_receive`, `udp_close`, `transfer`. Actors:
+    `caller`, `originator` (not a sender claim) or `unknown`. Call `valid()`
+    before admission. No history or holder record is a live detector input.
+    `udp_bind` needs a local endpoint and caller, with no `remote` or
+    `direction`: neither a listener nor inbound traffic. A `udp_send` or
+    `udp_receive` with an unknown peer omits `remote`, never a placeholder
+    address, and then needs `socket`. Its `direction` is still present.
+    `peer_source` is `message` if the message named the peer, or
+    `connected_socket` for the socket's destination when the operation
+    returned; absent means not reported. The second is weaker: another thread
+    can reconnect or disconnect the socket during the call, a corked send
+    keeps an earlier destination, and a datagram queued before the connect
+    can come from another source. Use `peer_evidence()` for indicator, novelty,
+    timing and volume input. It omits the peer of a receive unless the
+    message named it.
+  - `Traffic` has `source` (`socket_counter` or `syscall`), optional `sent`,
+    `received`, `sent_packets`, `received_packets`. `TrafficBucket` gives
+    `start`, `end`, `connection`, `traffic` deltas and optional `socket`,
+    `process`, `executable`. Never combine sources or attribute socket
+    deltas to an application from its earlier connection alone. Only a UDP
+    `syscall` bucket with `socket` and `direction` can omit
+    `connection.remote`. Count its bytes for the caller and socket as an
+    unknown peer, never for a known one. Buckets with a different
+    `peer_source` stay separate; label them, never merge them silently.
+  - `totals` is an optional list of `TrafficTotal`, only with active
+    `coverage.accounting`. Missing means unavailable; empty means no byte
+    measurements yet. `since` is the start of the current scope; `last`
+    is the latest included observation, even in an unfinished second.
+    Each row groups measured `sent` and/or `received` bytes across peers
+    by `netns`, `protocol`, `source`, optional caller `process` and optional
+    verified `executable`. Unknown images stay separate. A missing caller
+    means unassigned. Only `syscall` has callers. Linked TCP `socket_counter`
+    deltas are unassigned and exclude closes already covered by operations.
+    Never sum sources, pages, or add `traffic` to `totals`. These are not
+    wire totals. Rows are most recently updated first, independent of history
+    and bucket expiry. Saturation or eviction counts in `gaps.traffic`;
+    `incomplete: true` marks a saturated row or one possibly restarted after
+    eviction. Always check coverage and gaps. Scope changes clear all totals.
+  - `DnsEvidence` has `at`, `local`, `remote` in question direction,
+    `question`, `qtype`, optional `netns`, `requester` and, for matched
+    answers, `answer`, `ttl_s`, `expires`. Current run only. `valid_at(now)`
+    expires evidence at five minutes or answer expiry, whichever is first.
+    Neither names nor optional `PeerContext` rows belong in stored records.
+    Context is display-only by peer address; omit without approved local data.
+  - `activity`, a list of `NetworkActivity`, is present only with
+    `coverage.detection`. Absent means not available, empty means nothing seen.
+    Current run only, newest first, kept up to 30 minutes
+    (`NETWORK_ACTIVITY_NS`), never stored, scored or an alert. Each row has
+    `kind`, `at`, `wall`, `process`, `netns`, `protocol`, `peer` and optional
+    `executable` and `peer_source`. `first_peer` is the first outbound contact
+    by this process and namespace while the detector remembered it, not ever on
+    this host. `periodic` adds `started`, `interval_ns` and `samples`: similar
+    intervals, as polling and keepalives also produce. `omitted` counts more
+    entries of that process and kind and repeats on each of its rows, so never
+    sum it; with `incomplete` it is a minimum. Neither kind is a verdict.
+  - `NetworkCoverage` gives `enabled`, `udp`, `dns`, `accounting`,
+    `detection`, `history_ms`, `paused`, and up to 16 `checks`
+    (`CoverageCheck`). Opt-ins are not proof of live coverage. `NetworkGaps`
+    reports `cursor_lost` and optional counts `tracking`, `ring`, `invalid`,
+    `queue`, `history`, `traffic`, `dns`, `store`, `activity`; missing means
+    unknown.
 - `bounded.rs`: `Text` (paths, names, arguments: bounded, truncation flag,
   exact bytes with non-UTF-8 as hex), `Argv` and `List`.
 - `limits.rs`: every size limit, in one place.
@@ -94,9 +180,17 @@ The types describe the wire format, not which events a sensor produces:
   is the product name in one place; `CONFIG_PATH` the file and
   `SOCKET_PATH` the default control socket, both derived from it. The module
   docs give the conventions for new keys and what a reader of the file
-  must check. `Config::agent()` exposes four default-off, restart-only
+  must check. `Config::agent()` exposes default-off, restart-only
   booleans: `udp_monitor`, `dns_queries` (requires `udp_monitor`),
-  `scan_downloads` and `watch_user_persistence`.
+  `network_monitor`, `network_accounting`, `network_detection`,
+  `scan_downloads` and `watch_user_persistence`. Accounting, live audit
+  detection and nonzero `Config::store().network_history_ms.get()` require
+  `network_monitor`. `NetworkHistoryMs` ranges from 0 (default, no disk
+  history) to 604800000 (seven days). For the new stream initialize
+  `NetworkCoverage::from(&config)` at startup; on each accepted reload call
+  `coverage.restrict(&file)` with the requested config, not the merged one.
+  Invalidate affected queues, caches and cursors on narrowing. Expanding
+  access or retention requires restart. Legacy UDP settings remain independent.
   `ResponseConfig` adds three reloadable fields: `pre_exec_list`
   (`String`), `pre_exec_timeout_ms` (`u16`) and `pre_exec_max_bytes` (`u64`).
   [Validation](../../docs/architecture/OVERVIEW.md#configuration) checks syntax and limits,

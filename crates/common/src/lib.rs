@@ -180,6 +180,7 @@ mod ids;
 mod kind;
 pub mod limits;
 mod line;
+mod network;
 mod payload;
 mod provenance;
 mod response;
@@ -192,9 +193,9 @@ pub use bounded::{ArgText, Argv, EnvText, List, MessageText, NameText, PathText,
 pub use config::{
     AbsPath, AgentConfig, AlertRetentionMs, AuditRetentionMs, BaseUrl, CONFIG_PATH, Change,
     ClientBufferBytes, Config, ConfigError, ControlConfig, GroupName, KeyReload, LogLevel, NAME,
-    PipelineConfig, PublicKeys, QueueBytes, QueueCapacity, RELOAD, Reload, RepoName,
-    ResponseConfig, RulesConfig, SECRET_VALUE, SOCKET_PATH, SocketPath, StoreConfig, StoreMaxBytes,
-    UpdatesConfig, ValueError,
+    NetworkHistoryMs, PipelineConfig, PublicKeys, QueueBytes, QueueCapacity, RELOAD, Reload,
+    RepoName, ResponseConfig, RulesConfig, SECRET_VALUE, SOCKET_PATH, SocketPath, StoreConfig,
+    StoreMaxBytes, UpdatesConfig, ValueError,
 };
 pub use control::{
     ACTIONS_PAGE_SIZE, ALLOWLIST_PAGE_SIZE, AckCondition, Acknowledged, ActionAllowlist, ActionRow,
@@ -223,6 +224,12 @@ pub use kind::{EventKind, Priority};
 pub use line::{
     Decoded, LineSplitter, SCHEMA_VERSION, SkipReason, Skipped, decode_event_line,
     encode_event_line,
+};
+pub use network::{
+    ActivityKind, ByteSource, DnsEvidence, NETWORK_ACTIVITY_NS, NETWORK_PAGE_SIZE, NetActor,
+    NetPhase, NetworkActivity, NetworkCoverage, NetworkFact, NetworkGaps, NetworkPage,
+    NetworkParams, NetworkRecord, PeerContext, PeerSource, SocketKey, Traffic, TrafficBucket,
+    TrafficTotal,
 };
 pub use payload::{
     Alert, Category, Confidence, DedupeKey, Evidence, FileEvidence, KeyPart, ProcessEvidence,

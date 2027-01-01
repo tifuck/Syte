@@ -60,8 +60,8 @@ mod yaml;
 
 pub use compile::{
     CompilationPlan, CompileError, CompiledRules, EvaluationScratch, EventBudget, EventMatches,
-    FirstSeenMatches, PlannedRule, SequenceMatches, SequenceState, TextHits, TextMatchers,
-    WorkExhausted,
+    FirstSeenMatches, NetworkMatches, PlannedRule, SequenceMatches, SequenceState, TextHits,
+    TextMatchers, WorkExhausted,
 };
 pub use diag::{Code, Diagnostic, Level, Position};
 pub use fields::{EnumDomain, Field, IntWidth, RESERVED_FIELDS, ValueClass};

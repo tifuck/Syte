@@ -218,7 +218,10 @@ sh scripts/vm-test.sh fedora ./target/x/prog -- ./prog --flag
 - Each run: overlay on the base image, fresh ed25519 key, NoCloud seed
   (xorriso, genisoimage or cloud-localds), user-mode network with only SSH
   forwarded on 127.0.0.1 to a free port (parallel runs do not collide),
-  serial console in the run directory. On exit, failure or a signal it
+  serial console in the run directory. This is **not egress isolation**.
+  The runner does not set `restrict=on`. Do not use it as-is for
+  [isolated network acceptance](../tests/integration/README.md#network-acceptance).
+  On exit, failure or a signal it
   kills QEMU by the pid in its pidfile, only if that process names the run
   directory, and deletes the run directory. `--keep` leaves the VM up and
   prints how to connect and how to clean up.
@@ -287,13 +290,15 @@ timeouts, cleanup after failure and SIGTERM). Same output and exit status.
 
 `ebpf-build-test.sh` checks `ebpf-build.sh --check-sensor-listing` with
 a synthetic listing. Removing `task_struct::start_boottime` from exec,
-fork or exit must fail that program even when the others and a shared
-shim still have the relocation. No BPF build or VM needed.
+fork, exit, connect or a TCP caller hook must fail that program even when
+the others and a shared shim still have the relocation. TCP namespace reads
+are checked per program too. No BPF build or VM needed.
 
 `ebpf-object-check-test.sh` compiles small exec-sensor-shaped objects with
 clang's BPF target and runs `ebpf-object-check.sh` on them: a complete one
 passes; a ring buffer of the wrong type, a missing map, the fork program in
-the wrong section, another license, no CO-RE records, no BTF and a file
+the wrong section, a readable or evicting TCP association map, a missing
+accept program, another license, no CO-RE records, no BTF and a file
 that is not ELF fail. Needs clang and GNU readelf; loads nothing.
 
 `exec-sensor-guard-test.sh` runs `cargo check -p syte-agent` (offline,

@@ -34,7 +34,17 @@
 //!    and a reload applies all of its changes or none.
 //!
 //! Sensors, the queue, the consumer and the control thread keep running
-//! throughout: a reload touches none of them.
+//! throughout: a reload touches none of them, with one exception.
+//!
+//! # Network opt-outs
+//!
+//! With `agent.network_monitor` running, a file that passes step 2 narrows
+//! network collection at once, before its rules are read: readers, queued
+//! evidence, names and history lose access and the sensors are revoked
+//! (`daemon`, `network::Feed::restrict`). This is the only effect that
+//! stays when step 4 then refuses the reload: a user's opt-out must not
+//! depend on a rule file. The running configuration still shows the startup
+//! values, `network.list` the effective ones. Opting in needs a restart.
 //!
 //! # A removed file
 //!
@@ -56,6 +66,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::network::Requested;
 use syte_common::{
     Change, CheckTimes, Config, Counter, Coverage, Ident, KeyReload, MonitorSettings, RELOAD,
     Reload, RuleHealth,
@@ -83,6 +94,7 @@ struct Running {
     config: Arc<Config>,
     origin: Origin,
     requested: MonitorSettings,
+    requested_network: Requested,
     rules: Arc<Rules>,
     rule_health: RuleHealth,
     reloads: u64,
@@ -118,6 +130,7 @@ impl ConfigState {
         let state = Self {
             running: Mutex::new(Running {
                 requested: monitors(&config),
+                requested_network: Requested::from(&config),
                 config: Arc::new(config),
                 origin,
                 rules: Arc::new(rules),
@@ -182,6 +195,13 @@ impl ConfigState {
     /// reload.
     pub fn current(&self) -> Arc<Config> {
         Arc::clone(&self.lock().config)
+    }
+
+    /// Only an off-at-startup run can serve a policy-only network page.
+    /// Never mistake a failed worker for an opt-out in a later file.
+    pub(crate) fn network_without_worker(&self) -> Option<Requested> {
+        let running = self.lock();
+        (!running.config.agent().network_monitor).then(|| running.requested_network.clone())
     }
 
     /// One immutable snapshot of behavior rules, [`Rules::ioc`] and
@@ -249,7 +269,7 @@ impl ConfigState {
     }
 
     /// Take a single publication, then build every list outside the lock
-    /// shared with the event consumer. Keep only four requested booleans.
+    /// shared with the event consumer. Keep only the requested monitor settings.
     pub(crate) fn status_with_successes(&self) -> (Vec<Counter>, RuleHealth, Coverage, CheckTimes) {
         let snapshot = self.lock().clone();
         let coverage = Coverage {
@@ -421,6 +441,7 @@ pub fn reload(
         rules.home_diagnostics().record(&mut running.rule_health);
         running.config = config;
         running.requested = requested;
+        running.requested_network = Requested::from(&file);
         running.origin = origin;
         running.rules = rules;
         running.reloads = running.reloads.saturating_add(1);

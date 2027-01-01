@@ -58,6 +58,12 @@ reading a live agent in audit mode. Not mockups.
   tree. `inet_sock_set_state` reports outbound TCP attempts. fanotify
   watches selected system paths, including `/etc/ld.so.preload` and the
   direct children of `/etc/cron.d` and `/etc/systemd/system`.
+- **Local network evidence.** Compare sampled connections and listeners
+  with [opt-in socket history](docs/status/README.md#inspect-network-activity)
+  in Desktop Network or `syte-ctl network`. Traffic accounting, UDP, DNS,
+  audit detection, local authentication reports and disk history have
+  separate controls. Review the [settings](docs/architecture/OVERVIEW.md#configuration)
+  before enabling host-wide visibility.
 - **Native desktop app.** An unprivileged GTK 3 / WebKitGTK 4.1 app with
   10 read-only screens, a Watcher status indicator in the top bar and
   best-effort notifications for open high and critical alerts, including

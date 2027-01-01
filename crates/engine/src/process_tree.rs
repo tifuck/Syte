@@ -7,7 +7,7 @@
 //! across a rule reload. Under pressure, evict the earliest exit first,
 //! then the oldest live record. Seeds never evict live observations.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,6 +44,14 @@ type Id = u128;
 // ProcessKey has no Ord. Order by both components, then by first sighting
 // and lifetime id (a restart can share the preceding exit's timestamp).
 type Lifetime = (u32, u64, MonoTime, Id);
+
+// Keep the greatest guard: lifecycle or snapshot evidence always wins,
+// even after eviction. A bare key only fences off that time and earlier.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SeedGuard {
+    KeyOnly(MonoTime),
+    Live,
+}
 
 #[derive(Clone, Copy)]
 struct Link {
@@ -189,7 +197,7 @@ impl Process {
         // At most one slot each for this key and an unresolved parent.
         let inline = size_of::<(Id, Process)>()
             + 2 * size_of::<(ProcessKey, Slot)>()
-            + size_of::<(MonoTime, Id)>()
+            + size_of::<(MonoTime, Id)>().max(size_of::<(Id, ProcessKey)>())
             + size_of::<Lifetime>();
         inline.saturating_add(heap)
     }
@@ -204,11 +212,11 @@ pub struct ProcessTree {
     records: BTreeMap<Id, Process>,
     lifetimes: BTreeSet<Lifetime>,
     // Live ids or exits, never both. A bounded read must not scan retained exits.
-    live_ids: BTreeSet<Id>,
+    live_ids: BTreeMap<Id, ProcessKey>,
     exits: BTreeSet<(MonoTime, Id)>,
     next_id: Id,
     now: MonoTime,
-    seen: Option<HashSet<ProcessKey>>,
+    seen: Option<HashMap<ProcessKey, SeedGuard>>,
     counters: TreeCounters,
 }
 
@@ -224,11 +232,11 @@ impl ProcessTree {
             slots: HashMap::new(),
             records: BTreeMap::new(),
             lifetimes: BTreeSet::new(),
-            live_ids: BTreeSet::new(),
+            live_ids: BTreeMap::new(),
             exits: BTreeSet::new(),
             next_id: 0,
             now: MonoTime::from_nanos(0),
-            seen: Some(HashSet::new()),
+            seen: Some(HashMap::new()),
             counters: TreeCounters::default(),
         }
     }
@@ -238,7 +246,8 @@ impl ProcessTree {
         self.counters
     }
 
-    /// Insert one startup image only if no live event described this key.
+    /// Insert one startup image only without live facts for this key. A
+    /// key-only non-lifecycle event can precede, but never see, this image.
     /// Return whether it was retained. The walk may supply parents later.
     /// `observed_at` is an upper bound on the read time, on the event clock.
     pub fn seed(
@@ -248,7 +257,11 @@ impl ProcessTree {
         snapshot: ProcessSnapshot,
         exec: Exec,
     ) -> bool {
-        if self.seen.as_ref().is_none_or(|seen| seen.contains(&key)) || self.get(key).is_some() {
+        if self.seen.as_ref().is_none_or(|seen| {
+            seen.get(&key)
+                .is_some_and(|&guard| guard >= SeedGuard::KeyOnly(observed_at))
+        }) || self.get(key).is_some()
+        {
             self.counters.seeds_rejected += 1;
             return false;
         }
@@ -265,13 +278,15 @@ impl ProcessTree {
         self.seen = None;
     }
 
-    fn live(&mut self, key: ProcessKey) {
+    fn guard(&mut self, key: ProcessKey, guard: SeedGuard) {
         if let Some(seen) = &mut self.seen {
-            if seen.len() == self.max_processes && !seen.contains(&key) {
+            if seen.len() == self.max_processes && !seen.contains_key(&key) {
                 self.counters.guard_overflow += 1;
                 self.finish_seeding();
             } else {
-                seen.insert(key);
+                seen.entry(key)
+                    .and_modify(|old| *old = (*old).max(guard))
+                    .or_insert(guard);
             }
         }
     }
@@ -300,10 +315,21 @@ impl ProcessTree {
         self.expire(at);
         // A stale endpoint can reject the whole fork. Guard both keys first.
         if let Some(actor) = &event.proc {
-            self.live(actor.key);
+            if actor.snapshot.is_none()
+                && !matches!(
+                    event.payload,
+                    EventPayload::ProcessFork(_)
+                        | EventPayload::ProcessExec(_)
+                        | EventPayload::ProcessExit(_)
+                )
+            {
+                self.guard(actor.key, SeedGuard::KeyOnly(at));
+                return;
+            }
+            self.guard(actor.key, SeedGuard::Live);
         }
         let birth = if let EventPayload::ProcessFork(fork) = &event.payload {
-            self.live(fork.child);
+            self.guard(fork.child, SeedGuard::Live);
             let (since, previous_exit) = self.update_bounds(fork.child);
             if at < since {
                 return;
@@ -317,7 +343,7 @@ impl ProcessTree {
             if at < since {
                 return;
             }
-            self.observe_actor(actor, &event.payload, at, previous_exit)
+            Some(self.observe_actor(actor, &event.payload, at, previous_exit))
         } else {
             None
         };
@@ -349,15 +375,12 @@ impl ProcessTree {
         payload: &EventPayload,
         at: MonoTime,
         previous_exit: Option<MonoTime>,
-    ) -> Option<Id> {
+    ) -> Id {
         let restart = matches!(
             payload,
             EventPayload::ProcessFork(_) | EventPayload::ProcessExec(_)
         );
         let exit = matches!(payload, EventPayload::ProcessExit(_));
-        if !restart && !exit && actor.snapshot.is_none() {
-            return None;
-        }
         let mut process = self.take(actor.key, at, restart, previous_exit);
         let id = process.id;
         // Fork and exec prove identity independently of the latest image.
@@ -428,7 +451,7 @@ impl ProcessTree {
             }
         }
         self.store(process, false);
-        Some(id)
+        id
     }
 
     // Keep the original id, creator and exec on the exited side. Transfer
@@ -472,6 +495,12 @@ impl ProcessTree {
         process.snapshot = snapshot;
     }
 
+    /// Keys in the same order as [`Self::live_processes`], without projecting
+    /// images or scanning retained exits. Bounded by the tree's record limit.
+    pub fn live_keys(&self) -> impl ExactSizeIterator<Item = ProcessKey> {
+        self.live_ids.values().rev().copied()
+    }
+
     /// Active lifetimes in descending slot order, without scanning historical
     /// records or copying exec-only facts. Stop at the caller's list limit.
     pub fn live_processes(&self) -> impl Iterator<Item = ProcessInfo> {
@@ -482,7 +511,7 @@ impl ProcessTree {
                 Text::from_bytes(value.as_bytes())
             }
         }
-        self.live_ids.iter().rev().filter_map(|id| {
+        self.live_ids.keys().rev().filter_map(|id| {
             let process = self.records.get(id)?;
             let (snapshot, observed_ns) = match process.snapshot_by(None) {
                 Some((snapshot, _, at)) => (Some(snapshot), at),
@@ -750,7 +779,7 @@ impl ProcessTree {
         if let Some(at) = process.exited_at {
             self.exits.insert((at, process.id));
         } else {
-            self.live_ids.insert(process.id);
+            self.live_ids.insert(process.id, process.key);
         }
         self.lifetimes.insert(process.lifetime());
         self.records.insert(process.id, process);

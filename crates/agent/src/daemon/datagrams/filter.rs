@@ -1,14 +1,34 @@
 //! Linux classic socket filter (linux/filter.h). SOCK_DGRAM offsets start
 //! at the IP header. All exits return zero, the exact UDP header boundary,
-//! or the declared length of a small outbound DNS question candidate.
+//! or the declared length of a bounded DNS candidate within the opt-in.
 
 use std::io;
 use std::net::IpAddr;
 
 use libc::sock_filter;
 
+use super::dns::{QUERY_FORBIDDEN, QUERY_MAX, REPLY_MASK, REPLY_MAX, RR_MAX, Scope};
 use super::host::Local;
-use super::packet::{DNS_FORBIDDEN, DNS_MAX, IPV4, IPV6};
+use super::packet::{IPV4, IPV6};
+
+/// Only the transaction matcher needs an independent completeness check.
+/// Its two filters partition the original stream, including header-only
+/// unsupported candidates, so a datagram is never counted twice.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Queue {
+    Headers,
+    Questions,
+    Ordinary,
+    Dns,
+}
+
+pub(super) fn queues(scope: Scope) -> (Queue, Option<Queue>) {
+    match scope {
+        Scope::Off => (Queue::Headers, None),
+        Scope::Questions => (Queue::Questions, None),
+        Scope::Answers => (Queue::Ordinary, Some(Queue::Dns)),
+    }
+}
 
 const LD_W: u16 = 0x20;
 const LD_H: u16 = 0x28;
@@ -108,7 +128,58 @@ fn locality(
     Ok(())
 }
 
-fn family(code: &mut Vec<sock_filter>, locals: &[Local], v4: bool, dns: bool) -> io::Result<()> {
+fn candidate(code: &mut Vec<sock_filter>, ip: u32, reply: bool, queue: Queue) -> io::Result<()> {
+    let header = ip + 8;
+    code.push(op(LD_H, if reply { ip } else { ip + 2 }));
+    code.extend(require(
+        JEQ,
+        53,
+        if queue == Queue::Dns { 0 } else { header },
+    ));
+    if queue == Queue::Ordinary {
+        code.push(op(RET, 0));
+        return Ok(());
+    }
+    code.push(op(LD_H, ip + 4));
+    code.extend(require(JGE, 8 + if reply { 35 } else { 19 }, header));
+    let max = if reply { REPLY_MAX } else { QUERY_MAX };
+    let max = u32::try_from(max).map_err(|_| io::ErrorKind::InvalidData)?;
+    code.extend([
+        sock_filter {
+            jf: 1,
+            ..op(JGT, 8 + max)
+        },
+        op(RET, header),
+    ]);
+    let mask = if reply { REPLY_MASK } else { QUERY_FORBIDDEN };
+    code.extend([op(LD_H, header + 2), op(AND, mask.into())]);
+    code.extend(require(JEQ, if reply { 0x8000 } else { 0 }, header));
+    code.push(op(LD_W, header + 4));
+    if reply {
+        code.extend(require(JGE, (1 << 16) + 1, header));
+        code.extend([
+            sock_filter {
+                jf: 1,
+                ..op(JGT, (1 << 16) + u32::from(RR_MAX))
+            },
+            op(RET, header),
+        ]);
+    } else {
+        code.extend(require(JEQ, 1 << 16, header));
+    }
+    code.push(op(LD_W, header + 8));
+    code.extend([
+        sock_filter {
+            jf: 1,
+            ..op(JGT, 1)
+        },
+        op(RET, header),
+    ]);
+    code.extend([op(LD_H, ip + 4), op(ADD, ip), op(RET_A, 0)]);
+    Ok(())
+}
+
+fn family(code: &mut Vec<sock_filter>, locals: &[Local], v4: bool, queue: Queue) -> io::Result<()> {
     let ip = if v4 { 20 } else { 40 };
     let header = ip + 8;
     code.push(op(LD_B, 0));
@@ -156,43 +227,41 @@ fn family(code: &mut Vec<sock_filter>, locals: &[Local], v4: bool, dns: bool) ->
     let outgoing = code.len();
     code.push(op(JA, 0));
     locality(code, locals, v4, false)?;
-    code.push(op(RET, header));
+    let split = matches!(queue, Queue::Ordinary | Queue::Dns);
+    if split {
+        candidate(code, ip, true, queue)?;
+    } else {
+        code.push(op(RET, header));
+    }
     skip_to_end(code, outgoing)?;
     code.extend(require(JEQ, 4, 0)); // PACKET_OUTGOING
     locality(code, locals, v4, true)?;
-    if !dns {
+    if queue == Queue::Headers {
         code.push(op(RET, header));
         return Ok(());
     }
-    code.push(op(LD_H, ip + 2));
-    code.extend(require(JEQ, 53, header));
-    code.push(op(LD_H, ip + 4));
-    code.extend(require(JGE, 8 + 19, header));
-    let max = u32::try_from(DNS_MAX).map_err(|_| io::ErrorKind::InvalidData)?;
-    code.extend([
-        sock_filter {
+    if split {
+        // The only local response copy we use is PACKET_OUTGOING on lo.
+        // Never copy responses sent to an external client by a host server.
+        code.push(op(LD_H, ip + 2));
+        code.push(sock_filter {
             jf: 1,
-            ..op(JGT, 8 + max)
-        },
-        op(RET, header),
-    ]);
-    code.extend([op(LD_H, header + 2), op(AND, DNS_FORBIDDEN.into())]);
-    code.extend(require(JEQ, 0, header));
-    code.push(op(LD_W, header + 4));
-    code.extend(require(JEQ, 1 << 16, header));
-    code.push(op(LD_W, header + 8));
-    code.extend([
-        sock_filter {
-            jf: 1,
-            ..op(JGT, 1)
-        },
-        op(RET, header),
-    ]);
-    code.extend([op(LD_H, ip + 4), op(ADD, ip), op(RET_A, 0)]);
-    Ok(())
+            ..op(JEQ, 53)
+        });
+        let query = code.len();
+        code.extend([op(JA, 0), op(LD_W, HATYPE)]);
+        code.extend(require(
+            JEQ,
+            772,
+            if queue == Queue::Dns { 0 } else { header },
+        ));
+        candidate(code, ip, true, queue)?;
+        skip_to_end(code, query)?;
+    }
+    candidate(code, ip, false, queue)
 }
 
-pub(super) fn program(locals: &[Local], dns: bool) -> io::Result<Vec<sock_filter>> {
+pub(super) fn program(locals: &[Local], queue: Queue) -> io::Result<Vec<sock_filter>> {
     let mut code = vec![
         op(LD_W, PROTOCOL),
         sock_filter {
@@ -201,9 +270,9 @@ pub(super) fn program(locals: &[Local], dns: bool) -> io::Result<Vec<sock_filter
         },
         op(JA, 0),
     ];
-    family(&mut code, locals, true, dns)?;
+    family(&mut code, locals, true, queue)?;
     skip_to_end(&mut code, 2)?;
     code.extend(require(JEQ, IPV6.into(), 0));
-    family(&mut code, locals, false, dns)?;
+    family(&mut code, locals, false, queue)?;
     Ok(code)
 }

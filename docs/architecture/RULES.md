@@ -496,7 +496,7 @@ for `file.rename_to`) and `file.sensitive_read` (`SensitiveRead`).
 The IPv6 scope id of a `SocketAddr` is not part of `ip`. An IPv4-mapped
 IPv6 address (`::ffff:a.b.c.d`) compares as the IPv4 address (5.7).
 
-`net.remote.ioc` is true when a network of a loaded IP IOC list contains
+In the ordinary passes, `net.remote.ioc` is true when a loaded IP list contains
 the remote address (IOC-LISTS.md 8) and false when none does, also while no
 IP list is loaded. It reads the IOC set of the same generation as the rule,
 so a reload changes both together and a refused reload changes neither. The
@@ -504,15 +504,27 @@ single-event and sequence passes each look up the address in memory at
 most once per input. A library caller that does not bind a set with
 `CompiledRules::with_ioc` sees the field as absent.
 
-The boolean carries no list id, network or label into alert evidence.
-The Linux connect sensor supplies outbound TCP attempts, not `net.accept`
-events or a success verdict. Sampled sockets, TCP state history, UDP
-observations and DNS questions are not inputs to this field.
+The boolean carries no list id, network or label. The Linux sensor reports
+outbound TCP attempts, not a verdict. With `agent.network_monitor`,
+`net.accept` reports an inbound accept, not just a handshake. Listeners,
+sampled holders, history, UDP and DNS are not inputs to this field.
+
+With audit detection, `CompiledRules::network_matches` can add a separately
+budgeted single-event pass on an [approved](IOC-LISTS.md#approved-network-indicators)
+TCP peer hit not already in the ordinary set. It supplies `true`, adds only
+new matches and never reruns sequences or takes an ordinary hit away.
+An exhausted extra pass adds nothing. Attribution in the alert title is
+separate from the boolean. When `LNX-C2-0001` is `off`, skip only the
+explicit final `none` exclusion of `net.remote.ioc: true` in `LNX-C2-0002`
+and `LNX-C2-0003`. Keep their CIDR exclusions and all other predicates.
 
 ### 4.10 Auth payloads
 
 Kinds: `auth.login`, `auth.sudo`, `auth.su` (`AuthEvent`). The acting
 process is the service process that reported the attempt, when known.
+The [Linux journal opt-in](LINUX-SENSORS.md#auth-sensor) supplies only
+`auth.service`, `auth.outcome` and the verified reporter's `process.key`.
+It does not populate account, terminal, address or session fields.
 
 | Field | Rust | Class | Absent when |
 |---|---|---|---|
@@ -522,7 +534,7 @@ process is the service process that reported the attempt, when known.
 | `auth.user.name` | `User.name` (`AuthEvent.user`) | `text` (256) | not reported |
 | `auth.target_user.id` | `User.id` (`AuthEvent.target_user`) | `uid` | not `sudo` or `su`, or unknown |
 | `auth.target_user.name` | `User.name` (`AuthEvent.target_user`) | `text` (256) | same |
-| `auth.source` | `AuthEvent.source` | `ip` | not remote |
+| `auth.source` | `AuthEvent.source` | `ip` | not remote or not reported |
 | `auth.session` | `AuthEvent.session` | `text` (256) | not reported |
 | `auth.tty` | `AuthEvent.tty` | `text` (256) | not reported |
 
@@ -914,8 +926,8 @@ The supported session conditions are `process.session_id`, `process.tty`
 (the source address of the login the process descends from, P2.4.2), plus
 the reserved `process.login_user.*` (4.13). A "non-interactive" process
 is written `process.tty: {exists: false}`; B.2 (item 8) records why that
-is approximate today. Auth events carry their own `auth.session`, which is
-not the kernel session id.
+is approximate today. An optional `auth.session` is not the kernel session
+id. An authentication report does not establish a login origin.
 
 ## 7. Sequences and thresholds
 
@@ -1204,6 +1216,7 @@ a rule or be named by an override:
 | `fim:<entry>` | watchlist design (FIM-WATCHLISTS.md 5.1) | `integrity` | set by P3.4.1 |
 | `ioc:<list id>` | a SHA-256 IOC match (IOC-LISTS.md 1) | `malware` | `file.id`, else `file.path`, with the process of the triggering event |
 | `yara:<namespace>:<rule>` | a public YARA hit (YARA.md 8) | `malware` | as for an IOC hash match |
+| `network:<signal>` | [live network audit](DETECTION.md#network-audit) | `anomaly` | socket namespace and phase/endpoint or resolver/type, plus signal-specific evidence; caller if known |
 | `agent:<name>` | the agent about itself (health) | `anomaly` | none |
 
 Known-bad alerts take the list's `severity` and `confidence` hints, the
@@ -2030,8 +2043,8 @@ These are design dependencies. For open items see
 2. File capabilities: `FileMeta` has no file-capability field; add a flag
    so `file.has_caps` can exist (P3.5.3 notes it; needs a payload task in
    P1.2 or P2.1.1).
-3. Failed connections: port-scan rules need connection attempts that fail
-   (refused, timed out), with an outcome; P2.2.1 should report them.
+3. Failed connections: port-scan rules need a rule-visible outcome. The
+   socket monitor's explicit failure phase is not a `net.connect` field.
 4. IP IOC lists: `net.remote.ioc` reads the IOC set of the active
    generation (4.9).
 5. Watched paths: a `file.path` condition filters observed events; it does

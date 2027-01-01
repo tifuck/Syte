@@ -13,12 +13,16 @@
 //!   read blocked in the kernel, or a worker that died) can no longer be
 //!   published, so every later request is answered at once from the cache,
 //!   marked stale, and starts no second sample until that one ends.
-//! - Window: the whole published live list, which holds at most
-//!   [`OBSERVE_MAX_KEYS`] keys. When the longest answer (largest request
+//! - Window: up to [`OBSERVE_MAX_KEYS`] keys. A private key-only tail
+//!   lets successive samples rotate beyond the fixed `processes.list` page.
+//!   Every such sample is partial. When the longest answer (largest request
 //!   id and age) would not fit one response line, trim independent recent
 //!   network activity first. If still too large, keep the first processes
 //!   with their sockets, count one `limited` gap and start the next window
 //!   at the first process cut.
+//! - UDP activity is independently revocable. Even a cached reply must
+//!   still match the active epoch; omit unavailable activity, never replace
+//!   it with an empty history or a newer one.
 //! - Shutdown or a missed deadline discards a sample (also when rechecked
 //!   under the lock at publication): the previous sample stays with its
 //!   own time, marked stale. Without one the answer is `unavailable`,
@@ -43,8 +47,7 @@ use syte_sensor_linux::exec::ExecCounters;
 use syte_sensor_linux::procfs::{self, Observations, limits::OBSERVE_MAX_KEYS};
 
 use super::tap::Hub;
-use crate::daemon::datagrams::Datagrams;
-use crate::pipeline::CounterSource;
+use crate::daemon::datagrams::{Datagrams, LegacyCache};
 
 mod packages;
 
@@ -84,11 +87,16 @@ pub enum Ticket {
     Late,
 }
 
+/// First key to offer next, scoped to the publication's boot.
+type Cursor = Option<(BootId, ProcessKey)>;
+
 #[derive(Debug, Default)]
 struct State {
     /// The latest published sample, with `age_ns` 0 and `stale` false.
     sample: Option<Arc<ObservationSample>>,
-    /// Publication time of the last complete sample, even across later gaps.
+    /// Only a weak reference to the packet history fitted to that sample.
+    udp: Option<LegacyCache>,
+    /// Last complete, nonempty publication, even across later gaps.
     last_success: Option<Instant>,
     /// A refresh was asked for and the worker has not taken it yet.
     wanted: bool,
@@ -99,7 +107,7 @@ struct State {
     /// The last refresh finished without publishing.
     missed: bool,
     /// Where the next window starts in the live list.
-    next: usize,
+    next: Cursor,
 }
 
 /// The sampler shared by the worker and the control thread.
@@ -226,15 +234,16 @@ impl Observer {
     /// The cached sample with its age now; `late` marks it stale (a
     /// refresh did not finish in time). `None` before the first sample.
     pub fn current(&self, late: bool) -> Option<ObservationSample> {
-        let (sample, missed) = {
+        let (sample, missed, udp) = {
             let state = lock(&self.state);
-            (state.sample.clone()?, state.missed)
+            (state.sample.clone()?, state.missed, state.udp.clone())
         };
         let mut sample = (*sample).clone();
         let now = crate::alerts::health_clock().0.as_nanos();
         sample.age_ns = now.saturating_sub(sample.observed_ns.as_nanos());
         sample.stale =
             late || missed || self.stopped() || Duration::from_nanos(sample.age_ns) > STALE_AFTER;
+        sample.udp_activity = udp.and_then(|cache| cache.current(self.udp.as_deref()?));
         Some(sample)
     }
 
@@ -266,10 +275,14 @@ impl Observer {
             state.running = false;
             state.finished += 1;
             state.missed = sampled.is_none();
-            if let Some((sample, next)) = sampled {
-                if !sample.incomplete {
+            if let Some((mut sample, next, epoch)) = sampled {
+                if !sample.incomplete && !sample.processes.items().is_empty() {
                     state.last_success = Some(now);
                 }
+                state.udp = sample
+                    .udp_activity
+                    .take()
+                    .and_then(|rows| self.udp.as_ref()?.cache_legacy(epoch?, rows));
                 state.sample = Some(Arc::new(sample));
                 state.next = next;
             }
@@ -278,29 +291,31 @@ impl Observer {
         }
     }
 
-    /// One window from `start`, and where the next one starts; `None` if
-    /// cancelled, past `deadline` or without a live list.
-    fn sample(&self, start: usize, deadline: Instant) -> Option<(ObservationSample, usize)> {
-        let (boot_id, partial, keys) = self.hub.with_processes(|list| {
-            let keys: Vec<ProcessKey> = list.processes.items().iter().map(|p| p.key).collect();
-            let partial = list.seeding || list.incomplete || list.processes.is_truncated();
-            (list.boot_id, partial, keys)
-        })?;
-        // shortcut: after a cut the next window starts at an index into a
-        // list that changes between samples, so it can skip or repeat a
-        // key; exact rotation would need a cursor by key.
-        let start = if start < keys.len() { start } else { 0 };
-        let window: Vec<ProcessKey> = keys
-            .iter()
-            .cycle()
-            .skip(start)
-            .take(keys.len().min(OBSERVE_MAX_KEYS))
-            .copied()
-            .collect();
-        let next = (start + window.len()) % keys.len().max(1);
+    /// One window, the next cursor and the UDP epoch used to fit it. `None`
+    /// if cancelled, past `deadline` or without a live list.
+    fn sample(
+        &self,
+        start: Cursor,
+        deadline: Instant,
+    ) -> Option<(ObservationSample, Cursor, Option<u64>)> {
+        let (boot_id, partial, mut keys) = self.hub.observation_keys()?;
+        let start = start
+            .filter(|(boot, _)| *boot == boot_id)
+            .map(|(_, key)| key);
+        let offset = if keys.len() > OBSERVE_MAX_KEYS {
+            // Order only on this worker. If the cursor exited, resume at
+            // its successor instead of restarting on each publication.
+            let order = |key: &ProcessKey| (key.pid(), key.start_ns());
+            keys.sort_unstable_by_key(order);
+            start.map(|key| keys.partition_point(|k| order(k) < order(&key)))
+        } else {
+            start.and_then(|key| keys.iter().position(|&k| k == key))
+        };
+        keys.rotate_left(offset.unwrap_or(0));
+        let window = &keys[..keys.len().min(OBSERVE_MAX_KEYS)];
         let observed_ns = crate::alerts::health_clock().0;
         let late = || self.stopped() || Instant::now() >= deadline;
-        let found = procfs::observe(&self.proc_root, &window, late)?;
+        let found = procfs::observe(&self.proc_root, window, late)?;
         let cancel_lookup = || {
             self.stopped() || deadline.saturating_duration_since(Instant::now()) <= PUBLISH_RESERVE
         };
@@ -324,18 +339,15 @@ impl Observer {
         sample.tcp_flows = self.exec.as_ref().and_then(|stats| {
             (stats.flow_counts()[0] == 1).then(|| List::from_items(stats.recent_flows()))
         });
-        sample.udp_activity = self.udp.as_ref().and_then(|stats| {
-            let mut gauges = Vec::new();
-            stats.counters(&mut gauges);
-            gauges
-                .iter()
-                .any(|c| c.name.as_str() == "network.udp.active" && c.value == 1)
-                .then(|| List::from_items(stats.recent()))
+        let epoch = self.udp.as_ref().and_then(|stats| {
+            let (epoch, rows) = stats.legacy_snapshot()?;
+            sample.udp_activity = Some(List::from_items(rows));
+            Some(epoch)
         });
         let next = fit(&mut sample)
-            .and_then(|cut| window.iter().position(|&key| key == cut))
-            .map_or(next, |cut| (start + cut) % keys.len().max(1));
-        Some((sample, next))
+            .or_else(|| keys.get(window.len()).copied())
+            .map(|key| (boot_id, key));
+        Some((sample, next, epoch))
     }
 }
 
@@ -387,7 +399,7 @@ fn first(sample: &ObservationSample, n: usize) -> ObservationSample {
 }
 
 /// Fit holders first, then use any remaining space for the newest entries
-/// of each independent history. Only a process cut rotates the window.
+/// of each independent history. Only a process cut changes the next cursor.
 fn fit(sample: &mut ObservationSample) -> Option<ProcessKey> {
     if fits(sample) {
         return None;
@@ -551,9 +563,13 @@ fn body(
             tcp_state: s.tcp_state,
         })
         .collect();
+    let mut process_gaps = found.gaps;
+    if offered < eligible {
+        process_gaps.limited = process_gaps.limited.saturating_add(1);
+    }
     let incomplete = partial
-        || offered < eligible
-        || found.gaps.is_partial()
+        || processes.items().len() != offered
+        || process_gaps.is_partial()
         || found.socket_gaps.is_partial()
         || processes.is_truncated()
         || sockets.is_truncated();
@@ -569,7 +585,7 @@ fn body(
         sockets,
         tcp_flows: None,
         udp_activity: None,
-        gaps: gaps(found.gaps),
+        gaps: gaps(process_gaps),
         socket_gaps: gaps(found.socket_gaps),
     }
 }

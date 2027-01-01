@@ -9,13 +9,33 @@
 //! - [`exec`]: the production exec record (P1.3.1).
 //! - [`lifecycle`]: the fork and exit record (P1.3.2).
 //! - [`connect`]: the TCP connect record (P2.2.1).
+//! - [`tcp`]: optional TCP lifetime observations.
+//! - [`udp`]: opt-in UDP socket operations, separate from packet samples.
 #![cfg_attr(not(test), no_std)]
 
 pub mod connect;
 pub mod exec;
 pub mod lifecycle;
+pub mod tcp;
+pub mod udp;
 
 use core::mem::{offset_of, size_of};
+
+/// Linux task flags (include/linux/sched.h). Never substitute an executing
+/// kernel or io_uring worker for an unobserved submitting task.
+#[cfg(any(test, target_arch = "bpf"))]
+#[inline(always)]
+pub fn network_worker(flags: u32) -> bool {
+    const PF_KTHREAD: u32 = 0x0020_0000;
+    const PF_IO_WORKER: u32 = 0x10;
+    flags & (PF_KTHREAD | PF_IO_WORKER) != 0
+}
+
+#[test]
+fn operation_caller_is_checked_independently_of_an_earlier_worker() {
+    let callers = [0, 0x10, 0x0020_0000, 0x0020_0010, 0].map(network_worker);
+    assert_eq!(callers, [false, true, true, true, false]);
+}
 
 /// One `sched_process_exec` record of the P1.1.1 spike, as written to the
 /// ring buffer by the `exec-spike` program.

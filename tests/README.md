@@ -3,7 +3,8 @@
 Cross-crate tests. Unit tests live in each crate.
 
 - [Integration](integration/README.md): privileged sensor, daemon and CLI
-  checks in disposable VMs.
+  checks in disposable VMs. The three [offline network verifiers](integration/README.md#network-acceptance)
+  use synthetic data only; their corresponding live fixtures require isolated KVM.
 - [Scenarios](scenarios/README.md): benign behavior-rule fixtures for
   disposable VMs. Exit zero is not detection evidence. `LNX-C2-0003` is a
   negative control, not a live fileless execution test.
@@ -224,7 +225,10 @@ testing. Results of the first boot of every entry:
 - Network: user-mode networking (`-nic user`) only. No bridged or tap
   networking by default. Forward only SSH, only on `127.0.0.1`. Network
   tests use documentation addresses (`192.0.2.0/24`, `198.51.100.0/24`,
-  `203.0.113.0/24`, `2001:db8::/32`) and `example.com`.
+  `203.0.113.0/24`, `2001:db8::/32`) and `example.com`. For socket and
+  detection acceptance require `restrict=on` too. Forwarding only SSH does
+  **not** prevent outbound connections. Check [runner limits](../scripts/README.md#vm-test-runner)
+  before booting.
 - No host directory mounted read-write into a VM. Copy artifacts in with
   `scp`; copy results out the same way.
 - No malware samples, ever, in the VM, the repository or the cache.

@@ -16,8 +16,8 @@
 //! - bytes that are not UTF-8 (a [`Text`] kept as hex) become `\xNN`,
 //!   with the valid parts around them shown as text.
 //!
-//! Streams keep the agent's JSON lines. `respond --json` re-encodes the
-//! validated body and escapes terminal controls that JSON permits literally.
+//! Streams keep the agent's JSON lines. `respond --json` and `network --json`
+//! re-encode the validated body and escape controls JSON permits literally.
 //!
 //! # Human-readable forms
 //!
@@ -44,6 +44,9 @@ use syte_common::{
     ObservationGaps, ObservationSample, PolicyChanged, ProcessEvidence, ProcessKey, ProcessList,
     PublicConfig, RespondResult, RuleList, ScanFile, ScanSummary, Status, Text, User, WallTime,
 };
+
+mod network;
+pub use network::network;
 
 /// Whether `c` must be escaped (module docs).
 fn is_unsafe(c: char) -> bool {
@@ -610,7 +613,7 @@ pub fn respond(result: &RespondResult) -> String {
 }
 
 /// Escape C1, line and bidi controls without changing the decoded strings.
-pub fn respond_json(result: &RespondResult) -> serde_json::Result<String> {
+pub fn terminal_json(result: &impl serde::Serialize) -> serde_json::Result<String> {
     let encoded = serde_json::to_string(result)?;
     let mut out = String::with_capacity(encoded.len() + 1);
     for c in encoded.chars() {

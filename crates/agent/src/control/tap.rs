@@ -56,7 +56,8 @@ use std::time::Instant;
 
 use rustix::event::{EventfdFlags, eventfd};
 use syte_common::{
-    Event, EventId, EventKind, KindFilter, LineHead, ProcessList, RequestId, SharedBody,
+    BootId, Event, EventId, EventKind, KindFilter, LineHead, ProcessKey, ProcessList, RequestId,
+    SharedBody,
 };
 
 use crate::stage::Observer;
@@ -175,6 +176,9 @@ impl Subscription {
 #[derive(Debug)]
 struct ProcessPage {
     list: ProcessList,
+    // Private to the sampler. Never encode keys beyond processes.list.
+    overflow: Vec<ProcessKey>,
+    identity_gap: bool,
     encoded: OnceLock<Option<SharedBody>>,
 }
 
@@ -219,11 +223,22 @@ impl Hub {
         })
     }
 
+    pub(crate) fn publish_processes(&self, list: ProcessList) -> bool {
+        self.publish_process_view(list, Vec::new(), false)
+    }
+
     // Swap only the pointer. The consumer never waits for a client or
     // encodes a page, and dropping the old page happens outside the lock.
-    pub(crate) fn publish_processes(&self, list: ProcessList) -> bool {
+    pub(crate) fn publish_process_view(
+        &self,
+        list: ProcessList,
+        overflow: Vec<ProcessKey>,
+        identity_gap: bool,
+    ) -> bool {
         let page = Arc::new(ProcessPage {
             list,
+            overflow,
+            identity_gap,
             encoded: OnceLock::new(),
         });
         let Ok(mut slot) = self.processes.try_lock() else {
@@ -242,10 +257,20 @@ impl Hub {
             .clone()
     }
 
-    /// Calls `f` with the published process list, outside the lock.
-    pub(super) fn with_processes<R>(&self, f: impl FnOnce(&ProcessList) -> R) -> Option<R> {
+    /// Copy only keys, outside the lock, from one immutable generation.
+    pub(super) fn observation_keys(&self) -> Option<(BootId, bool, Vec<ProcessKey>)> {
         let page = lock(&self.processes).clone()?;
-        Some(f(&page.list))
+        let list = &page.list;
+        let partial =
+            page.identity_gap || list.seeding || list.incomplete || list.processes.is_truncated();
+        let keys = list
+            .processes
+            .items()
+            .iter()
+            .map(|p| p.key)
+            .chain(page.overflow.iter().copied())
+            .collect();
+        Some((list.boot_id, partial, keys))
     }
 
     /// The `eventfd` the control thread polls.

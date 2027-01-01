@@ -1,7 +1,7 @@
 # crates/ctl
 
 Local CLI for the Linux audit agent. `status`, `processes`,
-`observations`, `rules list`, `config show`, `events tail`,
+`observations`, `network`, `rules list`, `config show`, `events tail`,
 `actions list`, `allowlist list`, `incidents list` and `show`, and
 `alerts list`, `show` and `tail` are read-only requests over a
 [Unix socket](../../docs/architecture/OVERVIEW.md#local-ipc-ctl-to-agent).
@@ -18,9 +18,10 @@ for exit codes and `syte-ctl rules list` for the running pack and rule modes.
 
 **Read access is host-wide.** Event and alert evidence can include other
 users' command lines, paths and network peers. Optional monitors can expose
-DNS question names in `observations` and download or persistence paths in
-events and alerts. Treat output, including JSON, as sensitive. Neither
-`mode off` nor the corresponding tray indication stops collection.
+DNS names in `observations` and `network`, matched answers in `network`,
+and download or persistence paths in events and alerts. Treat output,
+including JSON, as sensitive. Neither `mode off` nor the corresponding
+tray indication stops collection.
 
 ## Usage
 
@@ -28,6 +29,8 @@ events and alerts. Treat output, including JSON, as sensitive. Neither
 syte-ctl [--socket <path>] status [--json]
 syte-ctl [--socket <path>] processes [--json]
 syte-ctl [--socket <path>] observations [--json]
+syte-ctl [--socket <path>] network [--before <cursor>] [--limit <n>] [--json]
+syte-ctl [--socket <path>] network [--before <cursor>] [--limit <n>] [--protocol <tcp|udp>] [--direction <inbound|outbound>] [--process <boot>/<pid>@<start_ns>]
 syte-ctl [--socket <path>] rules list [--offset <n>] [--json]
 syte-ctl [--socket <path>] config show [--json]
 syte-ctl [--socket <path>] allowlist list [--before <id>] [--json]
@@ -207,6 +210,105 @@ TCP holder state prints as `tcp_state=unknown`;
 `listening` can still be reported. `ctl` refuses cut lists, missing counts
 and inconsistent holder states or recent activity (exit 5). A valid stale
 or incomplete sample can still exit 0.
+
+## Network evidence
+
+`network` makes one read-only `network.list` request. For sampled socket
+holders, TCP states and listeners, use `observations` separately. An older
+agent's `unknown_request` exits 1; `ctl` never substitutes another view.
+No command here enables collection. The network monitor, accounting,
+detection, UDP and additional DNS settings are opt-ins.
+
+```text
+syte-ctl network --limit 12
+syte-ctl network --protocol tcp --direction inbound
+syte-ctl network --process 0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0/42@10000000
+syte-ctl network --before 35 --json
+```
+
+- One [validated page](../common/README.md) per invocation, newest admissions
+  first. `--limit` (1–64, default 64) bounds records only. For older records
+  pass `next_before` unchanged to `--before` (exclusive). Never derive it
+  from `seq`: `history_ms=0` means memory only; retained records can span
+  runs and use a separate store cursor. Compare the page `boot_id` and
+  `generation` before combining pages. Discard previous results on a change,
+  pause, disable, access loss or `gaps.cursor_lost`; restart without a
+  cursor. A lost cursor is a gap, not the end of history. The CLI keeps no
+  cache or previous page. Repeated pages are not an atomic snapshot.
+- `--json` prints the complete typed page on one line, not the IPC envelope.
+  `u64` values are decimal strings. Times are `CLOCK_BOOTTIME` nanoseconds
+  within a boot, except `wall` and context dates (Unix nanoseconds). Text
+  shows UTC dates, linked durations and measured rates. The CLI rejects
+  malformed, cut, out-of-scope or non-progressing pages before either form
+  of output (exit 5). Exit 0 means a valid reply, **not** complete coverage.
+  Check policy, pause, source states, reasons, last success ages and losses
+  separately. A missing count is unknown, not zero.
+- Text filters intersect **after** paging. Counts show visible / returned.
+  `--process` matches the record actor, accounting caller or DNS requester
+  by agent boot and full lifetime key, not PID alone. Compare both fields
+  to `processes` within the same boot. `--direction` selects the TCP opener
+  direction or UDP operation direction, not byte direction. Rows without
+  a matching field are omitted. Protocol or direction filters omit DNS,
+  which carries neither field. `--direction` also omits running totals:
+  they have sent and received bytes but no connection or operation direction.
+  Display filters cannot be used with `--json`.
+- `records` show observed transitions, not current owners or liveness.
+  A TCP attempt does not imply success, establishment is not accept, and
+  missing outcomes stay unknown. A `udp_bind` is neither a listener nor
+  inbound traffic. `peer=unknown` on a UDP send or receive means the
+  peer is not available; its bytes count for the caller and socket, never a
+  known peer. `peer_source` on a UDP peer is `message`, or the weaker
+  `connected_socket` for the socket's destination: on a receive it does not
+  establish the sender. `errno` is an observed Linux error number.
+  A socket lifetime is opaque and scoped to the record boot and socket
+  namespace inode. An originator is an earlier caller, not proof of who
+  transferred bytes. An executable ID is a device and inode, not a path or
+  verdict. A cgroup ID is not a container identity. `event` is a supplied
+  event key, not an alert ID or authority to act.
+- `traffic` and `dns` are **current-run windows independent of the cursor**.
+  Do not sum pages. Record socket counters are cumulative; traffic buckets
+  are deltas. The bars compare only measured syscall bytes shown for each
+  caller, image and namespace; fractions count reporting buckets. Rates
+  use the actual interval, grouped only for identical start and end times,
+  rounded down to whole bytes/s (`<1` for a positive fraction). No socket
+  counter is assigned to an application. Neither source gives wire totals.
+- **Running totals** (`totals`) are a separate snapshot of measured bytes
+  in the current accounting scope, independent of the record cursor and
+  traffic window. They require `agent.network_accounting` and, for UDP,
+  `agent.udp_monitor`. An absent list is unavailable, not zero. An empty list
+  means no byte measurements reported yet. At most 64 groups cover the
+  socket namespace (`netns`), protocol, source, caller and executable ID
+  across peers. `since` starts the scope; `last` is the group's latest
+  included observation, even in an unfinished second. `sent` and `received`
+  (`up_bytes` and `down_bytes`) can be missing independently. `syscall`
+  bytes without a verified caller and TCP `socket_counter` deltas stay
+  **unassigned**, separate from each other and from callers. Never add
+  sources, buckets or pages. Sampled syscall bytes are **lower bounds** on
+  bytes accepted or copied by successful calls. `incomplete=true` flags
+  possible earlier eviction, a saturated sum or a TCP close showing activity
+  in a direction without a measured call. That gap affects participating
+  groups, not necessarily any specific caller. Without a baseline (as on
+  accept), socket activity alone can flag `gaps.traffic` but supplies no
+  delta. One sequence byte can be FIN. Retransmissions, unread data and
+  unobserved paths make the counts incomparable: a sampled direction can
+  still miss calls. Check coverage and gaps even without that flag.
+- `activity` lists informational patterns of the audit detector, newest first
+  and independent of the cursor: current run only, in memory up to 30
+  minutes, at most 64 rows. These are never alerts, stored or a threat
+  verdict. `first_peer` means the first outbound contact by this process and
+  namespace in that memory, **not ever on this host**. `periodic` means
+  similar intervals, as polling and keepalives also produce.
+  `omitted_for_process` counts more entries of that process and kind; `>=`
+  marks a minimum. The text says whether detection is off, the agent does
+  not report activity, or nothing was seen. `--direction inbound` hides all
+  rows, which are outbound.
+- DNS endpoints follow the question even on a matched answer. Names,
+  addresses, TTL and expiry are transient. A query does not prove a visit,
+  a resolver does not identify its clients and encrypted DNS is not covered.
+  Offline `context` is display only, by record peer address, with prefix,
+  source, generation and dates. An ASN organization is not necessarily the
+  service operator. Without approved local data context stays unknown. The
+  CLI makes no lookups.
 
 ## Rules and running settings
 
@@ -1039,14 +1141,17 @@ Installed graphical login and logout checks belong to P10.3.6.
 - `conn.rs`: one connection: connect errors, request, decoded lines.
 - `follow.rs`: `--reconnect`: backoff, the check for a reader of
   stdout that went away, the gap notice of `events tail`.
-- `output.rs`: escaping and the human-readable forms.
+- `output.rs`: escaping and the human-readable forms; `output/network.rs`
+  renders network evidence and bounded traffic summaries.
 - `update.rs`: `update check`, `status`, `apply`: curl and tar through
   `spawn.rs` (shared with `syte-session`), status file, bundle
   checks, `install.sh`.
 
 ## Tests
 
-Unit tests per module. `tests/cli.rs` runs the real `ctl` against the
+Unit tests per module. `cargo test --locked -p syte-ctl --bin syte-ctl network`
+uses synthetic pages and a local Unix socket fixture, not the agent.
+`tests/cli.rs` runs the real `ctl` against the
 real agent built next to it (`config check` compares its output with
 the agent's `--check-config` on the same files) (with its `test-hooks` feature, enabled by
 the agent's own tests: run `cargo test --workspace`) and against fake

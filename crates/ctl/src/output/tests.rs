@@ -1113,7 +1113,7 @@ fn respond_separates_confirmation_and_receipt_and_escapes_untrusted_text() {
     let shown = respond(&result);
     assert!(shown.contains(r"reason: failed\r\u{2028}"));
     assert!(!shown.contains("--receipt") && !shown.contains("--apply"));
-    let encoded = respond_json(&result).unwrap();
+    let encoded = terminal_json(&result).unwrap();
     assert!(!encoded.trim_end_matches('\n').chars().any(is_unsafe));
     assert_eq!(
         serde_json::from_str::<RespondResult>(&encoded).unwrap(),

@@ -784,6 +784,41 @@ PID 1's network namespace. `sensor.home.*` is absent when both home options are
 off. UDP monitoring supplies both `network.udp.*` and `network.dns.*`.
 Missing counters are unknown, not zeros.
 
+## Network monitoring
+
+`agent.network_monitor = true` adds the socket sources behind
+`network.list`. It starts two threads: `network-feed` joins the sources and
+`network` keeps the current records and traffic windows (`network` module).
+`network.list` has a check for each source with the age of its last admitted
+record. `live` means attached and no loss counted, not complete.
+
+- **TCP** needs the process sensor. Listen, accept and close also become
+  ordinary events, so rules can see them. `net.connect` is unchanged and is
+  still sent once.
+- **UDP** needs `udp_monitor` and the host namespaces listed above, but not
+  a working packet capture. The packet worker needs its own address checks
+  and only it supplies DNS names.
+- **Links.** A record cites its event only when both came from the same
+  kernel record, as with every TCP start and close. It names the
+  caller's executable only if that file was known before the operation and
+  `/proc` still shows it afterwards. Short-lived processes often have none.
+- **DNS callers** need an exact local address, peer and length on the send,
+  no uncertain send from the same local port, and proof that no send was
+  missed. The sensor measures lengths for this without `network_accounting`
+  and keeps only those of sends to port 53. An unbound or wildcard socket, a
+  lost record or a kernel worker's send leave the question without one.
+- **Opting out** in a valid `agent.toml` takes effect on reload, even if its
+  rules are refused. The programs stop too, also for accounting alone; with
+  DNS still on they go on measuring UDP lengths. Opting in needs a restart.
+- **History and detection** run on the alert path
+  (`alerts::network` module docs). On shutdown, facts are flushed before the
+  consumer ends and stored before the worker stops.
+- **Peer context** is read from [approved local files](NETWORK-SOURCES.md)
+  at start and on every accepted reload, for display only.
+
+`ctl status` adds three `network.socket.*` totals: the attached TCP state
+hook, records delivered and every loss. `network.list` says which.
+
 ## Process lineage (P1.3.4)
 
 The consumer updates one in-memory tree from each stamped event before

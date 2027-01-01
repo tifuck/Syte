@@ -51,9 +51,10 @@ Programs and record layouts:
   Output skips the shared ring when more than half is unread.
   After successful output, only `CLOSE` to `SYN_SENT` with a socket
   association can start tracking in `FLOW_STATE`, a private 16,384-entry
-  LRU. Tracking failure does not retract the attempt. Establishment and
-  close transitions use `FLOW_EVENTS` (1 MiB); neither ring exposes a
-  kernel pointer.
+  LRU. Recheck the key after probe-reading the value, which another CPU
+  could have recycled. Tracking failure does not retract the attempt.
+  Establishment and close transitions use `FLOW_EVENTS` (1 MiB); neither
+  ring exposes a kernel pointer.
   `FlowRecord::decode` checks the native 88-byte `FLOW_RECORD_SIZE` layout:
   original `ConnectRecord`, `at_ns`, `established_ns` (zero if unknown),
   `sent`, `received`, flags and reserved word. `FLOW_CLOSED` marks close,
@@ -63,6 +64,87 @@ Programs and record layouts:
   every LRU eviction. Missing establishment is not a failure. Byte counts
   belong to the socket at close, not necessarily to the connecting task.
   These observations do not change `net.connect` or enter the event ring.
+- `src/tcp.rs` and `src/tcp_sensor.rs`: opt-in TCP lifetime observations,
+  independent of `FLOW_EVENTS` and the original connect program. `tcp_state`
+  attaches to the same raw tracepoint. Outbound tracking starts on `CLOSE`
+  to `SYN_SENT`; only `SYN_SENT` to `CLOSE` is explicit failure. Positive
+  `sk_err` is an observed socket error, not a syscall return. Successful
+  `inet_listen` and `inet_accept` returns supply the listener or new socket
+  and the actual caller. A handshake is never an accept. These FEXIT hooks
+  need BTF, trampolines and return/argument helpers; missing hooks leave gaps.
+  A socket operation does not guarantee the caller got a descriptor. An
+  already-reset socket with known endpoints can have an accept but no
+  invented close. Starts exclude kernel and IO workers and unusable peers
+  (including port zero). An untracked transition alone is not a known loss.
+  Attempts share the legacy event's exact time and absent local endpoint.
+  When already bound, the local endpoint stays in the association for
+  later transitions even if the socket has lost its port by failure.
+  `TCP_STATE` is an unpinned, userspace-unreadable, preallocated 16,384-entry
+  hash, not an LRU. `TCP_BUSY` (4,096 entries) provides a nonblocking
+  exclusive claim by socket key during reads and mutations; no map slot
+  pointer survives the claim. Contention or exhaustion counts as a miss.
+  Transfers recheck the lifetime after reading fields. Full state maps
+  refuse new associations. `TCP_EVENTS` (1 MiB) carries only
+  120-byte `TCP_ABI` records, with socket namespace inode, a per-load serial
+  (per-CPU sequence plus CPU, high bit clear), caller key, optional cgroup,
+  boot times and IPv4/IPv6 endpoints. No interface or container is inferred.
+  With accounting and `TCP_POLICY.DELTAS`, each positive `tcp_sendmsg` or
+  `tcp_recvmsg` result on a verified tracked file socket can produce a
+  `TRANSFER`. `SENT` or `RECEIVED` identifies the one measured field and
+  the caller and cgroup **at return**, not the earlier connector/acceptor.
+  Half-close permits further reads. Connection direction does not change
+  for a read or write. Only these FEXIT hooks count, not also their
+  IPv4/IPv6 wrappers or locked callees.
+  They require function argument helpers. `tcp_recvmsg` flags are argument
+  4 (zero-based) on the [six-argument prototype](https://raw.githubusercontent.com/torvalds/linux/v5.14/include/net/tcp.h),
+  and argument 3 on the [five-argument](https://raw.githubusercontent.com/torvalds/linux/v6.12/include/net/tcp.h)
+  and [four-argument](https://raw.githubusercontent.com/torvalds/linux/v7.2/include/net/tcp.h) prototypes.
+  Unknown arities count as read errors. No peeks, error queue, truncated
+  reads, workers, pre-attachment sockets, EOF or guessed requested sizes.
+  Paths bypassing these hooks (e.g. splice reads) are not measured.
+  `TCP_BUDGET` limits deltas to a 256-operation burst then 4,000/s per CPU;
+  deltas also yield above half of `TCP_EVENTS` unread. Both refusals count
+  as `LOST`. Deltas never enter the ordered process ring.
+  Older accounting readers without `DELTAS` receive a socket counter sample
+  instead, at most once per second per CPU and serial bucket (256 buckets);
+  collisions can defer samples. In both modes establishment and terminal
+  reads are independent cumulative `BYTES` records, not caller transfers.
+  A readable establishment gives a baseline; an accept alone does not.
+  With event output enabled, listen, accept and close also use the ordered
+  process ring while at most one quarter is unread. `TCP_COUNTS` separates
+  admissions, removals, refusals, known misses, invalid transitions, each
+  ring's losses, field read failures and filtered starts.
+- `src/udp.rs`, `src/udp_sensor.rs` and `shim/udp.c`: optional IPv4 and
+  IPv6 UDP socket operations on `inet{,6}_*` wrappers, independently
+  attachable. FEXIT observes successful protocol creation, bind, send and
+  receive; FENTRY observes final release starting, not `close(2)` success.
+  Tracing needs kernel BTF, trampolines, typed socket-cookie support and
+  the function argument count helper for FEXIT. `UDP_POLICY` enables the
+  stream and, separately, successful operation byte counts. Without
+  `ACCOUNTING`, `DNS_LENGTHS` measures only sends to UDP port 53, never
+  receives or traffic to another port. `UDP_EVENTS`
+  (256 KiB) carries 96-byte `UDP_ABI` records, including socket namespace
+  and cookie. No packet counts, payload, ancillary data or pointer values.
+  A measured zero is explicit. `peer` tells where the remote endpoint came
+  from. `PEER_MESSAGE` was supplied or returned with the message. A zero
+  family is interpreted only on a successful IPv4 send with a complete
+  sockaddr_in, nonzero address and port. Only kernel address fields are
+  probe-read; no name pointer is kept or used after the hook. Without a
+  message address, `PEER_CONNECTED` is the socket's destination on return,
+  only in state `TCP_ESTABLISHED` (how UDP marks connect(2)) with a nonzero
+  port and address. Disconnect clears the state, port and IPv4 address but
+  leaves the old IPv6 address, which is therefore never read alone. IPv6
+  sockets hold an IPv4 destination in mapped form; only a link-local one has
+  a scope, from the bound interface. The connected source is weaker: another
+  thread can reconnect or disconnect during the call, a datagram queued
+  before connect(2) can come from elsewhere, and a corked send keeps an
+  earlier destination. Otherwise there is no peer. An `AF_INET6` send with a
+  16-byte address also has none: kernels before 6.3 without the stable fix
+  leave `msg_name` of an IPv4-mapped send in a dead stack frame that looks
+  the same. No coverage claims for routing, forwarding, tunnel interfaces,
+  offload or delivery. `UDP_COUNTS` separates output losses, unreadable
+  fields, excluded workers and excluded transfers (including peeks and
+  truncated reads). Neither optional stream measures kernel-skipped runs.
 - `shim/exec_record.c`: its CO-RE C shim, one read function per path
   (start, parent, `real_cred` ids and capabilities, exe inode, argument
   range, session, terminal, descriptor table, open file, socket family),
@@ -71,6 +153,15 @@ Programs and record layouts:
 - `shim/exec_task.c`: the CO-RE C shim. Reads
   `task->group_leader->start_boottime` and `task->real_parent->tgid`
   with `BPF_CORE_READ_INTO`.
+
+The production hooks use plain atomic BPF adds for counters, reserving the
+high half for exhaustion. `TCP_BUSY` uses odd keys for exclusive access to
+per-CPU serial and sample slots, separate from aligned socket keys. A nested
+allocation is refused rather than reusing a serial, and the sequence stops
+before the reserved high bit. The [arm64 JIT at the 5.14 support floor](https://raw.githubusercontent.com/torvalds/linux/v5.14/arch/arm64/net/bpf_jit_comp.c)
+accepts only non-fetching adds for atomic operations. Even disabled branches
+are compiled, so the object check rejects newer atomics in all executable
+sections. The loader checks actual hook availability on each distribution.
 
 Host builds (`cargo build --workspace`) compile only the library and the
 stub; `aya-ebpf` is a dependency for `target_arch = "bpf"` only.
@@ -100,8 +191,10 @@ Check a saved listing without building or loading anything:
 - `sh scripts/ebpf-build.sh --check-sensor-listing <listing>`:
   `SENSOR_FIELDS` in `sched_process_exec`, `FORK_FIELDS` in
   `sched_process_fork`, `EXIT_FIELDS` in `sched_process_exit` and
-  `CONNECT_FIELDS` in `inet_sock_set_state`. Each
-  read must appear in its own program and section. The check requires
+  `CONNECT_FIELDS` in `inet_sock_set_state`, plus the TCP fields for
+  `tcp_state`, `tcp_listen_ok`, `tcp_accept_ok`, `tcp_sent` and `tcp_received`,
+  and the UDP socket, caller and message fields applicable to each hook.
+  Each read must appear in its own program and section. The check requires
   inlined reads: an out-of-line shim alone does not prove who calls it.
   `sh scripts/tests/ebpf-build-test.sh` tests that boundary.
 
@@ -139,7 +232,7 @@ The verifier accepted them on Rocky 9 (kernel 5.14.0-741.22.1.el9_9) in
 the P1.1.1 VM run (`tests/integration/README.md`, exec-spike.sh).
 
 The production `exec-sensor` object contains the exec, fork, exit and
-outbound TCP programs. A build check does not verify runtime attachment.
+TCP/UDP programs. A build check does not verify runtime attachment.
 The CI `ebpf` job and the release workflow build it with the same tools
 and both checks above (P0.2.11).
 

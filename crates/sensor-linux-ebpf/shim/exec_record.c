@@ -14,6 +14,7 @@
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_core_read.h>
+#include "udp.c"
 
 // Each struct is mirrored by the struct of the same name in
 // src/exec_sensor.rs (CamelCase, without the am_ prefix).
@@ -367,7 +368,7 @@ int am_flow_socket(const void *sock, __u64 *out)
 	return BPF_CORE_READ_INTO(out, sk, sk_socket);
 }
 
-// Called only on a verified TCP close. Neither counter is used unless
+// Called only on verified TCP sockets. Neither counter is used unless
 // both fields exist and both reads succeed.
 int am_tcp_bytes(const void *sock, __u64 *sent, __u64 *received)
 {
@@ -381,4 +382,77 @@ int am_tcp_bytes(const void *sock, __u64 *sent, __u64 *received)
 	if (err)
 		return err;
 	return BPF_CORE_READ_INTO(received, tp, bytes_received);
+}
+
+// Optional TCP programs (src/tcp_sensor.rs). Socket pointers never leave
+// kernel-private tracking. All addresses are copied in network byte order.
+int am_tcp_sock(const void *socket, __u64 *out)
+{
+	const struct socket *s = socket;
+
+	return BPF_CORE_READ_INTO(out, s, sk);
+}
+
+int am_tcp_file(const void *socket, __u64 *out)
+{
+	const struct socket *s = socket;
+
+	return BPF_CORE_READ_INTO(out, s, file);
+}
+
+struct am_tcp_endpoints {
+	__u8 local[16], remote[16];
+	__u32 netns;
+	__u16 family, protocol, local_port, remote_port;
+	__u8 state, reserved[3];
+};
+
+// Each program needs its own CO-RE relocations in the linked object.
+__attribute__((always_inline))
+int am_tcp_endpoints(const void *sock, struct am_tcp_endpoints *out)
+{
+	const struct sock *sk = sock;
+	int err;
+
+	if (!bpf_core_field_exists(sk->__sk_common.skc_net.net))
+		return -2;
+	if ((err = BPF_CORE_READ_INTO(&out->protocol, sk, sk_protocol)) ||
+	    (err = BPF_CORE_READ_INTO(&out->family, sk, __sk_common.skc_family)) ||
+	    (err = BPF_CORE_READ_INTO(&out->state, sk, __sk_common.skc_state)) ||
+	    (err = BPF_CORE_READ_INTO(&out->local_port, sk, __sk_common.skc_num)) ||
+	    (err = BPF_CORE_READ_INTO(&out->remote_port, sk, __sk_common.skc_dport)))
+		return err;
+	return BPF_CORE_READ_INTO(&out->netns, sk, __sk_common.skc_net.net, ns.inum);
+}
+
+int am_tcp_v4(const void *sock, struct am_tcp_endpoints *out)
+{
+	const struct sock *sk = sock;
+	int err;
+
+	err = bpf_core_read(out->local, 4, &sk->__sk_common.skc_rcv_saddr);
+	if (err)
+		return err;
+	return bpf_core_read(out->remote, 4, &sk->__sk_common.skc_daddr);
+}
+
+int am_tcp_v6(const void *sock, struct am_tcp_endpoints *out)
+{
+	const struct sock *sk = sock;
+	int err;
+
+	if (!bpf_core_field_exists(sk->__sk_common.skc_v6_rcv_saddr) ||
+	    !bpf_core_field_exists(sk->__sk_common.skc_v6_daddr))
+		return -2;
+	err = bpf_core_read(out->local, 16, &sk->__sk_common.skc_v6_rcv_saddr);
+	if (err)
+		return err;
+	return bpf_core_read(out->remote, 16, &sk->__sk_common.skc_v6_daddr);
+}
+
+int am_tcp_error(const void *sock, __s32 *out)
+{
+	const struct sock *sk = sock;
+
+	return BPF_CORE_READ_INTO(out, sk, sk_err);
 }

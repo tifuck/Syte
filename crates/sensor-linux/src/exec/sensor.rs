@@ -40,12 +40,15 @@
 
 mod flows;
 mod records;
+pub mod tcp;
+pub mod udp;
 
 pub use records::{ConnectSnapshot, HookSnapshot, LifecycleSnapshot};
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aya::Ebpf;
@@ -56,12 +59,13 @@ use aya::programs::{RawTracePoint, TracePoint};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::time::{ClockId, Timespec, clock_gettime};
 use syte_common::{
-    CheckHistory, CheckScope, CheckTimes, EventKind, Ident, MessageText, ParseError, ProcessKey,
-    SendError, Sensor, SensorContext, SensorError, WallTime,
+    CheckHistory, CheckScope, CheckTimes, EventKind, Ident, MessageText, NetworkFact, ParseError,
+    ProcessKey, SendError, Sensor, SensorContext, SensorError, WallTime,
 };
 use syte_sensor_linux_ebpf::connect::{self as connect_abi, CONNECT_ABI, FlowRecord};
 use syte_sensor_linux_ebpf::exec::{EXEC_ABI, EXEC_RECORD_MAX_SIZE, earlier_version};
 use syte_sensor_linux_ebpf::lifecycle::{LIFECYCLE_ABI, counts, first_word};
+use syte_sensor_linux_ebpf::tcp::{TCP_ABI, TcpRecord};
 
 use super::enrich::{Enrichment, Skipped, enrich};
 use super::{ExecFacts, Rejected, convert, wall_ns};
@@ -111,6 +115,8 @@ pub struct ExecCounters {
     lifecycle: records::LifecycleCounters,
     connect: records::ConnectCounters,
     flows: flows::Counters,
+    tcp: tcp::Counters,
+    udp: udp::Counters,
     history: CheckHistory,
 }
 
@@ -207,7 +213,9 @@ impl ExecCounters {
     }
 
     fn add(counter: &AtomicU64, n: u64) {
-        counter.fetch_add(n, Ordering::Relaxed);
+        let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+            Some(old.saturating_add(n))
+        });
     }
 
     fn not_enriched(&self, why: Skipped) {
@@ -252,6 +260,9 @@ enum Hook {
 
 /// The kernel side as the reader sees it: one ring, independent hooks.
 trait Source {
+    fn udp_object(&mut self) -> Option<&mut Ebpf> {
+        None
+    }
     fn attach(&mut self, hook: Hook) -> Result<(), SensorError>;
     /// Copies the next record into `out`; `false` when the ring is empty.
     fn next(&mut self, out: &mut Vec<u8>) -> bool;
@@ -267,6 +278,11 @@ trait Source {
     fn store_connect_counts(&self, counters: &ExecCounters);
     fn has_flows(&self) -> bool;
     fn next_flow(&mut self) -> Option<Result<FlowRecord, connect_abi::DecodeError>>;
+    fn attach_tcp(&mut self, options: tcp::TcpOptions) -> u64;
+    fn next_tcp(&mut self) -> Option<Result<TcpRecord, connect_abi::DecodeError>>;
+    fn stop_tcp(&mut self) -> bool;
+    /// Whether the sampling hooks detached; `None` if the programs still count.
+    fn stop_tcp_accounting(&mut self) -> Option<bool>;
 }
 
 /// Aya owns the links until explicitly detached or the object is dropped.
@@ -281,6 +297,7 @@ struct Kernel {
     counts: Result<PerCpuArray<MapData, u64>, SensorError>,
     connect_counts: Result<PerCpuArray<MapData, u64>, SensorError>,
     flows: Option<flows::Maps>,
+    tcp: Option<tcp::Maps>,
 }
 
 impl Kernel {
@@ -329,6 +346,7 @@ impl Kernel {
             counts,
             connect_counts,
             flows,
+            tcp: None,
         })
     }
 }
@@ -352,10 +370,21 @@ fn raw_tracepoint<'a>(
 
 fn sum(map: &PerCpuArray<MapData, u64>, index: u32) -> Option<u64> {
     let values = map.get(&index, 0).ok()?;
-    Some(values.iter().fold(0u64, |a, &b| a.saturating_add(b)))
+    sum_counts(values.iter().copied())
+}
+
+fn sum_counts(mut values: impl Iterator<Item = u64>) -> Option<u64> {
+    // Kernel counters reserve the high bit for an exhausted slot.
+    values.try_fold(0u64, |a, b| {
+        (b >> 63 == 0).then_some(b).and_then(|b| a.checked_add(b))
+    })
 }
 
 impl Source for Kernel {
+    fn udp_object(&mut self) -> Option<&mut Ebpf> {
+        Some(&mut self.ebpf)
+    }
+
     fn attach(&mut self, hook: Hook) -> Result<(), SensorError> {
         let (name, counts) = match hook {
             Hook::Exec => (EXEC, None),
@@ -448,6 +477,9 @@ impl Source for Kernel {
         if let Some(maps) = &self.flows {
             maps.sample(&counters.flows);
         }
+        if let Some(maps) = &self.tcp {
+            maps.sample(&counters.tcp);
+        }
     }
 
     fn has_flows(&self) -> bool {
@@ -456,6 +488,25 @@ impl Source for Kernel {
 
     fn next_flow(&mut self) -> Option<Result<FlowRecord, connect_abi::DecodeError>> {
         self.flows.as_mut()?.next()
+    }
+
+    fn attach_tcp(&mut self, options: tcp::TcpOptions) -> u64 {
+        self.tcp = tcp::Maps::attach(&mut self.ebpf, options, self.connect.is_some());
+        self.tcp.as_ref().map_or(0, tcp::Maps::hooks)
+    }
+
+    fn next_tcp(&mut self) -> Option<Result<TcpRecord, connect_abi::DecodeError>> {
+        self.tcp.as_mut()?.next()
+    }
+
+    fn stop_tcp(&mut self) -> bool {
+        self.tcp
+            .as_mut()
+            .is_none_or(|maps| maps.stop(&mut self.ebpf))
+    }
+
+    fn stop_tcp_accounting(&mut self) -> Option<bool> {
+        self.tcp.as_mut()?.stop_accounting(&mut self.ebpf)
     }
 }
 
@@ -496,9 +547,54 @@ pub struct ExecSensor {
     proc_root: PathBuf,
     counters: Arc<ExecCounters>,
     on_attach: Option<Box<dyn Fn(ProcessAttachment) + Send>>,
+    tcp: Option<tcp::Outlet>,
+    udp: Option<udp::Sink>,
+}
+
+/// Additional permissions for [`ExecSensor::with_network`]. That call is
+/// itself the TCP monitoring opt-in; without it no new hooks are attached.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NetworkOptions {
+    /// UDP socket metadata, independent of the legacy packet sampler.
+    pub udp: bool,
+    /// Successful TCP/UDP operation bytes and TCP socket counters, never packets.
+    pub accounting: bool,
+    /// Also emit ordered listen, accept and close events for the pipeline.
+    pub events: bool,
+}
+
+impl ExecCounters {
+    /// Permanently stop both optional streams. Invalidate the consumer's
+    /// queues and caches separately before serving under a narrower scope.
+    pub fn disable_network(&self) {
+        self.disable_tcp();
+        self.disable_udp();
+    }
+
+    /// Permanently stop byte accounting in both streams, not the streams.
+    pub fn disable_accounting(&self) {
+        self.disable_tcp_accounting();
+        self.disable_udp_accounting();
+    }
 }
 
 impl ExecSensor {
+    /// Opt in to the common evidence stream only when monitoring is enabled.
+    /// Both sources use nonblocking delivery and independent drain quotas.
+    pub fn with_network(mut self, options: NetworkOptions, tx: SyncSender<NetworkFact>) -> Self {
+        self.udp = options
+            .udp
+            .then(|| udp::Sink::network(tx.clone(), options.accounting));
+        self.with_tcp(
+            tcp::TcpOptions {
+                accounting: options.accounting,
+                events: options.events,
+            },
+            tx,
+            tcp::TcpFact::into_network,
+        )
+    }
+
     /// A sensor that loads `object`, the bytes of the verified
     /// `exec-sensor` program, from a source the caller trusts.
     pub fn new(object: Vec<u8>) -> Result<Self, ParseError> {
@@ -508,6 +604,8 @@ impl ExecSensor {
             proc_root: PathBuf::from("/proc"),
             counters: Arc::default(),
             on_attach: None,
+            tcp: None,
+            udp: None,
         })
     }
 
@@ -532,6 +630,17 @@ impl Sensor for ExecSensor {
     }
 
     fn kinds(&self) -> &[EventKind] {
+        if self.tcp.as_ref().is_some_and(|out| out.options.events) {
+            return &[
+                EventKind::ProcessExec,
+                EventKind::ProcessFork,
+                EventKind::ProcessExit,
+                EventKind::NetConnect,
+                EventKind::NetListen,
+                EventKind::NetAccept,
+                EventKind::NetClose,
+            ];
+        }
         &[
             EventKind::ProcessExec,
             EventKind::ProcessFork,
@@ -579,20 +688,21 @@ enum Record {
     Exec(Pending),
     Lifecycle(LifecycleFacts),
     Connect(ConnectFacts),
+    Tcp(tcp::Pending),
 }
 
 impl Record {
     fn exec(&mut self) -> Option<&mut Pending> {
         match self {
             Self::Exec(p) => Some(p),
-            Self::Lifecycle(_) | Self::Connect(_) => None,
+            Self::Lifecycle(_) | Self::Connect(_) | Self::Tcp(_) => None,
         }
     }
 
     fn exec_key(&self) -> Option<ProcessKey> {
         match self {
             Self::Exec(p) => Some(p.facts.key),
-            Self::Lifecycle(_) | Self::Connect(_) => None,
+            Self::Lifecycle(_) | Self::Connect(_) | Self::Tcp(_) => None,
         }
     }
 }
@@ -612,11 +722,12 @@ struct Reader {
 }
 
 /// Clear coverage before detach, including when the sensor unwinds.
-struct Ready<'a>(&'a ExecCounters);
+struct Ready<'a>(&'a ExecCounters, Option<udp::Reader<'a>>);
 
 impl Drop for Ready<'_> {
     fn drop(&mut self) {
         self.0.flows.set_available(false);
+        self.0.tcp.clear();
         let (life, connect) = (&self.0.lifecycle, &self.0.connect);
         for hook in [&life.fork, &life.exit, &connect.hook] {
             hook.attached.store(0, Ordering::Relaxed);
@@ -648,8 +759,13 @@ impl ExecSensor {
         self.counters
             .flows
             .set_available(report.connect.is_ok() && source.has_flows());
+        self.start_tcp(source);
+        let udp = self
+            .udp
+            .as_ref()
+            .and_then(|sink| udp::Reader::enable(source.udp_object(), sink, &self.counters.udp));
         self.counters.attached.store(1, Ordering::Release);
-        let ready = Ready(&self.counters);
+        let ready = Ready(&self.counters, udp);
         if let Some(notify) = &self.on_attach {
             notify(report);
         }
@@ -665,7 +781,7 @@ impl ExecSensor {
         source: &mut dyn Source,
         mut shutdown_max: usize,
     ) -> Result<(), SensorError> {
-        let ready = self.attach(source)?;
+        let mut ready = self.attach(source)?;
         let mut outcome = Ok(());
         let mut reader = Reader::default();
         let mut pending = Vec::new();
@@ -690,6 +806,9 @@ impl ExecSensor {
             let now = Instant::now();
             if now >= next_drops {
                 self.store_drops(source);
+                if let Some(udp) = &ready.1 {
+                    udp.sample();
+                }
                 next_drops = now + DROPS_EVERY;
             }
             // Never wait on the optional ring. Give the process ring first
@@ -698,7 +817,9 @@ impl ExecSensor {
                 .flows
                 .drain(source, &self.counters.flows, flows::BATCH);
             self.counters.record(&[flow]);
-            if !full && pending.is_empty() && !more_flows {
+            let more_tcp = self.drain_tcp(source, tcp::BATCH);
+            let more_udp = udp::Reader::drain(&mut ready.1);
+            if !full && pending.is_empty() && !more_flows && !more_tcp && !more_udp {
                 let timeout = STOP_POLL.min(next_drops.saturating_duration_since(now));
                 if let Err(reason) = source.wait(timeout) {
                     outcome = Err(failed(&reason));
@@ -707,6 +828,7 @@ impl ExecSensor {
             }
         }
         drop(ready);
+        self.stop_tcp(source);
         outcome.and(self.shutdown(ctx, source, &mut reader, pending, shutdown_max))
     }
 
@@ -765,6 +887,7 @@ impl ExecSensor {
             .flows
             .drain(source, &self.counters.flows, SHUTDOWN_MAX);
         self.counters.record(&[flow]);
+        self.drain_tcp(source, SHUTDOWN_MAX);
         self.store_drops(source);
         outcome
     }
@@ -797,6 +920,12 @@ impl ExecSensor {
             if family == Some(CONNECT_ABI >> 16) {
                 if let Some(facts) = self.counters.connect.decode(buf) {
                     batch.records.push(Record::Connect(facts));
+                }
+                continue;
+            }
+            if family == Some(TCP_ABI >> 16) {
+                if let Some(pending) = self.tcp_event(buf) {
+                    batch.records.push(Record::Tcp(pending));
                 }
                 continue;
             }
@@ -862,6 +991,12 @@ impl ExecSensor {
                     (e.into_event(clock.wall(e.boot_ns)), &mut exit)
                 }
                 Record::Connect(c) => (c.into_event(clock.wall(c.boot_ns)), &mut connect),
+                Record::Tcp(record) => {
+                    if let Some(event) = record.event(&clock) {
+                        open &= ctx.emit(event);
+                    }
+                    continue;
+                }
             };
             match ctx.try_emit(event) {
                 Ok(()) => *admitted = true,
@@ -989,6 +1124,13 @@ impl Clock {
         Self { boot_ns, wall_ns }
     }
 
+    /// New evidence requires a checked correlation, not drain time as a fallback.
+    fn network_wall(&self, event_boot_ns: u64) -> Option<WallTime> {
+        let age = self.boot_ns?.checked_sub(event_boot_ns)?;
+        let wall = self.wall_ns.checked_sub(age)?;
+        (wall != 0).then(|| WallTime::from_unix_nanos(wall))
+    }
+
     /// The wall time of `event_boot_ns`. Without a boot clock reading,
     /// the wall reading itself.
     fn wall(&self, event_boot_ns: u64) -> WallTime {
@@ -1064,6 +1206,10 @@ mod tests {
         /// `None` ends one drain: the ring is empty at that moment.
         records: VecDeque<Option<Vec<u8>>>,
         flows: Option<VecDeque<Vec<u8>>>,
+        tcp: Option<VecDeque<Vec<u8>>>,
+        tcp_attaches: usize,
+        /// Calls to stop accounting; the first one fails.
+        tcp_narrowed: usize,
         endless: bool,
         attach_failed: Vec<Hook>,
         attempted: Vec<Hook>,
@@ -1083,6 +1229,9 @@ mod tests {
             Self {
                 records: records.into_iter().map(Some).collect(),
                 flows: None,
+                tcp: None,
+                tcp_attaches: 0,
+                tcp_narrowed: 0,
                 endless: false,
                 attach_failed: Vec::new(),
                 attempted: Vec::new(),
@@ -1164,6 +1313,30 @@ mod tests {
         fn next_flow(&mut self) -> Option<Result<FlowRecord, connect_abi::DecodeError>> {
             let bytes = self.flows.as_mut()?.pop_front()?;
             Some(FlowRecord::decode(&bytes))
+        }
+
+        fn attach_tcp(&mut self, options: tcp::TcpOptions) -> u64 {
+            self.tcp_attaches += 1;
+            if self.tcp.is_none() {
+                0
+            } else if options.accounting {
+                31
+            } else {
+                7
+            }
+        }
+
+        fn next_tcp(&mut self) -> Option<Result<TcpRecord, connect_abi::DecodeError>> {
+            Some(TcpRecord::decode(&self.tcp.as_mut()?.pop_front()?))
+        }
+
+        fn stop_tcp(&mut self) -> bool {
+            self.detach_ok
+        }
+
+        fn stop_tcp_accounting(&mut self) -> Option<bool> {
+            self.tcp_narrowed += 1;
+            (self.tcp_narrowed > 1).then_some(self.detach_ok)
         }
     }
 
@@ -1272,6 +1445,16 @@ mod tests {
         assert!(open);
         assert!(matches!(scopes, [None, None, None, Some(TcpConnect)]));
         assert_eq!(s.counters.connect().accepted, 2);
+    }
+
+    #[test]
+    fn accounting_overflow_never_becomes_a_small_successful_count() {
+        assert_eq!(sum_counts([1, 2].into_iter()), Some(3));
+        assert_eq!(sum_counts([1 << 63].into_iter()), None);
+        assert_eq!(sum_counts([i64::MAX as u64; 3].into_iter()), None);
+        let counter = AtomicU64::new(u64::MAX - 1);
+        ExecCounters::add(&counter, 2);
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
     }
 
     #[test]
@@ -1401,6 +1584,24 @@ mod tests {
     }
 
     #[test]
+    fn udp_requires_opt_in_and_an_older_object_still_delivers_exec() {
+        for scope in [None, Some(false), Some(true)] {
+            let s = match scope {
+                Some(enabled) => sensor().with_udp(move || enabled, |_| panic!("no UDP object")),
+                None => sensor(),
+            };
+            let (sink, stop) = (Sink::default(), StopSignal::new());
+            let mut script = Script::new([record(70)]);
+            script.stop_on_wait = Some(&stop);
+            run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+            assert_eq!(sink.kinds(), [EventKind::ProcessExec]);
+            let stats = s.counters.udp();
+            assert_eq!(stats.attached, 0);
+            assert_eq!(stats.failed != 0, scope == Some(true));
+        }
+    }
+
+    #[test]
     fn flow_pressure_never_enters_the_event_stream_or_its_loss_counts() {
         for stopping in [false, true] {
             let (sink, stop, s) = (Sink::default(), StopSignal::new(), sensor());
@@ -1431,6 +1632,372 @@ mod tests {
             let rejected = u64::try_from(n).unwrap();
             assert_eq!(s.counters.flow_counts(), [0, 0, 0, 0, 0, 0, rejected]);
         }
+    }
+
+    fn tcp_accept() -> TcpRecord {
+        use syte_sensor_linux_ebpf::connect::AF_INET6;
+        use syte_sensor_linux_ebpf::tcp::{ACCEPT, Endpoints};
+        TcpRecord {
+            abi: TCP_ABI,
+            phase: ACCEPT,
+            origin: ACCEPT,
+            lifetime: 1 << 16,
+            at_ns: 21_000_000,
+            started_ns: 21_000_000,
+            start_boottime_ns: 12_300_000,
+            tgid: 70,
+            cgroup: 6,
+            endpoints: Endpoints {
+                family: AF_INET6,
+                protocol: 6,
+                state: 1,
+                netns: 9,
+                local: std::net::Ipv4Addr::new(192, 0, 2, 12)
+                    .to_ipv6_mapped()
+                    .octets(),
+                local_port: 8080,
+                remote: std::net::Ipv4Addr::new(192, 0, 2, 15)
+                    .to_ipv6_mapped()
+                    .octets(),
+                remote_port: 50_000,
+                ..Endpoints::default()
+            },
+            ..TcpRecord::default()
+        }
+    }
+
+    #[test]
+    fn common_sink_preserves_socket_and_actor_without_duplicate_connects() {
+        use syte_common::{ByteSource, NetActor, NetPhase, SocketKey};
+        use syte_sensor_linux_ebpf::tcp::{ATTEMPT, BYTES, CLOSED, ESTABLISHED};
+
+        let mut established = tcp_accept();
+        let ep = established.endpoints;
+        let legacy = ConnectRecord {
+            family: ep.family,
+            remote_port: ep.remote_port,
+            remote_addr: ep.remote,
+            ktime_boot_ns: established.started_ns,
+            start_boottime_ns: established.start_boottime_ns,
+            ..connect(established.tgid)
+        };
+        let attempt =
+            TcpRecord::attempt(&legacy, ep.netns, established.lifetime, established.cgroup);
+        established.origin = ATTEMPT;
+        established.phase = ESTABLISHED;
+        established.at_ns += 10;
+        established.flags = BYTES;
+        let mut close = established;
+        close.at_ns += 30;
+        close.phase = CLOSED;
+        close.endpoints.state = 7;
+        close.errno = 104;
+        close.received = 31;
+        for accounting in [false, true] {
+            let (sink, stop) = (Sink::default(), StopSignal::new());
+            let (tx, rx) = std::sync::mpsc::sync_channel(3);
+            let s = sensor().with_network(
+                NetworkOptions {
+                    accounting,
+                    ..NetworkOptions::default()
+                },
+                tx,
+            );
+            assert!(s.udp.is_none());
+            let mut script = Script::new([legacy.to_bytes().to_vec()]);
+            script.tcp = Some(
+                [attempt, established, close]
+                    .map(|r| r.to_bytes().to_vec())
+                    .into(),
+            );
+            script.stop_on_wait = Some(&stop);
+            run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+            assert_eq!(sink.kinds(), [EventKind::NetConnect]);
+            let facts: Vec<_> = rx.try_iter().collect();
+            assert_eq!(facts.len(), 3);
+            assert!(facts.iter().all(|f| f.valid()
+                && f.wall.as_unix_nanos() > 0
+                && f.process == Some(ProcessKey::new(70, 10_000_000))
+                && f.cgroup == Some(6)
+                && f.socket
+                    == Some(SocketKey {
+                        netns: 9,
+                        lifetime: 1 << 16
+                    })
+                && f.started == Some(facts[0].at)
+                && f.ifindex.is_none()));
+            assert_eq!(facts[0].actor, NetActor::Caller);
+            assert_eq!(facts[0].phase, NetPhase::Attempt);
+            let events = sink.0.lock().unwrap();
+            let matches = |e: &SensorEvent| {
+                e.ts_mono_ns == facts[0].at
+                    && e.proc.as_ref().map(|p| p.key) == facts[0].process
+                    && e.payload == EventPayload::NetConnect(facts[0].connection.clone())
+            };
+            assert!(matches(&events[0]));
+            // A second clock read, even one nanosecond later with identical
+            // caller and peer, is not the same citation.
+            let later = ConnectRecord {
+                ktime_boot_ns: legacy.ktime_boot_ns + 1,
+                ..legacy
+            };
+            let other = crate::connect::convert(&later.to_bytes())
+                .unwrap()
+                .into_event(events[0].ts_wall);
+            assert!(!matches(&other));
+            assert!(facts[0].traffic.is_none());
+            assert_eq!(facts[1].actor, NetActor::Originator);
+            assert_eq!(facts[1].phase, NetPhase::Established);
+            assert_eq!(facts[2].phase, NetPhase::Closed);
+            assert_eq!(facts[2].actor, NetActor::Originator);
+            assert_eq!(facts[2].errno, Some(104));
+            assert_eq!(facts[2].at.as_nanos() - facts[0].at.as_nanos(), 40);
+            if accounting {
+                assert_eq!(facts[1].traffic.unwrap().received, Some(0));
+                let t = facts[2].traffic.unwrap();
+                assert_eq!(t.source, ByteSource::SocketCounter);
+                assert_eq!((t.sent, t.received), (Some(0), Some(31)));
+                assert_eq!((t.sent_packets, t.received_packets), (None, None));
+            } else {
+                assert!(facts.iter().all(|f| f.traffic.is_none()));
+            }
+        }
+    }
+
+    #[test]
+    fn an_accounting_opt_out_stops_the_programs_and_only_the_counters() {
+        use syte_common::NetPhase;
+        use syte_sensor_linux_ebpf::tcp::{BYTES, CLOSED, TRANSFER};
+
+        let accept = tcp_accept();
+        let mut transfer = accept;
+        transfer.phase = TRANSFER;
+        transfer.at_ns += 10;
+        transfer.flags = BYTES;
+        transfer.sent = 7;
+        let mut close = transfer;
+        close.phase = CLOSED;
+        close.at_ns += 10;
+        close.endpoints.state = 7;
+        let queue = || {
+            Some(
+                [accept, transfer, close]
+                    .map(|r| r.to_bytes().to_vec())
+                    .into(),
+            )
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let options = NetworkOptions {
+            accounting: true,
+            ..NetworkOptions::default()
+        };
+        let s = sensor().with_network(options, tx);
+        let mut script = Script::new([]);
+        script.tcp = queue();
+        let ready = s.attach(&mut script).unwrap();
+        assert!(s.counters.tcp_status().send_sample);
+        assert!(!s.drain_tcp(&mut script, tcp::BATCH));
+        let measured: Vec<_> = rx.try_iter().filter(|f| f.traffic.is_some()).collect();
+        assert_eq!(measured.len(), 2);
+        assert_eq!(script.tcp_narrowed, 0);
+
+        s.counters.disable_accounting();
+        for (calls, attached) in [(1, true), (2, false), (2, false)] {
+            // Records from before the programs stopped carry counters.
+            script.tcp = queue();
+            assert!(!s.drain_tcp(&mut script, tcp::BATCH));
+            let facts: Vec<_> = rx.try_iter().collect();
+            let phases: Vec<_> = facts.iter().map(|f| f.phase).collect();
+            assert_eq!(phases, [NetPhase::Accept, NetPhase::Closed]);
+            assert!(facts.iter().all(|f| f.traffic.is_none()));
+            assert_eq!(script.tcp_narrowed, calls, "retried until it worked");
+            let status = s.counters.tcp_status();
+            assert!(status.state && status.listen && status.accept);
+            assert_eq!(
+                (status.send_sample, status.recv_sample),
+                (attached, attached)
+            );
+            assert_eq!((status.malformed, status.detach_failed), (0, 0));
+        }
+        drop(ready);
+    }
+
+    #[test]
+    fn revoked_common_stream_never_attaches_or_delivers_queued_events() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let s = sensor().with_network(
+            NetworkOptions {
+                udp: true,
+                events: true,
+                accounting: true,
+            },
+            tx,
+        );
+        assert!(s.udp.is_some());
+        let bytes = tcp_accept().to_bytes().to_vec();
+        let mut script = Script::new([bytes.clone(), record(70)]);
+        script.tcp = Some([bytes].into());
+        let (sink, stop) = (Sink::default(), StopSignal::new());
+        script.stop_on_wait = Some(&stop);
+        s.counters.disable_network();
+        run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+        assert_eq!(script.tcp_attaches, 0);
+        assert!(s.counters.tcp_status().revoked);
+        assert!(s.counters.udp().revoked);
+        assert_eq!(s.counters.udp().failed, 0);
+        assert_eq!(sink.kinds(), [EventKind::ProcessExec]);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn tcp_opt_in_preserves_reservation_order_and_does_not_assign_close_to_a_task() {
+        use syte_sensor_linux_ebpf::tcp::{BYTES, CLOSED, LISTEN};
+        let (sink, stop) = (Sink::default(), StopSignal::new());
+        let (tx, rx) = std::sync::mpsc::sync_channel(3);
+        let s = sensor().with_tcp(
+            tcp::TcpOptions {
+                accounting: true,
+                events: true,
+            },
+            tx,
+            Some,
+        );
+        let accept = tcp_accept();
+        let mut listen = accept;
+        listen.lifetime += 1;
+        listen.phase = LISTEN;
+        listen.origin = LISTEN;
+        listen.endpoints.state = 10;
+        listen.endpoints.local = [0; 16];
+        listen.endpoints.remote = [0; 16];
+        listen.endpoints.remote_port = 0;
+        let mut close = accept;
+        close.phase = CLOSED;
+        close.endpoints.state = 7;
+        close.at_ns += 10;
+        close.flags = BYTES;
+        close.received = 42;
+        let [l, a, c] = [listen, accept, close].map(|r| r.to_bytes().to_vec());
+        let mut script = Script::new([
+            record(70),
+            l.clone(),
+            a.clone(),
+            connect(70).to_bytes().to_vec(),
+            c.clone(),
+            exit().to_bytes().to_vec(),
+        ]);
+        script.tcp = Some([l, a, c].into());
+        script.stop_on_wait = Some(&stop);
+        run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+        assert_eq!(script.tcp_attaches, 1);
+        assert_eq!(
+            sink.kinds(),
+            [
+                EventKind::ProcessExec,
+                EventKind::NetListen,
+                EventKind::NetAccept,
+                EventKind::NetConnect,
+                EventKind::NetClose,
+                EventKind::ProcessExit
+            ]
+        );
+        let events = sink.0.lock().unwrap();
+        assert!(events[4].proc.is_none());
+        let facts: Vec<_> = rx.try_iter().collect();
+        assert_eq!(facts.len(), 3);
+        for (event, raw) in events[1..=2].iter().zip(&facts[..2]) {
+            let fact = raw.clone().into_network().unwrap();
+            assert_eq!(event.ts_mono_ns, fact.at);
+            assert_eq!(event.proc.as_ref().map(|p| p.key), fact.process);
+            let payload = match fact.phase {
+                syte_common::NetPhase::Listen => EventPayload::NetListen(fact.connection),
+                syte_common::NetPhase::Accept => EventPayload::NetAccept(fact.connection),
+                _ => panic!("unexpected TCP start"),
+            };
+            assert_eq!(event.payload, payload);
+        }
+        assert_eq!(
+            facts[0].connection.local,
+            Some("[::]:8080".parse().unwrap())
+        );
+        assert_eq!(facts[0].connection.remote, None);
+        assert_eq!(facts[0].connection.direction, None);
+        assert_eq!(
+            facts[1].connection.local,
+            Some("192.0.2.12:8080".parse().unwrap())
+        );
+        assert_eq!(
+            facts[1].connection.remote,
+            Some("192.0.2.15:50000".parse().unwrap())
+        );
+        assert_eq!(
+            facts[1].connection.direction,
+            Some(syte_common::Direction::Inbound)
+        );
+        assert_eq!(facts[1].process, ProcessKey::new(70, 10_000_000));
+        assert_eq!((facts[1].netns, facts[1].cgroup), (9, Some(6)));
+        assert!(facts[1].caller() && !facts[2].caller());
+        assert_eq!(facts[1].bytes, None);
+        assert_eq!(facts[2].bytes, Some((0, 42)));
+        assert_eq!(facts[2].elapsed_ns(), Some(10));
+        assert_eq!(facts[2].lifetime, facts[1].lifetime);
+        assert_eq!(s.counters.tcp_status().delivered, 3);
+        assert!(!s.counters.tcp_status().state);
+    }
+
+    #[test]
+    fn tcp_inactive_or_older_object_never_disables_the_legacy_path() {
+        for enable in [false, true] {
+            let (sink, stop) = (Sink::default(), StopSignal::new());
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let s = if enable {
+                sensor().with_tcp(tcp::TcpOptions::default(), tx, Some)
+            } else {
+                sensor()
+            };
+            let mut script = Script::new([connect(70).to_bytes().to_vec()]);
+            script.stop_on_wait = Some(&stop);
+            run(&s, &sink, &stop, &mut script, SHUTDOWN_MAX);
+            assert_eq!(script.tcp_attaches, usize::from(enable));
+            assert_eq!(s.counters.tcp_status().attach_failed, u64::from(enable));
+            assert_eq!(sink.kinds(), [EventKind::NetConnect]);
+            assert_eq!(s.counters.connect().accepted, 1);
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn tcp_drain_has_a_separate_quota_even_on_refusal_and_revocation() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let s = sensor().with_tcp(
+            tcp::TcpOptions {
+                events: true,
+                accounting: false,
+            },
+            tx,
+            Some,
+        );
+        let raw = tcp_accept().to_bytes().to_vec();
+        let mut script = Script::new([]);
+        let mut inputs = VecDeque::from(vec![raw.clone(); tcp::BATCH + 1]);
+        inputs.push_front(vec![]);
+        script.tcp = Some(inputs);
+        s.start_tcp(&mut script);
+        let pending = s.tcp_event(&raw).unwrap();
+        assert!(s.drain_tcp(&mut script, tcp::BATCH));
+        let stats = s.counters.tcp_status();
+        assert!(stats.state && stats.listen && stats.accept && !stats.send_sample);
+        assert_eq!(stats.malformed, 1);
+        assert_eq!(stats.sink_refused, u64::try_from(tcp::BATCH - 2).unwrap());
+        assert_eq!(script.tcp.as_ref().unwrap().len(), 2);
+        assert_eq!(rx.try_iter().count(), 1);
+        s.counters.disable_tcp();
+        assert!(!s.drain_tcp(&mut script, tcp::BATCH));
+        assert!(pending.event(&Clock::now()).is_none());
+        assert!(rx.try_recv().is_err());
+        assert!(s.counters.tcp_status().revoked);
+        assert!(!s.counters.tcp_status().state);
+        assert_eq!(s.counters.flow_counts(), [0; 7]);
     }
 
     #[test]

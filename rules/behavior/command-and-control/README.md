@@ -11,16 +11,19 @@ is experimental and audit only, with no response actions.
   matches too; the alert does not show success or transferred data.
 - The severity is the rule's, not the list's. The verdict is only as good as
   the list: addresses are shared and reassigned.
-- The process sensor reports outbound TCP connects. While no sensor reports
-  `net.accept`, inbound connections do not match. UDP is not covered.
-- Domains are not matched.
+- With `agent.network_monitor`, a successful TCP accept can match too.
+  Neither a listening socket nor a handshake alone is an accept. Check
+  `tcp_accept` in `syte-ctl network` separately from the default connect hook.
+- This rule covers neither UDP nor domains. The [network audit detector](../../../docs/architecture/DETECTION.md#network-audit)
+  uses separately approved lists for those. Its approved IP matches can
+  also add TCP hits here without replacing ordinary rule lists.
 
 ### Setup
 
 The default pack ships **no IP list**: this repository has no source with a
 checked licence, and it does not make addresses up. Without a list the rule
-loads and never matches. To use it, put your own list in the local rules
-directory (`rules.local_dir`, by default `/etc/syte/rules.d`) as a file
+loads and never matches. Put an ordinary list in the local rules directory
+(`rules.local_dir`, by default `/etc/syte/rules.d`) as a file
 named `<id>.ioc.txt`, owned by root and writable by root only. For example
 `local-c2.ioc.txt`, with documentation addresses:
 
@@ -37,7 +40,7 @@ named `<id>.ioc.txt`, owned by root and writable by root only. For example
 ```
 
 Then reload the agent (`systemctl reload syte-agent`). In `syte-ctl status`,
-`ioc.ip` counts the loaded addresses and networks. A list that does not parse
+`ioc.ip` counts ordinary addresses and networks. A list that does not parse
 is skipped, logged and counted in `ioc.local_skipped`; the others still load. Format and limits:
 [IOC-LISTS.md](../../../docs/architecture/IOC-LISTS.md). Check that you may
 use a third-party list before you copy it.
@@ -54,9 +57,10 @@ not an argument or requested path. This high-severity, medium-confidence
 sequence is experimental and audit only. Build tools can produce the same
 events. Neither observation proves malicious intent.
 
-It needs no IP list. It excludes destinations on active IP lists even if a
-local override disables `LNX-C2-0001` or changes its severity. The address
-filter excludes unspecified, loopback, private, shared, link-local,
+It needs no IP list. It excludes ordinary listed destinations unless
+`LNX-C2-0001` is `off`. A severity change does not disable that exclusion.
+An approved-only hit does not suppress this sequence. The address filter
+still excludes unspecified, loopback, private, shared, link-local,
 site-local and multicast ranges, plus reserved high IPv4 addresses. An
 address outside these ranges may still be on this host. The attempt does
 not show that the destination was reached.

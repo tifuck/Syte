@@ -394,6 +394,97 @@ fn matches_go_to_the_inbox_until_it_is_full() {
 }
 
 #[test]
+fn mixed_overflow_drains_the_exact_accepted_prefix_on_one_idle_wake() {
+    use crate::alerts::{AlertService, KEEP_ALL, LiveRules};
+    use crate::queue::Queue;
+    use crate::stage::ConsumerStage;
+    use crate::test_support::{WAIT, wait_until};
+    use syte_common::{EventStamper, HostId};
+    use syte_store::{AlertQuery, Store};
+
+    let tmp = TempDir::new("scan-burst");
+    let dir = tmp.path().join("files");
+    fs::create_dir(&dir).unwrap();
+    for i in 0..=INBOX_MAX / 2 {
+        fs::write(dir.join(format!("{i:03}.sh")), MARKER).unwrap();
+    }
+    let alerts = ScanAlerts {
+        inbox: Arc::default(),
+        wake: Box::new(|| {}),
+    };
+    let stop = AtomicBool::new(false);
+    let ioc = ioc_set_for(MARKER);
+    let yara = yara_rules();
+    let mut walk = test_walk(
+        ScanBounds::default(),
+        Some(&alerts),
+        &stop,
+        &ioc,
+        Some(&yara),
+    );
+    walk.root(&dir).unwrap();
+    assert_eq!(walk.summary.matched, INBOX_MAX / 2 + 1);
+    assert_eq!(walk.summary.queued, INBOX_MAX);
+    assert_eq!(walk.summary.dropped, 2);
+    assert!(!walk.complete());
+    for file in &walk.files {
+        assert_eq!(
+            file.matches.items(),
+            [
+                NameText::from("ioc:local-scan"),
+                NameText::from("yara:demo:marker")
+            ]
+        );
+    }
+    let held = lock(&alerts.inbox.pending);
+    assert!(matches!(alerts.inbox.try_take(true), (None, true)));
+    drop(held);
+    assert!(matches!(alerts.inbox.try_take(false), (None, true)));
+
+    let state = tmp.path().join("state");
+    let (service, path) = AlertService::start(&state, KEEP_ALL).unwrap();
+    let stats = service.stats();
+    let scanner = idle_scanner(None);
+    let (rules, _) = LiveRules::new(scanner.config, Some(path), Arc::clone(&alerts.inbox));
+    let before = stats.status_delivery().unwrap();
+    assert!(before.degraded);
+    assert_eq!(before.losses, 2);
+    let queue = Arc::new(Queue::new(1, 1));
+    let ids = EventStamper::new(scanner.boot_id, HostId::from_bytes([2; 16]));
+    let stage = ConsumerStage::start(&queue, ids, Box::new(rules), Box::new(|| {})).unwrap();
+    queue.wake();
+    wait_until("stored the entire accepted prefix before shutdown", || {
+        stats
+            .counters()
+            .iter()
+            .any(|c| c.name.as_str() == "alerts.stored" && c.value == INBOX_MAX as u64)
+    });
+    queue.close();
+    assert!(stage.join(Instant::now() + WAIT));
+    assert!(service.shutdown(Instant::now() + WAIT));
+    let after = stats.status_delivery().unwrap();
+    assert_eq!(after.losses, 2);
+    assert!(!after.degraded);
+    let store = Store::open(&state).unwrap();
+    let rows = store.list_alerts(&AlertQuery::default()).unwrap();
+    assert_eq!(rows.len(), INBOX_MAX);
+    for (i, row) in rows.iter().rev().enumerate() {
+        let file = &walk.files[i / 2];
+        let alert = row.alert().unwrap();
+        assert_eq!(alert.rule_id, file.matches.items()[i % 2]);
+        assert_eq!(alert.count.get(), 1);
+        let [evidence] = alert.evidence.files.items() else {
+            panic!("missing file")
+        };
+        assert_eq!(evidence.path, file.path);
+        assert_eq!(evidence.sha256, file.sha256);
+        assert!(row.event.proc.is_none());
+        let key = row.event.key();
+        assert_eq!(store.get_incident(key).unwrap().unwrap().alerts, [key]);
+    }
+}
+
+#[test]
 fn closing_the_inbox_preserves_pending_work_and_counts_late_findings() {
     let tmp = TempDir::new("scan-closed");
     let path = tmp.path().join("sample");

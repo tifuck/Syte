@@ -3,8 +3,10 @@
 The tables of `store.db`, as migrations 1 (`migrations/0001_initial.sql`),
 2 (`migrations/0002_alert_changes.sql`, P3.2.1), 3
 (`migrations/0003_allowlist_rule.sql`, P3.2.3), 4
-(`migrations/0004_incidents.sql`, P3.2.2) and 5
-(`migrations/0005_alert_ack_change.sql`, P5.1.7) create them. Every table is `STRICT`. A test (`tests/schema_doc.rs`)
+(`migrations/0004_incidents.sql`, P3.2.2), 5
+(`migrations/0005_alert_ack_change.sql`, P5.1.7) and 6
+(`migrations/0006_network.sql`) create them. Every table is `STRICT`.
+A test (`tests/schema_doc.rs`)
 compares this file with the database: every table, column (name, order,
 type) and explicit index listed here must exist, and nothing else. A new
 migration updates this file in the same commit.
@@ -319,6 +321,28 @@ encoding with its API.
 Queries: a repeat, the count and bytes of a kind, and the load in `subject`
 order all search the primary key (tested with `EXPLAIN QUERY PLAN`). At
 most 16384 `exe_path` rows with 1 MiB of paths together.
+
+## `network_history`
+
+Opt-in socket measurements only. Independent of alerts, the alert change
+counter, stored events and sampled holders. An event key in a record does
+not guarantee a stored event. No DNS names, display enrichment or payloads.
+
+- `cursor` INTEGER, primary key, `AUTOINCREMENT`: positive admission order,
+  never reused after pruning, opt-out or restart.
+- `boot_id` BLOB: agent run (16 bytes).
+- `record_seq` INTEGER: sequence within that run (u64), unique with
+  `boot_id`. Not the database cursor.
+- `wall_ns` INTEGER: wall time of observation (u64), for cross-run expiry.
+- `features` INTEGER: required opt-ins in addition to history. Bit 0 is
+  UDP; bit 1 is accounting. Used to exclude revoked rows before paging.
+- `record` TEXT: canonical `NetworkRecord` JSON, 1 to 2048 bytes. The
+  reader checks the boot, sequence, time and required features against it.
+
+`list_network` reads the primary key descending. Its exclusive `before`
+is one above the first unseen eligible cursor. If that exact row is no
+longer eligible, the read reports a gap. Current opt-ins and wall age
+apply even between [pruning calls](README.md#network-history).
 
 ## `scan_history`
 

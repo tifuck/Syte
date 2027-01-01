@@ -25,12 +25,13 @@ type of indicator:
   `malware` alert (DETECTION.md, alert model).
 - `ip`: IPv4 and IPv6 addresses and networks. A match sets the rule field
   `net.remote.ioc` (RULES.md 4.9); rules decide what to alert on (P3.5.5).
-- `domain`: reserved. The parser rejects domain lists (I009). DNS
-  observations do not match indicators.
+- `domain`: reserved in this format. The ordinary pack and local parser
+  rejects domain lists (I009). Only [approved network indicators](#approved-network-indicators)
+  can match live DNS questions.
 
 A hash alert uses `ioc:<list id>`, the list's severity and confidence,
 the optional entry label in the title and the digest in file evidence.
-An IP lookup supplies only a boolean to the rule. The alert carries the
+An ordinary IP lookup supplies only a boolean to the rule. The alert carries the
 rule's id, severity and confidence and the observed connection, not the
 matched network, list id or label. Neither alert carries the list's source
 or licence; read the list header for attribution.
@@ -40,6 +41,38 @@ reads the files; **parser** is the engine function that checks one file;
 **set** is the immutable lookup structure built from all loaded lists.
 "Must" binds the loader, the parser or the engine; "should" guides list
 authors.
+
+### Approved network indicators
+
+This is a separate opt-in input for [network audit](DETECTION.md#network-audit),
+not a third directory for the ordinary loader. No provider or feed. The
+[approval contract](../../crates/agent/NETWORK-SOURCES.md) pins operator
+files by digest, source, terms and publication and expiry times (maximum
+30 days). Load at most 16 named `local-` lists, 2 MiB and 32,768 lines
+combined. Domain files additionally require DNS permission. Replace files
+atomically and reload; there is no watcher. A failed source load leaves no
+approved set for that source, not the last known good one. Reload a valid
+configuration to apply changes. A scope cut can reload indicators before
+a replacement ruleset is refused.
+
+Check `network_indicators` separately from ordinary list counts.
+`approved_lists_loaded` is not proof of a hit. Detector, idle and status
+checks share a wall-clock high-water mark. After partial expiry
+(`some_lists_expired`) only active lists contribute. Full expiry, withdrawal
+or a clock fault can revoke a publication until a fresh authorized reload.
+An idle clock fault is not a lost match. Lookup rechecks validity; a missing clock,
+expired coverage or ambiguous best match is a gap, not a negative. Prefer
+the most specific active prefix (mapped IPv4 as IPv4), or an exact ASCII
+question before the longest `*.` suffix. A wildcard requires a subdomain,
+not the bare suffix. Names are case-insensitive; ignore one trailing dot.
+Never infer a domain from an IP, response or later connection.
+
+A valid TCP hit can add [single-event matches](RULES.md#49-network-payloads).
+An explained rule title names the approved list, prefix and validity dates
+and can name a coincident ordinary list. Standalone `network:listed-*`
+alerts record match time in the title and source class, list ID, generation
+and any matched prefix in the dedupe object, not a DNS name. Neither form
+is a full copy of the approval. Display-only address context is independent.
 
 ## 2. Files
 
@@ -80,8 +113,9 @@ per-entry field is the label.
   and reload. It does not fetch network feeds or follow `#source` URLs.
   The [default pack](../../rules/README.md) has no IP list. See the
   [local list example](../../rules/behavior/command-and-control/README.md#setup).
-  Both `LNX-C2-0002` and `LNX-C2-0003` exclude attempts to listed
-  destinations even if the direct rule `LNX-C2-0001` is off.
+  `LNX-C2-0002` and `LNX-C2-0003` exclude ordinary listed destinations
+  unless the direct rule `LNX-C2-0001` is set to `off`. An approved-only
+  match never excludes either sequence.
 - Design precedence (RULES.md 2.3): packaged pack, updated pack, then
   local lists. An updated pack replaces the packaged pack's lists as a
   whole. Local lists add indicators; they cannot remove pack indicators

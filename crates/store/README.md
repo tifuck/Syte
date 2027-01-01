@@ -1,9 +1,9 @@
 # crates/store
 
 Local SQLite storage for alerts and their supplied evidence, incidents,
-first-seen executable paths, allowlists and action audit records. This is
-not an event archive. The FIM baseline, scan history and quarantine index
-tables are reserved schema, not records of live activity.
+first-seen executable paths, allowlists, action audit records and opt-in
+socket history. This is not an event archive. The FIM baseline, scan history
+and quarantine index tables are reserved schema, not records of live activity.
 
 Design: [local storage](../../docs/architecture/OVERVIEW.md#local-storage).
 Schema: [SCHEMA.md](SCHEMA.md). Coverage: [status](../../docs/status/README.md).
@@ -20,6 +20,7 @@ Schema: [SCHEMA.md](SCHEMA.md). Coverage: [status](../../docs/status/README.md).
 - `src/preexec.rs`: private audit of proposed known-bad exec denials.
 - `src/incidents.rs`: the incident API.
 - `src/first_seen.rs`: first-seen executable paths (P3.6.1).
+- `src/network.rs`: bounded opt-in socket history, separate from alerts.
 - `src/retention.rs`: alert admission and pruning by age and size.
 - `src/sql.rs`: column forms of common-crate values.
 - `src/error.rs`: `Error`.
@@ -59,7 +60,11 @@ without writing to the file; damage is `Error::Corrupt`, never a panic.
 - WAL journal, `synchronous=FULL`: SQLite syncs the WAL on commit.
   Durability depends on the storage honoring syncs. It does not extend
   to alerts still queued in the agent.
-- `foreign_keys=ON`; busy timeout 5 s for locks other connections hold.
+- `foreign_keys=ON`; the normal busy timeout is 5 s. Acquiring the write
+  lock for an alert insert or update waits at most 200 ms, leaving time
+  for the agent's bounded retries. A network history write does not wait
+  for another writer. Both restore the normal timeout immediately after
+  the lock attempt, including on failure. These are not I/O deadlines.
 - `secure_delete=ON`: deleted rows are zeroed, because alert data holds
   command lines that may carry secrets. Content can remain in the WAL until
   a checkpoint and in blocks the file system or flash keeps: this reduces
@@ -307,6 +312,85 @@ This is not a complete execution history.
   key index). `tests/first_seen.rs` measures that cost on generated paths.
 - A batch with an unknown path reads the path index once to check the
   bounds: a few milliseconds when full, in a debug build.
+
+## Network history
+
+The history API accepts only [common `NetworkRecord`s](../common/README.md), not
+packets, DNS evidence, display enrichment, inferred holders or detections.
+The records are for display, never detector input or authority for a
+response. Persistence requires effective `agent.network_monitor` and a
+positive `store.network_history_ms` (default 0, at most seven days).
+
+Use the existing single store worker, at lower priority than alert work.
+Pass effective `NetworkCoverage` (including restrictions and pause), current
+`WallTime` and, for writes, the store's whole `max_bytes`. The worker must
+invalidate queued work and cached replies on access, generation or boot
+changes. Reject stale work before calling the store and recheck access
+before publishing a page.
+
+- `append_network(records, scope, now, max_bytes)` accepts 1–64 records in
+  one immediate transaction. Each `seq` must advance past all retained
+  records for that agent boot. Invalid, expired, future or out-of-scope
+  records fail the entire batch. `NetworkAppend::Stored { removed }`
+  reports retention removals. `NetworkAppend::Full` rolls back the whole
+  batch, including any removals and cursors. Count refused records as
+  store gaps, not as successful writes or alert failures.
+- `list_network(params, scope, now)` returns `NetworkHistory` with `records`,
+  `next_before` and `cursor_lost` for the common page. Start with `None`;
+  pass the returned exclusive cursor unchanged, not `NetworkRecord.seq`.
+  New admissions cannot shift older pages. A missing promised row gives
+  `cursor_lost`, no rows and no continuation; restart at the newest. A
+  malformed row fails the page. Validate the assembled page with
+  `NetworkPage::valid_for`, including current-boot monotonic times.
+- `prune_network(scope, now, max_bytes)` returns the number removed.
+  `maintain_network` takes the same arguments and returns `(removed,
+  sacrificed)`, distinguishing rows lost to alert pressure from ordinary
+  expiry and revocation. Call at startup, periodically and on scope changes,
+  **including opt-out**. An empty opt-out needs no write lock. Both
+  maintenance and successful appends remove rows whose age reaches the
+  limit, future rows and rows requiring revoked UDP or accounting access.
+  Reads exclude them before applying the page limit even before maintenance.
+  Pause hides retained evidence and refuses appends; disabling monitoring
+  or persistence clears the table on prune. If a purge fails, keep access
+  restricted and retry; do not assume erasure. SQLite's [secure delete
+  limits](#connection-settings) apply.
+
+The agent polls for an append at most once per 200 ms, even with a backlog.
+Each turn takes at most 256 tickets and writes at most 64 rows. Alert work
+has priority between batches and reads. Shutdown drains at most four final
+batches without pacing, only after alerts and within the remaining time.
+
+**Persistent history is a sample, not a packet log.** Before queueing, the
+journal samples up to four uncited UDP sends or receives per stream in a
+one-second window starting at the first admission. It tracks at most 256
+streams. The key includes the boot, socket lifetime and namespace, endpoints,
+direction, peer source, process lifetime, image and measurement fields.
+Operations without socket identity or explicit peer provenance, cited rows
+and observations delayed a second or more are not grouped. An absent peer
+stays absent. Scope changes reset sampling. Kept rows contain only original
+measurements, never sums. The agent logs repeat omission counts locally,
+at most once per minute plus a final count per scope, without endpoints.
+
+Only after sampling does the journal apply a global budget of 64 UDP
+operations per boot-clock second. UDP operations can occupy only 192 of
+256 queued tickets, leaving a page for transitions even if the writer stalls.
+Lifecycle records bypass both sampling and the operations budget.
+Budget and queue refusals, queued expiry, failed writes and rows sacrificed
+for alerts count in `gaps.store`; coalesced repeats do not. Maintenance
+failure alone degrades `network_history` until a successful retry without
+inventing a record loss. Use live totals and gap counters rather than
+summing history: accounting and detection have independent inputs.
+
+History keeps at most 1024 rows and 512 KiB of JSON, newest admissions
+first. Each JSON value is capped at 2048 bytes. On overflow, the oldest
+rows go first, protecting up to one page of transitions against rotation
+by UDP operations and transfer samples. Expiry, revocation and alert priority
+still apply to every row. Even a complete purge is one bounded batch. Admission checks
+all live pages after the batch and leaves 2 MiB for alerts plus
+`ACK_HEADROOM_BYTES` for acknowledgements. If other writes consume this
+headroom, pruning clears socket history. On an alert capacity refusal,
+reclaiming history permits one immediate retry in the same queue position.
+Network operations never remove alerts or advance their change counter.
 
 ## Retention
 

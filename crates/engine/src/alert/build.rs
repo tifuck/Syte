@@ -19,6 +19,7 @@ use syte_common::{
 
 use crate::alert::object::{file_object, key_part, object_of};
 use crate::ioc::HashMatch;
+use crate::network::{NetworkFinding, Signal};
 use crate::rules::Rule;
 use crate::yara::RuleHit;
 
@@ -476,6 +477,136 @@ pub fn build_known_bad_alert(m: &KnownBad<'_>) -> SensorEvent {
     };
     let (_, key) = known_bad_key(m);
     content_alert(head, file, key, m.trigger, &m.context)
+}
+
+/// Persist only original event keys and measured operation data. A linked
+/// originator is not the acting process and must not become a response target.
+pub(super) fn network_alert(m: &NetworkFinding) -> Option<(NameText, DedupeKey, SensorEvent)> {
+    use syte_common::{NetActor, NetPhase, PeerSource};
+
+    let ev = m.evidence();
+    let mut parts = Vec::new();
+    if let Some(ns) = ev.netns {
+        parts.push(key_part("net.netns", ns.to_string().as_bytes())?);
+    }
+    if let (Some(phase), Some(connection)) = (ev.phase, &ev.connection) {
+        parts.push(key_part("net.phase", phase.as_str().as_bytes())?);
+        let local = matches!(
+            m.signal(),
+            Signal::Inbound { .. } | Signal::Listener { .. } | Signal::Bind { .. }
+        );
+        let endpoint = if local {
+            connection.local?
+        } else {
+            connection.remote?
+        };
+        let endpoint = crate::network::canonical(endpoint);
+        // The weaker source never joins an alert about a named peer.
+        let source = match ev.peer_source {
+            Some(PeerSource::ConnectedSocket) => " connected_socket",
+            _ => "",
+        };
+        let key = format!("{}:{endpoint}{source}", connection.protocol.as_str());
+        parts.push(key_part("net.endpoint", key.as_bytes())?);
+    } else if let Some((resolver, qtype)) = ev.question {
+        parts.push(key_part("net.resolver", resolver.to_string().as_bytes())?);
+        parts.push(key_part("net.qtype", qtype.to_string().as_bytes())?);
+    }
+    let mut title = match m.signal() {
+        // For `ActivityLog`. A browser's peers would flood the alert store.
+        Signal::FirstPeer | Signal::PeerLimit | Signal::Periodic { .. } => return None,
+        Signal::ListedPeer(list) | Signal::ListedDomain(list) => {
+            let prefix = list
+                .prefix
+                .map(|n| format!(" {}/{}", n.addr(), n.prefix()))
+                .unwrap_or_default();
+            let id = format!(
+                "{:?}:{}:{}{prefix}",
+                list.source, list.list, list.generation
+            );
+            parts.push(key_part("net.list", id.as_bytes())?);
+            let operation = match ev.phase {
+                Some(NetPhase::Attempt) => "Outbound TCP attempt",
+                Some(NetPhase::Accept) => "Inbound TCP accept",
+                Some(NetPhase::UdpSend) => "UDP send",
+                Some(NetPhase::UdpReceive) => "UDP receive",
+                None => "DNS question",
+                _ => return None,
+            };
+            format!("{operation} matched an indicator at {}", list.matched)
+        }
+        Signal::Failures { .. } => {
+            if ev.actor == NetActor::Originator {
+                parts.push(key_part(
+                    "net.originator",
+                    ev.process?.to_string().as_bytes(),
+                )?);
+            }
+            "Five failed outbound TCP sockets to one endpoint within a minute".to_owned()
+        }
+        Signal::Listener { count, .. } => {
+            format!("TCP listener changed port or exposure after {count} observations")
+        }
+        Signal::Inbound { count, .. } => {
+            format!("Inbound TCP accept changed service after {count} observations")
+        }
+        Signal::Bind { count, .. } => {
+            format!("UDP socket bound to a new port after {count} binds; no traffic implied")
+        }
+        Signal::Service { count, .. } => {
+            format!("Process changed outbound service after {count} observations")
+        }
+        Signal::AfterRead => {
+            "Outbound peer first seen in this window within a minute of a sensitive file open"
+                .to_owned()
+        }
+        Signal::DnsBurst { .. } => {
+            "Ten distinct long mixed DNS labels under one parent within a minute".to_owned()
+        }
+        Signal::Transfer {
+            source,
+            upload,
+            bytes,
+            peak,
+            ..
+        } => {
+            parts.push(key_part("net.byte_source", source.as_str().as_bytes())?);
+            let direction = if *upload { "sent" } else { "received" };
+            format!(
+                "{bytes} observed bytes {direction}; peak of four previous observation minutes: {peak}"
+            )
+        }
+    };
+    if ev.peer_source == Some(PeerSource::ConnectedSocket) {
+        title.push_str(" (peer from the connected socket, not the message)");
+    }
+    let process = ev.process.filter(|_| ev.actor == NetActor::Caller);
+    let proc = process.map(ProcessRef::new);
+    let key = DedupeKey {
+        process,
+        object: List::from_items(parts),
+    };
+    let evidence = Evidence {
+        processes: chain(&[], proc.as_ref()),
+        connections: List::from_items(ev.connection.iter().cloned()),
+        events: List::from_items(ev.citations.iter().map(|c| c.key)),
+        dedupe: Some(Box::new(key.clone())),
+        ..Evidence::default()
+    };
+    let rule_id = NameText::from(m.rule_id());
+    let head = Head {
+        rule_id: rule_id.clone(),
+        title: TitleText::from(title.as_str()),
+        category: Category::Anomaly,
+        severity: m.severity(),
+        confidence: if m.severity() == Severity::Medium {
+            Confidence::Medium
+        } else {
+            Confidence::Low
+        },
+        attack: List::new(),
+    };
+    Some((rule_id, key, emit(head, ev.at, ev.wall, proc, evidence)))
 }
 
 /// Only the current file is evidence for hash allowlisting. The baseline

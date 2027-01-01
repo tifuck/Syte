@@ -7,7 +7,8 @@ ui="$here/../../crates/desktop/ui"
 case "$#:${1-}" in
   0:) set -- "$ui"/*.js ;;
   1:--fixture) set -- "$here/fixture.js" "$ui"/*.js ;;
-  *) echo "usage: sh $0 [--fixture]" >&2; exit 2 ;;
+  1:--network) set -- "$here/fixture.js" "$here/observations/fixture.js" "$here/observations/network.js" "$ui"/*.js ;;
+  *) echo "usage: sh $0 [--fixture|--network]" >&2; exit 2 ;;
 esac
 
 bundle() {

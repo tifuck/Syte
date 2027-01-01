@@ -14,18 +14,19 @@ use sha2::Digest;
 use syte_common::{
     Alert, Argv, BootId, Category, Confidence, Connection, Direction, Event, EventId, EventPayload,
     Exec, FileEvent, FileId, FileRename, Fileless, HostId, Mode, MonoTime, PathText, ProcessKey,
-    ProcessRef, ProcessSnapshot, Protocol, SensitiveRead, Severity, Sha256, Stdio, StdioKind,
-    TechniqueId, WallTime,
+    ProcessRef, ProcessSnapshot, Protocol, SensitiveRead, SensorEvent, Severity, Sha256, Stdio,
+    StdioKind, TechniqueId, WallTime,
 };
 use syte_engine::alert::{Cited, Matched, build_rule_alert};
-use syte_engine::ioc::{IocSetBuilder, Origin, open_regular, parse_list};
+use syte_engine::ioc::network::{Approval, Gap, NetworkIndicators};
+use syte_engine::ioc::{IocSetBuilder, ListInfo, Origin, open_regular, parse_list};
 use syte_engine::pack::{
     AgentVersion, ContentKind, MANIFEST_NAME, PackEntry, VerifiedPack, verify_pack,
 };
 use syte_engine::process_tree::ProcessTree;
 use syte_engine::rules::{
-    CompiledRules, EvaluationScratch, EventMatches, PackStatus, RuleClass, RuleSet, SequenceState,
-    Source, Status, load_rule_set,
+    CompiledRules, EvaluationScratch, EventMatches, PackStatus, RuleClass, RuleFile, RuleSet,
+    SequenceMatches, SequenceState, Source, Status, load_rule_set,
 };
 use syte_engine::yara::{RuleSource, ScanLimits, YaraScanner, YaraVerdict, compile};
 
@@ -800,6 +801,71 @@ fn a_connection_alert_needs_a_listed_remote_address() {
     assert_eq!(only_alert(&plain, &connect), None);
 }
 
+fn approved_network(entries: &str) -> NetworkIndicators {
+    let list = format!("{}#date: 1970-01-01\n{entries}\n", ioc_common::head("ip"));
+    let approval = Approval {
+        sha256: Sha256::from_bytes(sha2::Sha256::digest(&list).into()),
+        published: WallTime::from_unix_nanos(10),
+        expires: WallTime::from_unix_nanos(20),
+    };
+    NetworkIndicators::load(&[(list.as_bytes(), approval)], Some(approval.published)).unwrap()
+}
+
+#[test]
+fn network_starts_require_real_direction_and_never_match_listeners() {
+    let rules = rules_with_addresses(Mode::Audit, "198.51.100.200\n");
+    let indicators = approved_network("192.0.2.0/24\n2001:db8::/32");
+    let mut tree = ProcessTree::new(8, 1 << 20);
+    let now = Some(WallTime::from_unix_nanos(15));
+    let mut check = |payload, expected: Result<u8, Gap>| {
+        let event = file_event(payload);
+        tree.observe(&event);
+        let ordinary = rules
+            .rule_matches(&event, &tree, &mut EvaluationScratch::default())
+            .unwrap();
+        assert_eq!(ordinary.iter().len(), 0);
+        let hits = rules.network_matches(
+            &event,
+            &tree,
+            &mut EvaluationScratch::default(),
+            &mut SequenceState::default(),
+            &indicators,
+            now,
+        );
+        assert_eq!(
+            hits.lookup
+                .map(|result| result.hit.unwrap().indicator.prefix()),
+            expected
+        );
+        let single = hits.single.unwrap();
+        assert_eq!(single.ip_checked(), ordinary.ip_checked());
+        assert_eq!(single.iter().len(), usize::from(expected.is_ok()));
+        if let Some((mode, hit)) = single.iter().next() {
+            assert_eq!(mode, Mode::Audit);
+            assert_eq!(hit.rule.id().as_str(), "LNX-C2-0001");
+            assert_eq!(hit.matched, Matched::Single(&event));
+        }
+    };
+    for (local, peer, prefix) in [
+        ("198.51.100.1:443", "192.0.2.1:45000", 24),
+        ("[::ffff:198.51.100.1]:443", "[::ffff:192.0.2.1]:45000", 24),
+        ("[2001:db8::1]:443", "[2001:db8:2::5]:45000", 32),
+    ] {
+        let mut c = connection(Some(peer));
+        c.local = Some(local.parse().unwrap());
+        check(EventPayload::NetConnect(c.clone()), Ok(prefix));
+        check(EventPayload::NetAccept(c.clone()), Err(Gap::InvalidPeer));
+        c.direction = Some(Direction::Inbound);
+        check(EventPayload::NetAccept(c.clone()), Ok(prefix));
+        check(EventPayload::NetConnect(c.clone()), Err(Gap::InvalidPeer));
+        check(EventPayload::NetClose(c.clone()), Err(Gap::NotStart));
+        c.direction = None;
+        check(EventPayload::NetAccept(c.clone()), Err(Gap::InvalidPeer));
+        c.local = c.remote.take();
+        check(EventPayload::NetListen(c), Err(Gap::NotStart));
+    }
+}
+
 fn verified_exec(path: PathText) -> Event {
     let mut event = exec(None, Argv::from_args(["tool"]));
     let snapshot = ProcessSnapshot {
@@ -913,6 +979,399 @@ fn check_outbound_attempt(first: Event, id: &str) {
     let (mode, hit) = hits.iter().next().unwrap();
     assert_eq!(mode, Mode::Audit);
     assert_eq!(hit.rule.id().as_str(), "LNX-C2-0001");
+}
+
+#[test]
+fn network_approved_evidence_adds_local_rule_matches_and_removes_none() {
+    let rules = repository_pack(|verified| {
+        let mut files = verified.rule_files(Source::PackagedPack);
+        let mut text = "format: 1\noverride: LNX-C2-0001\nmode: off\n".to_owned();
+        for (id, listed) in [("HIT", true), ("MISS", false)] {
+            text.push_str(&format!(
+                "---
+format: 1
+id: LOCAL-{id}
+title: Review
+description: Local check
+false_positives: [Shared addresses]
+severity: low
+confidence: low
+event: net.connect
+match:
+  net.remote.ioc: {listed}
+"
+            ));
+        }
+        files.push(RuleFile {
+            source: Source::Local,
+            path: "review.rules.yaml",
+            bytes: text.as_bytes(),
+        });
+        let set = load_rule_set(&files);
+        assert!(set.diagnostics().is_empty(), "{:?}", set.diagnostics());
+        CompiledRules::new(Arc::new(set), Mode::Audit, &[])
+            .unwrap()
+            .with_ioc(Arc::default())
+    });
+    let indicators = approved_network("198.51.100.23");
+    let mut tree = ProcessTree::new(8, 1 << 20);
+    let mut scratch = EvaluationScratch::default();
+    // The ordinary lists do not have the peer: that match stays.
+    for (peer, now, expected) in [
+        (REMOTE, 15, vec!["LOCAL-HIT", "LOCAL-MISS"]),
+        ("192.0.2.2:80", 16, vec!["LOCAL-MISS"]),
+        (REMOTE, 20, vec!["LOCAL-MISS"]),
+    ] {
+        let event = follow_up(EventPayload::NetConnect(connection(Some(peer))));
+        tree.observe(&event);
+        let result = rules.network_matches(
+            &event,
+            &tree,
+            &mut scratch,
+            &mut SequenceState::default(),
+            &indicators,
+            Some(WallTime::from_unix_nanos(now)),
+        );
+        let single = result.single.unwrap();
+        let ids: Vec<_> = single
+            .iter()
+            .map(|(_, hit)| hit.rule.id().as_str())
+            .collect();
+        assert_eq!(ids, expected);
+        let added: Vec<_> = result.added.iter().map(|r| r.id().as_str()).collect();
+        assert_eq!(added, &expected[..expected.len() - 1]);
+    }
+}
+
+#[test]
+fn network_approved_evidence_is_audit_only_even_with_a_protect_override() {
+    let rules = repository_pack(|verified| {
+        let mut files = verified.rule_files(Source::PackagedPack);
+        files.push(RuleFile {
+            source: Source::Local,
+            path: "mode.rules.yaml",
+            bytes: b"format: 1\noverride: LNX-C2-0001\nmode: protect\n",
+        });
+        let set = load_rule_set(&files);
+        assert!(set.diagnostics().is_empty(), "{:?}", set.diagnostics());
+        let direct = set
+            .rules()
+            .iter()
+            .find(|rule| rule.id().as_str() == "LNX-C2-0001")
+            .unwrap();
+        assert_eq!(set.effective_mode(direct, Mode::Protect), Mode::Protect);
+        CompiledRules::new(Arc::new(set), Mode::Protect, &[]).unwrap()
+    });
+    let event = follow_up(EventPayload::NetConnect(connection(Some(REMOTE))));
+    let indicators = approved_network("198.51.100.23");
+    let mut tree = ProcessTree::new(8, 1 << 20);
+    tree.observe(&event);
+    let hits = rules.network_matches(
+        &event,
+        &tree,
+        &mut EvaluationScratch::default(),
+        &mut SequenceState::default(),
+        &indicators,
+        Some(WallTime::from_unix_nanos(15)),
+    );
+    assert_eq!(hits.single.unwrap().iter().next().unwrap().0, Mode::Audit);
+}
+
+#[test]
+fn network_independent_sequences_survive_a_disabled_direct_rule_and_any_approval() {
+    let entries = "198.51.100.23\n";
+    let indicators = approved_network(entries);
+    let active = rules_with_addresses(Mode::Audit, entries);
+    let disabled = repository_pack(|verified| {
+        let mut files = verified.rule_files(Source::PackagedPack);
+        files.push(RuleFile {
+            source: Source::Local,
+            path: "disable.rules.yaml",
+            bytes: b"format: 1\noverride: LNX-C2-0001\nmode: off\n",
+        });
+        let set = load_rule_set(&files);
+        assert!(set.diagnostics().is_empty(), "{:?}", set.diagnostics());
+        let list = format!("{}{entries}", ioc_common::head("ip"));
+        let ioc = ioc_common::load(&[(Source::Local, "t.ioc.txt", &list)]).into_set();
+        assert_eq!(ioc.ip_len(), 1);
+        CompiledRules::new(Arc::new(set), Mode::Audit, &[])
+            .unwrap()
+            .with_ioc(Arc::new(ioc))
+    });
+    let last = follow_up(EventPayload::NetConnect(connection(Some(REMOTE))));
+    for (first, expected) in [
+        (verified_exec("/dev/shm/build/tool".into()), "LNX-C2-0002"),
+        (
+            fileless(
+                verified_exec("/memfd:tool (deleted)".into()),
+                Fileless::Memfd,
+            ),
+            "LNX-C2-0003",
+        ),
+    ] {
+        // Existing consumers use the ordinary API, with a present but disarmed direct rule.
+        assert_eq!(only_alert(&disabled, &last), None);
+        let alert = sequence_alert(&disabled, &first, &last).unwrap();
+        assert_eq!(alert.rule_id.as_str(), Some(expected));
+
+        let run = |rules: &CompiledRules,
+                   indicators: &NetworkIndicators,
+                   now: u64,
+                   direct: bool,
+                   gap: Option<Gap>| {
+            let mut tree = ProcessTree::new(8, 1 << 20);
+            let mut state = SequenceState::default();
+            let mut scratch = EvaluationScratch::default();
+            tree.observe(&first);
+            rules
+                .correlate(&first, &tree, &mut scratch, &mut state)
+                .unwrap();
+            tree.observe(&last);
+            let hits = rules.network_matches(
+                &last,
+                &tree,
+                &mut scratch,
+                &mut state,
+                indicators,
+                Some(WallTime::from_unix_nanos(now)),
+            );
+            assert_eq!(hits.lookup.err(), gap);
+            let single = hits.single.unwrap();
+            assert_eq!(single.iter().len(), usize::from(direct));
+            assert_eq!(single.ip_checked(), direct);
+            let mut found = false;
+            hits.sequences.unwrap().visit(|mode, hit| {
+                assert_eq!(mode, Mode::Audit);
+                assert_eq!(hit.rule.id().as_str(), expected);
+                assert_eq!(
+                    hit.matched,
+                    Matched::Sequence {
+                        earlier: &[Cited::Event(&first)],
+                        last: &last
+                    }
+                );
+                assert!(!found);
+                found = true;
+            });
+            assert_ne!(found, direct);
+        };
+        run(&active, &indicators, 15, true, None);
+        run(&disabled, &indicators, 15, false, None);
+        // The ordinary list does not depend on a stale or removed approval.
+        run(
+            &active,
+            &approved_network(entries),
+            20,
+            true,
+            Some(Gap::Expired),
+        );
+        let removed = NetworkIndicators::load(&[], Some(WallTime::from_unix_nanos(10))).unwrap();
+        run(&active, &removed, 15, true, Some(Gap::Absent));
+    }
+}
+
+/// One TCP start after an exec from shared memory, evaluated as with network
+/// detection off and on.
+#[test]
+fn network_detection_never_removes_or_weakens_an_ordinary_match() {
+    const DIRECT: &str = "LNX-C2-0001";
+    const SEQUENCE: &str = "LNX-C2-0002";
+    let pack = |disabled: bool, ordinary: bool| {
+        let entries = if ordinary { "198.51.100.0/24\n" } else { "" };
+        let list = format!(
+            "{}#date: 2020-01-01\n{entries}",
+            ioc_common::head("ip").replace("local-t", "local-ordinary")
+        );
+        let ioc = ioc_common::load(&[(Source::Local, "t.ioc.txt", &list)]).into_set();
+        assert_eq!(ioc.ip_len(), usize::from(ordinary));
+        repository_pack(|verified| {
+            let mut files = verified.rule_files(Source::PackagedPack);
+            let off = b"format: 1\noverride: LNX-C2-0001\nmode: off\n";
+            if disabled {
+                files.push(RuleFile {
+                    source: Source::Local,
+                    path: "disable.rules.yaml",
+                    bytes: off,
+                });
+            }
+            CompiledRules::new(Arc::new(load_rule_set(&files)), Mode::Audit, &[])
+                .unwrap()
+                .with_ioc(Arc::new(ioc))
+        })
+    };
+    let first = verified_exec("/dev/shm/build/tool".into());
+    let last = follow_up(EventPayload::NetConnect(connection(Some(REMOTE))));
+    let approved = || approved_network("198.51.100.23");
+    let removed = || NetworkIndicators::load(&[], Some(WallTime::from_unix_nanos(10))).unwrap();
+    // (case, rule disabled, on an ordinary list, approvals, lookup time,
+    //  alerts with detection off, rules only the approval adds, both lists)
+    type Case = (
+        &'static str,
+        bool,
+        bool,
+        NetworkIndicators,
+        u64,
+        &'static [&'static str],
+        &'static [&'static str],
+        bool,
+    );
+    let cases: [Case; 10] = [
+        (
+            "ordinary only",
+            false,
+            true,
+            removed(),
+            15,
+            &[DIRECT],
+            &[],
+            false,
+        ),
+        (
+            "approved only",
+            false,
+            false,
+            approved(),
+            15,
+            &[SEQUENCE],
+            &[DIRECT],
+            false,
+        ),
+        ("both", false, true, approved(), 15, &[DIRECT], &[], true),
+        (
+            "neither",
+            false,
+            false,
+            removed(),
+            15,
+            &[SEQUENCE],
+            &[],
+            false,
+        ),
+        (
+            "approved elsewhere",
+            false,
+            true,
+            approved_network("192.0.2.9"),
+            15,
+            &[DIRECT],
+            &[],
+            false,
+        ),
+        (
+            "approved expired, ordinary",
+            false,
+            true,
+            approved(),
+            20,
+            &[DIRECT],
+            &[],
+            false,
+        ),
+        (
+            "approved expired only",
+            false,
+            false,
+            approved(),
+            20,
+            &[SEQUENCE],
+            &[],
+            false,
+        ),
+        (
+            "disabled, ordinary",
+            true,
+            true,
+            removed(),
+            15,
+            &[SEQUENCE],
+            &[],
+            false,
+        ),
+        (
+            "disabled, approved",
+            true,
+            false,
+            approved(),
+            15,
+            &[SEQUENCE],
+            &[],
+            false,
+        ),
+        (
+            "disabled, both",
+            true,
+            true,
+            approved(),
+            15,
+            &[SEQUENCE],
+            &[],
+            true,
+        ),
+    ];
+    for (case, disabled, ordinary, indicators, now, off, added, both) in cases {
+        let rules = pack(disabled, ordinary);
+        let mut tree = ProcessTree::new(8, 1 << 20);
+        let mut scratch = EvaluationScratch::default();
+        let mut states = [SequenceState::default(), SequenceState::default()];
+        tree.observe(&first);
+        for state in &mut states {
+            rules.correlate(&first, &tree, &mut scratch, state).unwrap();
+        }
+        tree.observe(&last);
+        let [before, after] = &mut states;
+        let alerts = |single: &EventMatches<'_>, sequences: &SequenceMatches<'_>| {
+            let mut alerts = Vec::new();
+            for (mode, hit) in single.iter() {
+                assert_eq!(mode, Mode::Audit);
+                alerts.push(build_rule_alert(&hit));
+            }
+            sequences.visit(|mode, hit| {
+                assert_eq!(mode, Mode::Audit);
+                alerts.push(build_rule_alert(&hit));
+            });
+            alerts
+        };
+        let id = |event: &SensorEvent| {
+            let EventPayload::AlertRaise(alert) = &event.payload else {
+                panic!("expected alert.raise")
+            };
+            assert_eq!(alert.severity, Severity::High, "{case}");
+            alert.rule_id.as_str().unwrap().to_owned()
+        };
+        let single = rules.rule_matches(&last, &tree, &mut scratch).unwrap();
+        let sequences = rules.correlate(&last, &tree, &mut scratch, before).unwrap();
+        let without = alerts(&single, &sequences);
+        assert_eq!(without.iter().map(id).collect::<Vec<_>>(), off, "{case}");
+
+        let hits = rules.network_matches(
+            &last,
+            &tree,
+            &mut scratch,
+            after,
+            &indicators,
+            Some(WallTime::from_unix_nanos(now)),
+        );
+        assert!(!hits.approved_exhausted);
+        let with = alerts(&hits.single.unwrap(), &hits.sequences.unwrap());
+        // The same alerts, field for field, and nothing but the additions.
+        assert!(without.iter().all(|alert| with.contains(alert)), "{case}");
+        let extra: Vec<_> = with
+            .iter()
+            .filter(|a| !without.contains(a))
+            .map(id)
+            .collect();
+        assert_eq!(extra, added, "{case}");
+        let ids: Vec<_> = hits.added.iter().map(|r| r.id().as_str()).collect();
+        assert_eq!(ids, added, "{case}");
+        assert_eq!(
+            hits.ordinary.map(ListInfo::id),
+            both.then_some("local-ordinary"),
+            "{case}"
+        );
+        if let Ok(Some(hit)) = hits.lookup.map(|lookup| lookup.hit) {
+            assert_eq!(hit.list, "local-t", "never the ordinary list");
+        }
+    }
 }
 
 #[test]

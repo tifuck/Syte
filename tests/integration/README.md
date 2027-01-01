@@ -1,7 +1,8 @@
 # tests/integration
 
 Privileged integration tests for Linux sensors, the daemon and CLI.
-Run only in a disposable VM, never on a workstation.
+Run only in a disposable VM, never on a workstation. The separate
+[offline verifier tests](#network-acceptance) do not run Syte.
 
 How to create, use and destroy the VM, the distribution matrix and the safety rules: [../README.md#test-vm-guide](../README.md#test-vm-guide).
 
@@ -23,10 +24,11 @@ version alone does not identify the pack.
 
 By default a release agent registers the file sensor, plus the process
 sensor when the eBPF object is embedded and the guest can run it. Home
-monitoring adds an opt-in sensor; UDP uses a separate worker. The process
-sensor has four hooks: exec, fork, exit and connect. "All three hooks" below
-means exec, fork and exit. TCP transition checks also require the connect
-hook and the stock flow maps.
+monitoring adds an opt-in sensor; UDP packets use a separate worker. The
+four default process sensor hooks are exec, fork, exit and connect. "All
+three hooks" below means exec, fork and exit. Legacy TCP flow checks also
+require the connect hook and flow maps. Check the additional socket hooks
+individually with `network.list` when monitoring is enabled.
 
 The file sensor makes `fanotify` a required capability: the guest kernel
 needs `fanotify_init(2)` and the agent runs as root, else `ctl status`
@@ -83,6 +85,68 @@ Require both phases and a successful runner exit. Discard the overlay,
 installation and store even on failure. This is not a desktop, notification
 or forced-pruning test.
 
+## Network acceptance
+
+**Offline, unprivileged** from the repository root. Only the `-test.py`
+files exercise the verifiers on synthetic input, without starting an agent,
+attaching hooks or sending traffic:
+
+```sh
+python3 -I -B tests/integration/network-visibility-test.py
+python3 -I -B tests/integration/network-evidence-test.py
+python3 -I -B tests/integration/network-detection-test.py
+```
+
+**Live, guest only.** For each fixture use a fresh disposable Debian 13
+x86_64 KVM guest, stock release build with `require-exec-sensor`, no lab
+features or test hooks. Match scripts, binaries, embedded object and pack
+to one revision. Use only synthetic peers and names. Require IPv6, free
+loopback UDP/53, BTF, iproute2 and Python 3.13 with SQLite. Detection also
+requires dummy links, network namespaces, an ext/XFS/Btrfs root and no
+existing installation. Discard the guest and store even on failure.
+
+**Isolation prerequisite:** use a restricted QEMU user NIC (`restrict=on`,
+only the loopback SSH forward). The [stock runner](../../scripts/README.md#vm-test-runner)
+does not set this. Do not run the socket or detection commands without
+verified isolation. The runner also fetches vendor checksums on the host,
+even with `--pin`; under offline-only constraints stop at the verifiers.
+
+Use the commands in the fixture headers with `--accel kvm --check`, the
+trusted Debian image SHA-512 as `IMAGE_PIN`, and `B` and `SHA` as above.
+Preserve timeouts, guest guards, digest checks and `--in-disposable-vm`;
+never use `--keep`.
+
+- [network-evidence.py](network-evidence.py) stages the agent and
+  `network-visibility.py`. Require all 15 stages. For enabled starts, wait
+  for live requested socket hooks and measured zero gaps across a full
+  one-second feed interval within the startup deadline. Do not subtract
+  startup losses. Check disabled pages, both IP families, listen, accept,
+  refusal, close, UDP lifetimes and peers. Verify caller bytes in operations,
+  intervals and running totals separately from cumulative TCP counters.
+  The child connects; only the parent transfers data after the child exits.
+  Check DNS off, matched answers and TTL, deliberate two-caller ambiguity,
+  paging, reload, opt-out and restart. Only count a late send return as
+  exercised if the fixture reports the independent measured receive.
+  Detector scope is not a positive match.
+- [network-detection.py](network-detection.py) additionally stages the CLI,
+  rules and `network-evidence.py`. Pass the binary and pack digests exactly
+  as shown. Check ordinary versus approved lists, bad approvals, accept
+  versus handshake, connected UDP, failures, periodic and first contacts,
+  bind change, DNS, restart, withdrawal, CLI agreement and no actions.
+  Require all 14 subcases, counting the three approval variants, both
+  stage 6 cases and the final audit check separately. Its defaults stage
+  includes a local list, not a pristine install. Check alerts, incidents
+  and the notification **input** separately. The test stages files at
+  installed paths; it is not a package, service or desktop test.
+
+Require every stage and runner exit 0. Fixture exit 1 is a contradiction or
+harness failure; 2 is unavailable evidence, not a pass. Neither fixture
+checks the optional [journal reader](../../docs/architecture/LINUX-SENSORS.md#auth-sensor)
+or establishes compatibility on other kernels. Run the [isolated dashboard](../desktop-ui/observations/README.md#traffic--history)
+with synthetic replies at 1280×800, 900×600 and 450×300. Verify interval
+rates separately from running totals and check exact alert and incident
+links. This is not a test of the native bridge, installed GNOME or tray.
+
 ## network-visibility.py and visibility-files.py
 
 Use a fresh disposable Debian 13 KVM guest for **each** command. Build this
@@ -90,7 +154,7 @@ source in release mode with `require-exec-sensor`, not test hooks or a lab
 feature. These are manual checks.
 
 ```sh
-sh scripts/vm-test.sh --accel kvm --timeout 240 debian13 "$B/syte-agent" \
+sh scripts/vm-test.sh --accel kvm --check --pin "$IMAGE_PIN" --timeout 240 debian13 "$B/syte-agent" \
     tests/integration/network-visibility.py -- setsid --fork --wait timeout -k 20 200 \
     python3 -I network-visibility.py --in-disposable-vm "$SHA"
 
@@ -104,6 +168,11 @@ sh scripts/vm-test.sh --accel kvm --timeout 180 debian13 "$B/syte-agent" "$B/syt
   runs, checking bounded histories, loss counters and absence of the test
   payload markers in responses and logs. It needs the guest's initial network
   namespace. It reads the agent socket directly, not the CLI or desktop.
+  Use the [network prerequisites](#network-acceptance) above. Append
+  `--topology` only in a separate fresh guest for the loopback address
+  change; recovery with reported loss is not a zero-loss pass. Report
+  sample completeness for each configuration separately. The traffic
+  checks can pass with `observations` success unknown.
 - `visibility-files.py` runs in a separate network namespace. It requires
   pack v12 (19 members, 13 behavior rules) and the literal manifest header
   `#min_agent: 0.1.6`. Recheck this fixture whenever the minimum changes.
@@ -617,8 +686,9 @@ sh scripts/vm-test.sh --accel kvm --check --boot-timeout 240 --timeout 240 fedor
    path raises one alert.
 
 Limits: this shows the end of learning at a start, not while the agent runs
-(agent unit tests), and no inbound connection, since no sensor reports
-`net.accept`. The guest's own programs can raise `LNX-EXEC-0009` too; the
+(agent unit tests). This fixture leaves the `net.accept` opt-in off; see
+[network acceptance](#network-acceptance) for inbound connections.
+The guest's own programs can raise `LNX-EXEC-0009` too; the
 script counts them without failing.
 
 ## tcp-connect.sh

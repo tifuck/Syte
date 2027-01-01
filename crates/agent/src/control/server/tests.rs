@@ -20,6 +20,7 @@ use crate::test_support::{self, TempDir, WAIT, join_within};
 struct Fixture {
     _pipeline: Pipeline,
     status: StatusSource,
+    network: Option<Network>,
     hub: Arc<Hub>,
     alerts: Option<AlertClient>,
     /// Dropped after `alerts`: the service ends once no client is left.
@@ -60,6 +61,7 @@ impl Fixture {
         Self {
             _pipeline: pipeline,
             status,
+            network: None,
             hub: Arc::new(Hub::new(1 << 20, 1 << 22).unwrap()),
             alerts: None,
             _service: None,
@@ -129,6 +131,7 @@ impl Fixture {
             hub: &self.hub,
             alerts: self.alerts.as_ref(),
             manual: None,
+            network: self.network.as_ref(),
             status: &self.status,
             counters: &self.counters,
             limits: &self.limits,
@@ -389,6 +392,7 @@ fn every_request_is_checked_against_the_role() {
             | RequestType::AllowlistList
             | RequestType::ActionsList
             | RequestType::Observations
+            | RequestType::NetworkList
             | RequestType::EventsTail
             | RequestType::AlertsList
             | RequestType::AlertsGet
@@ -839,7 +843,7 @@ fn status_fits_the_process_sensor_pack_and_live_alert_service_together() {
     };
     assert!(!status.pipeline.is_truncated());
     let counters = status.pipeline.items();
-    assert_eq!(counters.len(), 184);
+    assert_eq!(counters.len(), 180);
     assert!(counters.len() <= STATUS_COUNTERS_MAX);
     assert!(
         counters
@@ -1353,6 +1357,510 @@ fn publish_own_process(hub: &Hub, boot_id: BootId) {
         incomplete: false,
         processes: List::from_items([own]),
     }));
+}
+
+#[test]
+fn network_list_default_off_is_an_empty_policy_page_not_a_failed_worker() {
+    use syte_common::{NetworkGaps, NetworkParams};
+    let fx = Fixture::new();
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    for before in [None, Some(9)] {
+        let params = NetworkParams {
+            before,
+            ..Default::default()
+        };
+        let body = if before.is_some() {
+            r#"{"before":"9"}"#
+        } else {
+            "{}"
+        };
+        serve_input(&mut c, &w, &fx, request(3, "network.list", body).as_bytes());
+        let line = read_line(&mut r);
+        assert_eq!(line.id, Some(RequestId::new(3)));
+        let Response::Network(page) = line.response else {
+            panic!("expected disabled page")
+        };
+        assert!(page.valid_for(&params));
+        assert_eq!(page.boot_id, fx.status.boot_id);
+        assert!(!page.coverage.enabled && !page.coverage.paused);
+        assert!(page.totals.is_none());
+        assert!(page.records.items().is_empty() && page.next_before.is_none());
+        assert_eq!(
+            page.gaps,
+            NetworkGaps {
+                cursor_lost: before.is_some(),
+                ..Default::default()
+            }
+        );
+        let expected = [
+            "network_monitor",
+            "udp_monitor",
+            "dns_queries",
+            "network_accounting",
+            "network_detection",
+            "network_indicators",
+            "network_history",
+            "network_auth",
+        ];
+        let rows = page.coverage.checks.items();
+        assert_eq!(rows.len(), expected.len());
+        for name in expected {
+            let row = check(rows, name);
+            assert_eq!(
+                (row.state.as_str(), row.reason.as_str()),
+                ("off", "disabled")
+            );
+            assert_eq!(row.last_success_age_s, None);
+        }
+    }
+    assert_eq!(fx.counters.served.load(Ordering::Relaxed), 2);
+    assert_eq!(fx.counters.unavailable.load(Ordering::Relaxed), 0);
+}
+
+fn check<'a>(rows: &'a [syte_common::CoverageCheck], name: &str) -> &'a syte_common::CoverageCheck {
+    let mut found = rows.iter().filter(|r| r.name.as_str() == name);
+    let row = found.next().unwrap_or_else(|| panic!("missing {name}"));
+    assert!(found.next().is_none(), "duplicate {name}");
+    row
+}
+
+#[test]
+fn network_list_off_at_startup_reports_only_accepted_opt_ins_until_restart() {
+    use crate::reload::{Outcome, reload};
+    use crate::rules::Rules;
+    use syte_common::{Config, NetworkCoverage};
+    use syte_trusted_files::config_file::Origin;
+
+    let fx = Fixture::new();
+    let state = &fx.status.config;
+    let candidate = Config::from_toml_str(
+        "[agent]\nnetwork_monitor = true\nnetwork_detection = true\nnetwork_auth = true\nnetwork_accounting = true\n[store]\nnetwork_history_ms = 60000",
+    ).unwrap();
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    let mut read = || {
+        serve_input(&mut c, &w, &fx, request(1, "network.list", "{}").as_bytes());
+        let Response::Network(page) = read_line(&mut r).response else {
+            panic!("missing policy")
+        };
+        assert!(page.valid() && fx.network.is_none());
+        assert_eq!(page.gaps, Default::default());
+        assert_eq!(
+            NetworkCoverage::from(state.current().as_ref()),
+            NetworkCoverage::default()
+        );
+        let mut coverage = page.coverage;
+        let checks = std::mem::take(&mut coverage.checks);
+        assert_eq!(coverage, NetworkCoverage::default());
+        checks
+    };
+    let publish = |file: Config, origin| {
+        let previous = state.network_without_worker();
+        reload(
+            state,
+            std::path::Path::new("agent.toml"),
+            Ok((file, origin)),
+            |_, _| Ok(Rules::empty()),
+            |_| assert_eq!(state.network_without_worker(), previous),
+        )
+    };
+    let initial = read();
+    let auth = check(initial.items(), "network_auth");
+    assert_eq!(
+        (auth.state.as_str(), auth.reason.as_str()),
+        ("off", "disabled")
+    );
+    assert_eq!(auth.last_success_age_s, None);
+    assert!(matches!(
+        publish(candidate, Origin::File),
+        Outcome::Reloaded { .. }
+    ));
+    let pending = read();
+    for name in [
+        "network_monitor",
+        "network_detection",
+        "network_indicators",
+        "network_auth",
+        "network_accounting",
+        "network_history",
+    ] {
+        assert_eq!(
+            check(pending.items(), name).state.as_str(),
+            "restart_required"
+        );
+    }
+    assert_eq!(check(pending.items(), "udp_monitor").state.as_str(), "off");
+    assert!(matches!(
+        publish(Config::default(), Origin::Defaults),
+        Outcome::Refused(_)
+    ));
+    assert_eq!(read(), pending);
+    assert!(matches!(
+        publish(Config::default(), Origin::File),
+        Outcome::Reloaded { .. }
+    ));
+    assert_eq!(read(), initial);
+}
+
+#[test]
+fn network_list_missing_outputs_and_pending_opt_ins_are_not_active() {
+    let config = syte_common::Config::from_toml_str(
+        "agent.network_monitor = true\nagent.network_detection = true\nagent.network_auth = true\nstore.network_history_ms = 60000",
+    ).unwrap();
+    let mut fx = Fixture::new();
+    let (net, worker) = Network::start(fx.status.boot_id, &config, Default::default()).unwrap();
+    fx.network = Some(net.clone());
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    let mut page = || {
+        serve_until_answered(&mut c, &w, &fx, request(1, "network.list", "{}").as_bytes());
+        let Response::Network(page) = read_line(&mut r).response else {
+            panic!("missing page")
+        };
+        assert!(page.valid_for(&Default::default()));
+        assert!(page.activity.is_none());
+        assert_eq!(page.gaps, Default::default());
+        page
+    };
+    let missing = page();
+    assert!(missing.coverage.enabled);
+    for (name, reason) in [
+        ("network_detection", "no_detector"),
+        ("network_indicators", "no_detector"),
+        ("network_auth", "no_detector"),
+        ("network_history", "store_incomplete"),
+    ] {
+        let row = check(missing.coverage.checks.items(), name);
+        assert_eq!(
+            (row.state.as_str(), row.reason.as_str()),
+            ("unavailable", reason)
+        );
+        assert_eq!(row.last_success_age_s, None);
+    }
+    assert!(net.restrict(&Default::default()));
+    assert!(!page().coverage.enabled);
+    assert!(!net.restrict(&config));
+    let again = page();
+    assert!(!again.coverage.enabled);
+    for name in [
+        "network_monitor",
+        "network_detection",
+        "network_indicators",
+        "network_auth",
+        "network_history",
+    ] {
+        let row = check(again.coverage.checks.items(), name);
+        assert_eq!(row.state.as_str(), "restart_required");
+    }
+    assert!(worker.shutdown(Instant::now() + WAIT));
+}
+
+#[test]
+fn network_list_reports_durable_reads_and_status_reports_disconnection() {
+    let mut fx = Fixture::new();
+    let config = syte_common::Config::from_toml_str(
+        "agent.network_monitor = true\nstore.network_history_ms = 60000",
+    )
+    .unwrap();
+    let tmp = TempDir::new("network-health");
+    let (service, mut path) =
+        AlertService::start(&tmp.path().join("state"), alerts::KEEP_ALL).unwrap();
+    let (hooks, link) = path.connect_network(fx.status.boot_id, &config).unwrap();
+    let (net, worker) = Network::start(fx.status.boot_id, &config, hooks).unwrap();
+    let _control = link.connect(net.clone());
+    fx.network = Some(net.clone());
+    fx.status.alerts = Some(service.stats());
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    let mut ask = |ty| {
+        serve_until_answered(&mut c, &w, &fx, request(1, ty, "{}").as_bytes());
+        read_line(&mut r)
+    };
+    let Response::Status(before) = ask("status").response else {
+        panic!("missing status")
+    };
+    let checks = before.coverage.unwrap().checks;
+    assert!(!checks.is_truncated());
+    assert_eq!(
+        check(checks.items(), "network_history").state.as_str(),
+        "unknown"
+    );
+    let Response::Network(page) = ask("network.list").response else {
+        panic!("missing history")
+    };
+    let read = check(page.coverage.checks.items(), "network_history");
+    assert_eq!(
+        (read.state.as_str(), read.reason.as_str()),
+        ("live", "history_read")
+    );
+    assert_eq!(read.last_success_age_s, Some(0));
+    assert_eq!(page.gaps.store, None, "no feed instrumentation");
+    net.gaps(syte_common::NetworkGaps {
+        store: Some(3),
+        ..Default::default()
+    });
+    let Response::Network(page) = ask("network.list").response else {
+        panic!("missing history")
+    };
+    assert_eq!(page.gaps.store, Some(3));
+    assert_eq!(
+        check(page.coverage.checks.items(), "network_history")
+            .state
+            .as_str(),
+        "degraded"
+    );
+    drop(path);
+    assert!(service.shutdown(Instant::now() + WAIT));
+    assert_eq!(error_code(&ask("network.list")), ErrorCode::Unavailable);
+    let Response::Status(after) = ask("status").response else {
+        panic!("missing status")
+    };
+    let checks = after.coverage.unwrap().checks;
+    let row = check(checks.items(), "network_history");
+    assert_eq!(
+        (row.state.as_str(), row.reason.as_str()),
+        ("unavailable", "store_stopped")
+    );
+    assert!(row.last_success_age_s.is_some());
+    assert!(worker.shutdown(Instant::now() + WAIT));
+}
+
+#[test]
+fn network_list_failed_reads_interrupt_health_until_a_valid_read() {
+    use crate::network::{Hooks, Retained};
+
+    let mut fx = Fixture::new();
+    let config = syte_common::Config::from_toml_str(
+        "agent.network_monitor = true\nstore.network_history_ms = 60000",
+    )
+    .unwrap();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (store, _writes) = mpsc::sync_channel(1);
+    let hooks = Hooks {
+        store: Some(store),
+        history: Some(tx),
+        detection: None,
+    };
+    let (net, worker) = Network::start(fx.status.boot_id, &config, hooks).unwrap();
+    fx.network = Some(net.clone());
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    let input = request(1, "network.list", "{}");
+    // Empty pages are valid, but they cannot promise a next record.
+    for answer in [Some(None), Some(Some(7)), None, Some(None)] {
+        serve_input(&mut c, &w, &fx, input.as_bytes());
+        let read = rx.try_recv().unwrap();
+        if let Some(next_before) = answer {
+            read.finish(Retained {
+                records: List::new(),
+                next_before,
+                cursor_lost: false,
+            });
+        } else {
+            drop(read);
+        }
+        c.service(PollFlags::empty(), &fx.ctx(), Instant::now());
+        let reply = read_line(&mut r);
+        let checks = net.output_checks();
+        let row = check(&checks, "network_history");
+        let health = (row.state.as_str(), row.reason.as_str());
+        assert!(row.last_success_age_s.is_some());
+        if answer == Some(None) {
+            let Response::Network(page) = reply.response else {
+                panic!("expected a validated page")
+            };
+            assert_eq!(page.gaps.store, None);
+            assert_eq!(health, ("live", "history_read"));
+        } else {
+            assert_eq!(error_code(&reply), ErrorCode::Unavailable);
+            assert_eq!(health, ("unavailable", "history_read_failed"));
+        }
+    }
+    assert!(worker.shutdown(Instant::now() + WAIT));
+}
+
+#[test]
+fn network_list_checks_access_boot_and_revokes_buffered_answers() {
+    use syte_common::{Config, Connection, Direction, NetActor, NetPhase, NetworkFact, Protocol};
+
+    let mut fx = Fixture::new();
+    let input = request(9, "network.list", r#"{"limit":1}"#);
+    let (mut c, w, mut r) = pair_with_writer(Access::None);
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::PermissionDenied);
+    // This run requested collection but the worker failed to start.
+    let config =
+        Config::from_toml_str("agent.network_monitor = true\nagent.network_detection = true")
+            .unwrap();
+    fx.status.config = Arc::new(ConfigState::new(
+        config.clone(),
+        syte_trusted_files::config_file::Origin::File,
+        crate::rules::Rules::empty(),
+    ));
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::Unavailable);
+    let (tx, rx) = mpsc::sync_channel(1);
+    let hooks = crate::network::Hooks {
+        detection: Some(tx),
+        ..Default::default()
+    };
+    let (network, worker) = Network::start(fx.status.boot_id, &config, hooks).unwrap();
+    let (at, wall) = alerts::health_clock();
+    let fact = NetworkFact {
+        at,
+        wall,
+        phase: NetPhase::Attempt,
+        socket: None,
+        connection: Connection {
+            protocol: Protocol::Tcp,
+            direction: Some(Direction::Outbound),
+            local: None,
+            remote: Some("192.0.2.1:443".parse().unwrap()),
+        },
+        peer_source: None,
+        process: None,
+        actor: NetActor::Unknown,
+        cgroup: None,
+        ifindex: None,
+        started: None,
+        errno: None,
+        traffic: None,
+    };
+    assert!(network.try_send(fact.clone()));
+    rx.recv_timeout(WAIT).unwrap();
+    fx.network = Some(network.clone());
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    let reply = read_line(&mut r);
+    assert_eq!(reply.id, Some(RequestId::new(9)));
+    let Response::Network(page) = reply.response else {
+        panic!("expected network page")
+    };
+    assert_eq!(page.boot_id, fx.status.boot_id);
+    assert_eq!(page.records.items()[0].fact, fact);
+    let (page, permit) = network.snapshot(Default::default(), None).unwrap();
+    let bytes = ResponseLine {
+        id: Some(RequestId::new(10)),
+        response: Response::Network(Box::new(page)),
+    }
+    .encode()
+    .unwrap();
+    c.push(Chunk::Network(bytes, permit), Instant::now());
+    c.advance(1);
+    network.pause(true);
+    c.flush(Instant::now());
+    assert!(c.done && c.out.is_empty());
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    let Response::Network(page) = read_line(&mut r).response else {
+        panic!("expected paused page")
+    };
+    assert!(page.coverage.paused && page.records.items().is_empty());
+    fx.status.boot_id = BootId::from_bytes([6; 16]);
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::Unavailable);
+    assert!(worker.shutdown(Instant::now() + WAIT));
+}
+
+#[test]
+fn network_list_durable_cursor_never_replays_or_crosses_revocation() {
+    use crate::network::{Hooks, Retained};
+    use syte_common::{
+        Config, Connection, NetActor, NetPhase, NetworkFact, NetworkRecord, Protocol,
+    };
+
+    let mut fx = Fixture::new();
+    let config = Config::from_toml_str(
+        "agent.network_monitor = true\nagent.network_detection = true\nstore.network_history_ms = 60000",
+    ).unwrap();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (live, inputs) = mpsc::sync_channel(1);
+    let hooks = Hooks {
+        detection: Some(live),
+        history: Some(tx),
+        store: None,
+    };
+    let (network, worker) = Network::start(fx.status.boot_id, &config, hooks).unwrap();
+    fx.network = Some(network.clone());
+    let (mut c, w, mut r) = pair_with_writer(Access::ReadOnly);
+    let input = request(9, "network.list", r#"{"before":"99","limit":1}"#);
+    let (at, wall) = alerts::health_clock();
+    let old = NetworkRecord {
+        boot_id: BootId::from_bytes([8; 16]),
+        seq: 4,
+        fact: NetworkFact {
+            at,
+            wall,
+            phase: NetPhase::Closed,
+            socket: None,
+            connection: Connection {
+                protocol: Protocol::Tcp,
+                direction: None,
+                local: Some("[2001:db8::1]:1234".parse().unwrap()),
+                remote: None,
+            },
+            peer_source: None,
+            process: None,
+            actor: NetActor::Unknown,
+            cgroup: None,
+            ifindex: None,
+            started: None,
+            errno: None,
+            traffic: None,
+        },
+        event: None,
+        executable: None,
+    };
+    let page = || Retained {
+        records: List::from_items([old.clone()]),
+        next_before: Some(87),
+        cursor_lost: false,
+    };
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    assert!(matches!(c.mode, Mode::Network { .. }));
+    assert_eq!(c.interest(), PollFlags::empty());
+    let pending = rx.try_recv().unwrap();
+    assert!(pending.current());
+    assert_eq!(pending.params.before, Some(99));
+    assert_eq!(pending.coverage.history_ms, 60000);
+    assert_eq!(pending.since, None);
+    pending.finish(page());
+    c.service(PollFlags::empty(), &fx.ctx(), Instant::now());
+    let Response::Network(reply) = read_line(&mut r).response else {
+        panic!("expected retained row")
+    };
+    assert_eq!(reply.records.items(), std::slice::from_ref(&old));
+    assert_eq!(reply.next_before, Some(87));
+    assert_eq!(reply.boot_id, fx.status.boot_id);
+    assert!(inputs.try_recv().is_err());
+    assert!(
+        network
+            .page(Default::default())
+            .unwrap()
+            .records
+            .items()
+            .is_empty()
+    );
+
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    let pending = rx.try_recv().unwrap();
+    pending.finish(page());
+    network.pause(true);
+    c.service(PollFlags::empty(), &fx.ctx(), Instant::now());
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::Unavailable);
+    network.pause(false);
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    let pending = rx.try_recv().unwrap();
+    assert!(pending.since.is_some());
+    pending.finish(page());
+    c.service(PollFlags::empty(), &fx.ctx(), Instant::now());
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::Unavailable);
+
+    serve_input(&mut c, &w, &fx, input.as_bytes());
+    let Mode::Network { until, .. } = c.mode else {
+        panic!("not pending")
+    };
+    c.service(PollFlags::empty(), &fx.ctx(), until);
+    assert_eq!(error_code(&read_line(&mut r)), ErrorCode::Busy);
+    assert_eq!(fx.counters.store_timeouts.load(Ordering::Relaxed), 1);
+    assert!(!rx.try_recv().unwrap().current());
+    assert!(worker.shutdown(Instant::now() + WAIT));
 }
 
 #[test]
@@ -2520,6 +3028,7 @@ fn server(fx: &Fixture, dir: &test_support::TempDir, euid: u32, admin_gid: Optio
         hub: Arc::new(Hub::new(1 << 20, 1 << 22).unwrap()),
         alerts: None,
         manual: None,
+        network: fx.network.clone(),
         status: fx.status.clone(),
         limits: Limits::default(),
         counters: Counters::default(),

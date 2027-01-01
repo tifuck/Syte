@@ -42,7 +42,8 @@ and scan paths from planned triggers, detectors and responses.
 - Alerts without a behavior rule have rule ids in namespaces no rule file
   can use: `fim:content-changed` for watched digest changes,
   `ioc:<list id>` for hash hits, `yara:<namespace>:<rule>` for public
-  YARA hits and `agent:<name>` for agent health (RULES.md 8.5).
+  YARA hits, `network:<signal>` for [network audit](#network-audit) and
+  `agent:<name>` for agent health (RULES.md 8.5).
 - Dedupe: same rule + same process key + same object within a window is one
   alert with a count. The key is the rule id plus the alert's dedupe key
   (RULES.md 8.3), which the alert carries with its first and last seen
@@ -105,14 +106,15 @@ validation errors.
 The engine indexes rules by event kind. Single-event and sequence passes
 use separate field matchers under one compilation memory budget.
 After process-tree observation and the tap,
-the live consumer calls `CompiledRules::correlate` once per stamped input,
-separately from `rule_matches_with`. Both passes borrow the same tree and
-rule generation. First-seen retries never advance a sequence. Publishing
+the live consumer advances sequences once per stamped input, separately
+from single-event rules. Both passes borrow the same tree and rule
+generation. An [approved peer check](RULES.md#49-network-payloads) can
+add single-event matches. First-seen retries never advance a sequence. Publishing
 a new generation clears partials and replay history. Missing sensor fields
 and unknown ancestors stay absent. See RULES.md 7 for the supported subset
 and limits; thresholds remain unsupported.
 
-The 0.1.6 [source pack](../../rules/behavior/README.md) v12 has three
+The [source pack](../../rules/behavior/README.md) v12 has three
 high-severity, medium-confidence sequences, up from two in pack v10 at
 `v0.1.5`. They require
 `process.exe_id` and a second observation under the same `process.key`
@@ -129,9 +131,9 @@ clears the previous partial for these rules. Neither argv,
   outbound TCP attempt criteria and IP exclusions as `LNX-C2-0002`. A
   complete `/dev/shm/**` path is excluded here, even when deleted, to
   avoid duplicate sequence alerts. Neither rule consumes TCP transitions,
-  UDP observations or DNS questions. Both exclude locally listed IPs
-  even when `LNX-C2-0001` is off. The source pack contains no IP list;
-  `net.remote.ioc` is a boolean, not list attribution (IOC-LISTS.md 1).
+  UDP observations or DNS questions. Both exclude ordinary listed IPs
+  unless `LNX-C2-0001` is off. Approved-only hits never exclude them.
+  The source pack contains no IP list.
 - `LNX-PERSIST-0005`: execution under `/tmp`, `/var/tmp` or `/dev/shm`,
   then `file.write_close` or a paired `file.rename_to` with `file.id` for
   a direct child of `/etc/cron.d` or `/etc/systemd/system`. Moves reported
@@ -250,6 +252,80 @@ Rules live in `rules/behavior/<tactic>/<ID>.yaml` (RULES.md, section 2).
 Every rule needs a benign trigger scenario in `tests/scenarios/` and an
 expected-alert test.
 
+## Network audit
+
+`agent.network_detection` requires `agent.network_monitor` and the alert
+path. This is a separate audit detector, not a YAML threshold feature.
+It consumes [live socket and DNS evidence](LINUX-SENSORS.md#socket-monitor),
+never sampled holders, stored history, scans or alerts. No score or action.
+Use boot time, process lifetime and socket namespace. Observed exec starts
+a new image window. Exit seals the last one: a delayed operation strictly
+before exit can still use its earlier context. A socket can outlive its
+originator. Check the linked start, not the later outcome, against the
+originator's lifetime. For a caller, check the operation itself. At or after
+exit an independent indicator hit can survive without a caller.
+Tables expire within 30 minutes or earlier on eviction, scope change or
+detector reset. Reloading indicators resets learning.
+A 512-entry live queue holds expiring references, not copies for replay.
+Expect gaps after five seconds of delay or earlier under pressure. Allow
+up to 500 ms from a TCP start for an event to arrive. Keep 128 starts and,
+separately, up to 2,048 direct match references for a minute. An explicit
+event key never falls back to a similar event. A late or missing link can
+still prevent deduplication.
+
+**Network Activity** is transient, not a stored alert or notification.
+Track the first 32 distinct non-loopback destination IPs per subject and
+operation (TCP attempt or UDP send). First means in that memory, not ever.
+Periodic activity needs at least six such outbound operations to one endpoint
+with 10–300 second intervals within 5% of the reference gap; omit ports 53,
+123 and 5353. Polling can qualify. Keep up to eight rows per process and
+kind, 64 per page. Check omissions and incomplete groups.
+
+**Alerts** use `network:` IDs, normal allowlisting, dedupe and storage.
+The live detector limits listed hits, bind changes and other alert candidates
+separately to 64 per minute each. Severity is low unless noted.
+
+- `listed-peer` and `listed-domain` (medium): [approved indicators](IOC-LISTS.md#approved-network-indicators)
+  on a TCP attempt or accept, UDP send, receive with a message-named peer,
+  or complete DNS question. No answers or visits. A connected UDP send
+  remains labelled. A linked `LNX-C2-0001` match avoids a second listed
+  alert; turning that rule off does not turn this detector off.
+- `listener-change`, `inbound-change`, `udp-bind-change` (info) and
+  `service-change`: a new non-loopback service after at least four prior
+  observations of that operation spanning at least a minute. Remember up
+  to four port/loopback combinations. Compare local ports for listen,
+  accept and bind, destination ports for TCP attempts and UDP sends. This
+  is not a baseline for every installation of a program.
+- `failures`: five distinct failed outbound TCP lifetimes to the same
+  non-loopback endpoint in under a minute. Missing outcomes do not count.
+- `upload` or `download` requires accounting: at least 64 MiB in a measured
+  minute and at least eight times the maximum of four preceding nonempty
+  minutes. Compare each direction, peer endpoint, protocol, peer source
+  and measurement basis separately. Operation deltas use the caller;
+  linked TCP counter deltas use the namespace without an actor. No unknown
+  peer or connected-only receive identifies a sender for this comparison.
+  A TCP close revealing an unmeasured direction resets participating caller
+  baselines, not unrelated peers. Track at most eight caller routes per
+  socket. A further caller cannot seed a baseline on that socket.
+- `dns-burst` needs an attributed requester and ten distinct alphanumeric
+  leading labels under one parent at one resolver in under a minute. Each
+  needs at least 32 characters, four letters, four digits and 12 distinct
+  symbols. Require a multi-label parent outside `.local` and `.arpa`.
+  This does not establish tunneling or a generated domain.
+
+**Citations.** Match a stamped TCP start by operation, time, endpoints and
+caller. If no trigger event is available, say so and identify the live
+basis. Earlier context needs a real stamped event on the same process key,
+strictly earlier by less than a minute. A verified exec or identified
+`file.write_close` can add context, not proof of the writer or causation.
+[Opt-in PAM reports](LINUX-SENSORS.md#auth-sensor) can add an earlier
+outcome only for the verified reporting process, not a child, another
+process with the same PID or a presumed user session. An outcome alone does
+not raise a network alert. `after-read` on a first peer still needs an
+actual sensitive-read event; the stock sensor does not supply one.
+Keep the original event key if details are gone. Normal [incident grouping](INCIDENTS.md)
+can link committed alerts; it does not turn history into evidence.
+
 ## First-seen tracking and binary provenance (MVP)
 
 - **First-seen store (P3.6.1):** holds executable paths only. For 24 hours
@@ -346,7 +422,7 @@ Planned watchlist design:
 
 - **Engines:** SHA-256 IOC lists (P3.3.1; format, limits and matching in
   [IOC-LISTS.md](IOC-LISTS.md), which also holds the IP lists behind
-  `net.remote.ioc`; local list dates are advisory and never disable a
+  `net.remote.ioc`; ordinary local list dates are advisory and never disable a
   match), YARA-X compiled rule sets shared across workers (P3.3.2:
   compilation, content format 1, target
   selection, limits and verdicts in [YARA.md](YARA.md); rules are compiled
@@ -596,8 +672,8 @@ Command and control, exfiltration
 - Connections to IOC IPs [T1071]; IOC domains in v1 (P6.6.7)
 - Large uploads to rare destinations (v1, P6.6.7) [T1048]
 - Raw or packet sockets, promiscuous interfaces [T1040]
-- v1 (P6.6.3): offline GeoIP/ASN anomalies, DGA domains, new listening ports,
-  first-time network process, Tor indicators
+- v1 (P6.6.3): DGA domains, new listening ports, first-time network process,
+  Tor indicators. Offline country and ASN estimates are display only.
 - Later (P7.1.3): beaconing and DNS tunneling [T1071.004, T1572]
 
 Impact
