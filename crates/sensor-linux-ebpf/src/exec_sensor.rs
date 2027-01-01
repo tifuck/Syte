@@ -39,7 +39,7 @@
 //!
 //! Built for `bpfel-unknown-none` by `scripts/ebpf-build.sh`. On the host
 //! this binary is an empty stub so `cargo build --workspace` still works.
-#![cfg_attr(target_arch = "bpf", no_std, no_main)]
+#![cfg_attr(target_arch = "bpf", no_std, no_main, feature(asm_experimental_arch))]
 // The eBPF boundary (AGENTS.md section 9): helper calls, the shim calls,
 // raw scratch-buffer access and the generated program entry are `unsafe`.
 #![cfg_attr(target_arch = "bpf", allow(unsafe_code))]
@@ -49,6 +49,47 @@ fn main() {}
 
 #[cfg(target_arch = "bpf")]
 mod udp_sensor;
+
+// Rust's BPF target does not expose AtomicU64 read-modify-write. Use BPF's
+// aligned 64-bit instructions; tracing hooks can nest on the same CPU.
+#[cfg(target_arch = "bpf")]
+mod atomic {
+    use core::arch::asm;
+
+    #[inline(always)]
+    pub unsafe fn load(slot: *mut u64) -> u64 {
+        let value;
+        // SAFETY: callers supply a live, naturally aligned u64 map slot.
+        unsafe {
+            asm!("{value} = *(u64 *)({slot} + 0)", value = out(reg) value, slot = in(reg) slot, options(nostack))
+        };
+        value
+    }
+
+    #[inline(always)]
+    pub unsafe fn replace(slot: *mut u64, old: u64, new: u64) -> bool {
+        let found: u64;
+        // SAFETY: same slot contract. BPF CMPXCHG uses r0 for expected and observed.
+        unsafe {
+            asm!("r0 = cmpxchg_64({slot} + 0, r0, {new})", slot = in(reg) slot,
+                new = in(reg) new, inout("r0") old => found, options(nostack));
+        }
+        old == found
+    }
+
+    #[inline(always)]
+    pub unsafe fn count(slot: *mut u64) {
+        // SAFETY: a stable per-CPU array slot. XADD cannot lose a nested
+        // increment. Reserve the whole high half for overflow (more than
+        // all in-flight increments); the reader rejects such samples.
+        unsafe {
+            if load(slot) < 1 << 63 {
+                asm!("lock *(u64 *)({slot} + 0) += {one}", slot = in(reg) slot,
+                    one = in(reg) 1u64, options(nostack));
+            }
+        }
+    }
+}
 
 #[cfg(target_arch = "bpf")]
 mod program {
@@ -294,7 +335,7 @@ mod program {
             if let Some(drops) = EXEC_RECORD_DROPS.get_ptr_mut(index) {
                 // SAFETY: both indexes exist and the per-CPU slot is only
                 // touched by this program on this CPU.
-                unsafe { *drops += 1 };
+                unsafe { crate::atomic::count(drops) };
             }
         }
         0
@@ -608,7 +649,7 @@ mod program {
             // SAFETY: every `counts` index exists and the per-CPU slot is
             // only touched on this CPU; each program writes only its own
             // indexes.
-            unsafe { *n += 1 };
+            unsafe { crate::atomic::count(n) };
         }
     }
 
@@ -752,7 +793,7 @@ mod program {
             if let Some(n) = CONNECT_COUNTS.get_ptr_mut(index) {
                 // SAFETY: every `connect::counts` index exists and the
                 // per-CPU slot is only touched by this program on this CPU.
-                unsafe { *n += 1 };
+                unsafe { crate::atomic::count(n) };
             }
         }
         // Independent admission, after the legacy ring and FLOW_STATE. Only
@@ -851,7 +892,7 @@ mod program {
     fn flow_count(index: u32) {
         if let Some(n) = FLOW_COUNTS.get_ptr_mut(index) {
             // SAFETY: this program's per-CPU slot at a flow_counts index.
-            unsafe { *n += 1 };
+            unsafe { crate::atomic::count(n) };
         }
     }
 
@@ -871,9 +912,17 @@ mod program {
             }
             return;
         };
-        // SAFETY: copy the initialized map value during this lookup's RCU
-        // lifetime, before any mutation. TCP serializes a socket's transitions.
-        let mut tracked = unsafe { ptr.read() };
+        // Unlike TCP_STATE an LRU can recycle the slot for an unrelated
+        // key during the read. Never dereference it directly. Only this
+        // sock's serialized SYN_SENT can insert its key; a second lookup
+        // after the copy detects eviction. The mutation must succeed too.
+        // SAFETY: probe-read the fixed-size integer record into the stack.
+        let Ok(mut tracked) = (unsafe { aya_ebpf::helpers::bpf_probe_read_kernel(ptr) }) else {
+            return flow_count(flow_counts::INVALID);
+        };
+        if FLOW_STATE.get_ptr(&key).is_none() {
+            return flow_count(flow_counts::MISSED);
+        }
         let mut socket = 0;
         // SAFETY: helper without arguments.
         let now = unsafe { bpf_ktime_get_boot_ns() };

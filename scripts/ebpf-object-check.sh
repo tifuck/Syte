@@ -54,6 +54,7 @@ FLOW_STATE:9:8:72
 TCP_POLICY:2:4:4
 TCP_SERIAL:6:4:8
 TCP_STATE:1:8:128
+TCP_BUSY:1:8:8
 TCP_SAMPLE:6:4:8
 TCP_BUDGET:6:4:8
 TCP_EVENTS:27:0:0
@@ -148,7 +149,8 @@ for map in $MAPS; do
 	UDP_COUNTS) max=4 flags=0 ;;
 	TCP_SAMPLE) max=256 flags=0 ;;
 	TCP_COUNTS) max=9 flags=0 ;;
-	TCP_STATE) max=16384 flags=17 ;; # WRONLY and NO_PREALLOC
+	TCP_STATE) max=16384 flags=16 ;; # WRONLY, preallocated
+	TCP_BUSY) max=4096 flags=16 ;;
 	FLOW_COUNTS) max=3 flags=0 ;;
 	FLOW_STATE) max=16384 flags=16 ;; # BPF_F_WRONLY: no userspace reads
 	*) continue ;;

@@ -67,6 +67,7 @@ task_struct::exit_state task_struct::group_leader task_struct::start_boottime
 signal_struct::live signal_struct::group_exit_code signal_struct::flags"
 # The outbound TCP connect program in the same object (P2.2.1).
 CONNECT_FIELDS="sock::__sk_common.skc_family sock::__sk_common.skc_v6_daddr
+sock::__sk_common.skc_num sock::__sk_common.skc_rcv_saddr sock::__sk_common.skc_v6_rcv_saddr
 sock::__sk_common.skc_net.net net::ns.inum
 sock::sk_protocol sock::sk_socket tcp_sock::bytes_sent tcp_sock::bytes_received
 task_struct::flags task_struct::group_leader task_struct::start_boottime"

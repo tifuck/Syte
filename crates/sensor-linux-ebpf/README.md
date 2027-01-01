@@ -51,9 +51,10 @@ Programs and record layouts:
   Output skips the shared ring when more than half is unread.
   After successful output, only `CLOSE` to `SYN_SENT` with a socket
   association can start tracking in `FLOW_STATE`, a private 16,384-entry
-  LRU. Tracking failure does not retract the attempt. Establishment and
-  close transitions use `FLOW_EVENTS` (1 MiB); neither ring exposes a
-  kernel pointer.
+  LRU. Recheck the key after probe-reading the value, which another CPU
+  could have recycled. Tracking failure does not retract the attempt.
+  Establishment and close transitions use `FLOW_EVENTS` (1 MiB); neither
+  ring exposes a kernel pointer.
   `FlowRecord::decode` checks the native 88-byte `FLOW_RECORD_SIZE` layout:
   original `ConnectRecord`, `at_ns`, `established_ns` (zero if unknown),
   `sent`, `received`, flags and reserved word. `FLOW_CLOSED` marks close,
@@ -70,11 +71,20 @@ Programs and record layouts:
   `sk_err` is an observed socket error, not a syscall return. Successful
   `inet_listen` and `inet_accept` returns supply the listener or new socket
   and the actual caller. A handshake is never an accept. These FEXIT hooks
-  need BTF, trampolines and `bpf_get_func_ret`; a missing hook leaves a gap.
-  A socket operation does not guarantee the caller got a descriptor.
-  Kernel and IO workers are excluded from starts.
-  `TCP_STATE` is an unpinned, userspace-unreadable 16,384-entry hash, not an
-  LRU. Full maps refuse new associations. `TCP_EVENTS` (1 MiB) carries only
+  need BTF, trampolines and return/argument helpers; missing hooks leave gaps.
+  A socket operation does not guarantee the caller got a descriptor. An
+  already-reset socket with known endpoints can have an accept but no
+  invented close. Starts exclude kernel and IO workers and unusable peers
+  (including port zero). An untracked transition alone is not a known loss.
+  Attempts share the legacy event's exact time and absent local endpoint.
+  When already bound, the local endpoint stays in the association for
+  later transitions even if the socket has lost its port by failure.
+  `TCP_STATE` is an unpinned, userspace-unreadable, preallocated 16,384-entry
+  hash, not an LRU. `TCP_BUSY` (4,096 entries) provides a nonblocking
+  exclusive claim by socket key during reads and mutations; no map slot
+  pointer survives the claim. Contention or exhaustion counts as a miss.
+  Transfers recheck the lifetime after reading fields. Full state maps
+  refuse new associations. `TCP_EVENTS` (1 MiB) carries only
   120-byte `TCP_ABI` records, with socket namespace inode, a per-load serial
   (per-CPU sequence plus CPU, high bit clear), caller key, optional cgroup,
   boot times and IPv4/IPv6 endpoints. No interface or container is inferred.
@@ -82,8 +92,9 @@ Programs and record layouts:
   `tcp_recvmsg` result on a verified tracked file socket can produce a
   `TRANSFER`. `SENT` or `RECEIVED` identifies the one measured field and
   the caller and cgroup **at return**, not the earlier connector/acceptor.
-  Connection direction does not change for a read or write. Only these
-  FEXIT hooks count, not also their IPv4/IPv6 wrappers or locked callees.
+  Half-close permits further reads. Connection direction does not change
+  for a read or write. Only these FEXIT hooks count, not also their
+  IPv4/IPv6 wrappers or locked callees.
   They require function argument helpers. No peeks, error queue, truncated
   reads, workers, pre-attachment sockets, EOF or guessed requested sizes.
   Paths bypassing these hooks (e.g. splice reads) are not measured.
@@ -105,11 +116,16 @@ Programs and record layouts:
   receive; FENTRY observes final release starting, not `close(2)` success.
   Tracing needs kernel BTF, trampolines, typed socket-cookie support and
   the function argument count helper for FEXIT. `UDP_POLICY` enables the
-  stream and, separately, successful operation byte counts. `UDP_EVENTS`
+  stream and, separately, successful operation byte counts. Without
+  `ACCOUNTING`, `DNS_LENGTHS` measures only sends to UDP port 53, never
+  receives or traffic to another port. `UDP_EVENTS`
   (256 KiB) carries 96-byte `UDP_ABI` records, including socket namespace
   and cookie. No packet counts, payload, ancillary data or pointer values.
   A measured zero is explicit. `peer` tells where the remote endpoint came
-  from. `PEER_MESSAGE` was supplied or returned with the message. Without a
+  from. `PEER_MESSAGE` was supplied or returned with the message. A zero
+  family is interpreted only on a successful IPv4 send with a complete
+  sockaddr_in, nonzero address and port. Only kernel address fields are
+  probe-read; no name pointer is kept or used after the hook. Without a
   message address, `PEER_CONNECTED` is the socket's destination on return,
   only in state `TCP_ESTABLISHED` (how UDP marks connect(2)) with a nonzero
   port and address. Disconnect clears the state, port and IPv4 address but
@@ -133,6 +149,13 @@ Programs and record layouts:
 - `shim/exec_task.c`: the CO-RE C shim. Reads
   `task->group_leader->start_boottime` and `task->real_parent->tgid`
   with `BPF_CORE_READ_INTO`.
+
+The production hooks use atomic BPF adds for counters, reserving the high
+half for exhaustion. Serial allocation and sample limits use compare-exchange
+on aligned per-CPU slots: a nested call cannot duplicate a serial, and the
+sequence stops before the reserved high bit. The pinned nightly supplies
+inline BPF assembly. The 5.14 support floor does not guarantee all tracing
+helpers on every distribution; the loader checks actual hook availability.
 
 Host builds (`cargo build --workspace`) compile only the library and the
 stub; `aya-ebpf` is a dependency for `target_arch = "bpf"` only.

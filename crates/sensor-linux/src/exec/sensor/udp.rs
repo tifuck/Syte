@@ -17,8 +17,8 @@ use syte_common::{
 use syte_sensor_linux_ebpf::{
     connect::{AF_INET, AF_INET6},
     udp::{
-        ACCOUNTING, ACTIVE, BIND, OPEN, PEER_CONNECTED, PEER_MESSAGE, RECEIVE, RELEASE, SEND,
-        UdpRecord, counts,
+        ACCOUNTING, ACTIVE, BIND, DNS_LENGTHS, OPEN, PEER_CONNECTED, PEER_MESSAGE, RECEIVE,
+        RELEASE, SEND, UdpRecord, counts,
     },
 };
 
@@ -28,9 +28,8 @@ use crate::procfs::start_ns_from_boottime;
 /// Maximum ring records examined per process-reader pass, including rejects.
 pub const BATCH: usize = 32;
 
-/// Bound on the time from a program's clock reading to its record or loss
-/// count being visible here. The programs never sleep; this allows for a
-/// preempted or delayed one.
+/// Grace period for a preempted or delayed hook. Not a hard deadline:
+/// a record observed after this watermark invalidates previous proof.
 const IN_FLIGHT: u64 = 500_000_000;
 
 /// Program and target names, in order of the bits in [`Snapshot`].
@@ -242,6 +241,7 @@ pub(super) struct Counters {
     /// Boot times of [`Snapshot::drained`] and [`Snapshot::sampled`].
     drained: AtomicU64,
     sampled: AtomicU64,
+    late: AtomicU64,
     /// An accounting opt-out at runtime.
     totals_revoked: AtomicBool,
     lengths: AtomicBool,
@@ -279,6 +279,10 @@ pub struct Snapshot {
     pub hidden_sends: u64,
     pub forwarded: u64,
     pub rejected: u64,
+    /// Records discovered at or before a previously completed watermark.
+    /// Still offered normally; not queue losses.
+    pub late: u64,
+    /// Includes `late`: each increase invalidates earlier DNS caller proof.
     pub backlog_unknown: u64,
     /// The ring was empty after this boot time; everything read before is
     /// counted by outcome above and has already been offered to the sink.
@@ -288,9 +292,9 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// The boot time through which every operation the attached hooks saw was
-    /// offered to the sink or is in the loss counts of this snapshot. Not a
-    /// claim that there was none: compare those counts with an earlier one.
+    /// Provisional completion time. Before relying on it compare loss and
+    /// `backlog_unknown` counts with the earlier snapshot. A late record can
+    /// disprove an earlier watermark, even when its delivery succeeds.
     pub fn complete_through(&self) -> Option<u64> {
         self.drained?.min(self.sampled?).checked_sub(IN_FLIGHT)
     }
@@ -302,8 +306,13 @@ impl Counters {
     }
 
     fn policy(&self, sink: &Sink) -> u32 {
-        let measure = self.totals(sink) || self.lengths.load(Ordering::Acquire);
-        ACTIVE | if measure { ACCOUNTING } else { 0 }
+        if self.totals(sink) {
+            ACTIVE | ACCOUNTING
+        } else if self.lengths.load(Ordering::Acquire) {
+            ACTIVE | DNS_LENGTHS
+        } else {
+            ACTIVE
+        }
     }
 }
 
@@ -315,7 +324,7 @@ impl ExecCounters {
     }
 
     /// Stop byte totals for this run, also in the programs at the reader's
-    /// next pass unless [`Self::set_dns_lengths`] still needs them to measure.
+    /// next pass. DNS send lengths have a separate, narrower permission.
     pub fn disable_udp_accounting(&self) {
         self.udp.totals_revoked.store(true, Ordering::Release);
     }
@@ -335,6 +344,7 @@ impl ExecCounters {
         let stamp = |n: &AtomicU64| Some(n.load(Ordering::Acquire)).filter(|&t| t != 0);
         let (drained, sampled) = (stamp(&c.drained), stamp(&c.sampled));
         let [lost, unreadable, worker, excluded] = &c.kernel;
+        let late = get(&c.late);
         let revoked = c.revoked.load(Ordering::Acquire);
         Snapshot {
             revoked,
@@ -355,7 +365,8 @@ impl ExecCounters {
             hidden_sends: get(&c.hidden_sends),
             forwarded: get(&c.forwarded),
             rejected: get(&c.rejected),
-            backlog_unknown: get(&c.backlog_unknown),
+            late,
+            backlog_unknown: get(&c.backlog_unknown).saturating_add(late),
             drained,
             sampled,
         }
@@ -462,9 +473,15 @@ impl<'a> Reader<'a> {
 
     pub(super) fn drain(reader: &mut Option<Self>) -> bool {
         let Some(r) = reader else { return false };
-        // Retried until it works. The counts are dropped here meanwhile.
         let flags = r.counters.policy(r.sink);
-        if flags != r.flags && r.policy.set(0, &flags, 0).is_ok() {
+        if flags != r.flags {
+            // Never leave a broader measurement permission running while
+            // dropping its results only at the sink. Drop detaches all links.
+            if r.policy.set(0, &flags, 0).is_err() {
+                ExecCounters::add(&r.counters.backlog_unknown, 1);
+                *reader = None;
+                return false;
+            }
             r.flags = flags;
         }
         match drain(
@@ -513,6 +530,14 @@ fn drain(
             }
             return Some(false);
         };
+        let through = c
+            .drained
+            .load(Ordering::Acquire)
+            .min(c.sampled.load(Ordering::Acquire))
+            .saturating_sub(IN_FLIGHT);
+        if record.is_some_and(|r| r.at_ns <= through) {
+            ExecCounters::add(&c.late, 1);
+        }
         let expected = sink.accounting || c.had_lengths.load(Ordering::Acquire);
         let Some(mut facts) = record
             .filter(|r| expected || r.measured == 0)
@@ -919,7 +944,7 @@ mod tests {
         assert_eq!(sent(), [true; 3]);
         stats.set_dns_lengths(true);
         stats.disable_udp_accounting();
-        assert_eq!(c.policy(&sink), ACTIVE | ACCOUNTING);
+        assert_eq!(c.policy(&sink), ACTIVE | DNS_LENGTHS);
         assert_eq!(sent(), [true, false, false]);
         stats.set_dns_lengths(false);
         assert_eq!(c.policy(&sink), ACTIVE, "nothing left to measure");
@@ -931,7 +956,7 @@ mod tests {
         let stats = ExecCounters::default();
         assert_eq!(stats.udp.policy(&never), ACTIVE);
         stats.set_dns_lengths(true);
-        assert_eq!(stats.udp.policy(&never), ACTIVE | ACCOUNTING);
+        assert_eq!(stats.udp.policy(&never), ACTIVE | DNS_LENGTHS);
         let mut items = [dns, reply]
             .into_iter()
             .map(|r| UdpRecord::decode(&r.to_bytes()));
@@ -973,6 +998,26 @@ mod tests {
         assert_eq!(at(IN_FLIGHT + 9, IN_FLIGHT + 5), Some(5));
         assert_eq!(at(IN_FLIGHT + 2, IN_FLIGHT + 5), Some(2));
         assert_eq!(at(1, 2), None);
+    }
+
+    #[test]
+    fn late_records_invalidate_the_watermark_even_if_delivery_succeeds() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let sink = Sink::network(tx, true);
+        let stats = ExecCounters::default();
+        let r = transfer();
+        let stamp = r.at_ns + IN_FLIGHT;
+        stats.udp.drained.store(stamp + 10, Ordering::Release);
+        stats.udp.sampled.store(stamp, Ordering::Release);
+        assert_eq!(stats.udp().complete_through(), Some(r.at_ns));
+        let mut items = [r.at_ns + 1, r.at_ns, r.at_ns - 1]
+            .into_iter()
+            .map(|at_ns| Some(UdpRecord { at_ns, ..r }));
+        assert_eq!(drain(|| items.next(), &sink, &stats.udp), Some(false));
+        let snapshot = stats.udp();
+        assert_eq!(rx.try_iter().count(), 3);
+        assert_eq!((snapshot.late, snapshot.backlog_unknown), (2, 2));
+        assert_eq!((snapshot.malformed, snapshot.rejected), (0, 0));
     }
 
     #[test]
