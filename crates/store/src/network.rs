@@ -448,6 +448,7 @@ mod tests {
                 traffic: List::new(),
                 dns: List::new(),
                 context: None,
+                activity: None,
                 coverage: scope(),
                 gaps: NetworkGaps {
                     cursor_lost: history.cursor_lost,

@@ -148,6 +148,16 @@ a restart. Opt-ins do not prove a working sensor.
   the newest page every five seconds while in the foreground and stops
   for inspection, a view change, failed read or snapshot expiry. This
   does not retain or accumulate pages.
+- **Activity** lists informational patterns from the audit detector, which
+  needs `agent.network_detection`. Filter by kind, protocol, image ID,
+  PID@start or peer. **First seen** means the first outbound contact by this
+  process and namespace while the detector remembers it (since the agent
+  started, up to 30 minutes), not ever on this host. **Similar intervals**
+  also come from polling and keepalives. Neither is an alert, a score or a
+  threat verdict, and neither notifies nor is stored. A process with many
+  peers shows its newest few and how many more are not listed. An empty view
+  says whether detection is off, the agent does not report activity or
+  nothing was seen.
 - **History** shows recorded transitions, not the current connection set.
   **UDP Bound** is neither a listener nor inbound traffic. **Unknown peer**
   means that neither the message nor a connected socket gave an address.

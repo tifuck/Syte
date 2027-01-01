@@ -218,6 +218,8 @@ pub enum Signal {
     ListedDomain(ListEvidence),
     /// First observed outbound address in this process/namespace/transport window.
     FirstPeer,
+    /// This window holds no more addresses: later first contacts are unknown.
+    PeerLimit,
     /// First peer after an actual sensitive file open by this same process.
     AfterRead,
     /// Different listener service after a stable baseline.
@@ -267,12 +269,15 @@ pub enum Signal {
         /// Largest of the four earlier sums.
         peak: u64,
     },
-    /// Six outbound observations at similar intervals; polling is common.
+    /// Six or more outbound observations at similar intervals, repeated while
+    /// they continue; polling is common.
     Periodic {
         /// First observation in the run.
         start: MonoTime,
         /// Observed reference interval in nanoseconds.
         interval_ns: u64,
+        /// Observations in the run so far.
+        samples: u32,
     },
     /// Ten distinct, long, mixed labels under a common parent in a minute.
     DnsBurst {
@@ -281,8 +286,8 @@ pub enum Signal {
     },
 }
 
-/// A one-use finding. Pass to [`crate::alert::Alerter::network`] for audit
-/// delivery. Informational findings are for transient activity only.
+/// A one-use finding. Offer it to [`super::ActivityLog::push`] first, then
+/// pass what that leaves to [`crate::alert::Alerter::network`].
 #[derive(Debug)]
 pub struct NetworkFinding {
     scope: Weak<AtomicU64>,
@@ -315,6 +320,7 @@ impl NetworkFinding {
             Signal::ListedPeer(_) => "network:listed-peer",
             Signal::ListedDomain(_) => "network:listed-domain",
             Signal::FirstPeer => "network:first-peer",
+            Signal::PeerLimit => "network:peer-limit",
             Signal::AfterRead => "network:after-read",
             Signal::Listener { .. } => "network:listener-change",
             Signal::Inbound { .. } => "network:inbound-change",
@@ -328,11 +334,21 @@ impl NetworkFinding {
         }
     }
 
+    /// Activity for [`super::ActivityLog`] only. Every other finding can
+    /// become an alert, including informational ones.
+    pub fn transient(&self) -> bool {
+        matches!(
+            self.signal,
+            Signal::FirstPeer | Signal::PeerLimit | Signal::Periodic { .. }
+        )
+    }
+
     /// Novelty or regular timing alone must not raise an alert.
     pub fn severity(&self) -> Severity {
         match self.signal {
             Signal::ListedPeer(_) | Signal::ListedDomain(_) => Severity::Medium,
-            Signal::FirstPeer | Signal::Periodic { .. } | Signal::Bind { .. } => Severity::Info,
+            Signal::Bind { .. } => Severity::Info,
+            _ if self.transient() => Severity::Info,
             _ => Severity::Low,
         }
     }

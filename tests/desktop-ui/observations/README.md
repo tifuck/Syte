@@ -48,15 +48,16 @@ Use an offline browser with UTC and en-US. Open the file with
 then run `await window.checkNetwork()` on a fresh document at 1280×800,
 900×600 and 450×300. This supplement includes the older observation cases
 above. The new case checks interval rates, missing directions, zero bytes,
-exact large counts, unattributed counters, unknown UDP peers, binds, filters, earlier runs, opaque
-pagination, coverage, stale replies, DNS expiry, policy changes, disabled,
+exact large counts, unattributed counters, unknown UDP peers, binds, informational
+activity with its three empty states, filters, earlier runs, opaque pagination, coverage, stale replies, DNS expiry, policy changes, disabled,
 paused, refused and unsupported reads. The local address context is synthetic,
 not a data source. No bridge request contacts a real CLI or agent.
 
 For the separate interaction check, reload and tab to **Traffic & history**.
 Press Enter. Check the paired bars and exact interval counts. Start **Follow
 traffic**, wait for the next five-second foreground read, then stop. Tab from
-Applications to History. Press Enter, tab to a record and expand with Enter.
+Applications to Activity. Use the kind filter and **View process** with the
+keyboard. Tab to History. Press Enter, tab to a record and expand with Enter.
 The failed record must link only to `TEST-5` via its cited event. On Older
 records there must be no current process or alert link. Check focus returns
 to History. Open DNS and follow **View requester**. In Settings use **Check

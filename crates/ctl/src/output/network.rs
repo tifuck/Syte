@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
 use syte_common::{
-    BootId, Connection, NameText, NetPhase, NetworkPage, NetworkRecord, PeerSource, ProcessKey,
-    Protocol, SocketKey, Traffic,
+    BootId, Connection, Direction, NameText, NetPhase, NetworkPage, NetworkRecord, PeerSource,
+    ProcessKey, Protocol, SocketKey, Traffic,
 };
 
 use super::{reported, text};
@@ -241,6 +241,68 @@ fn traffic(out: &mut String, page: &NetworkPage, filter: &NetworkFilter) {
     }
 }
 
+fn activity(out: &mut String, page: &NetworkPage, filter: &NetworkFilter) {
+    if !page.coverage.detection {
+        out.push_str("Activity: not available, detection is off\n");
+        return;
+    }
+    let Some(rows) = &page.activity else {
+        out.push_str("Activity: unavailable, not reported by this agent\n");
+        return;
+    };
+    let rows = rows.items();
+    let selected: Vec<_> = rows
+        .iter()
+        .filter(|a| {
+            filter.actor(page.boot_id, Some(a.process))
+                && filter.protocol.as_ref().is_none_or(|p| p == &a.protocol)
+                && filter.direction != Some(Direction::Inbound)
+        })
+        .collect();
+    let _ = writeln!(
+        out,
+        "Activity: {}/{} informational, not alerts or verdicts (outbound; in memory up to 30 min, this run only)\n\
+         first_peer: first contact by this process and namespace in that memory, not ever on this host.\n\
+         periodic: similar intervals, as polling and keepalives also produce.",
+        selected.len(),
+        rows.len()
+    );
+    if rows.is_empty() {
+        out.push_str("  none seen; check coverage and gaps\n");
+    }
+    for a in selected {
+        let source = match a.protocol {
+            Protocol::Udp => format!(" peer_source={}", reported(a.peer_source)),
+            _ => String::new(),
+        };
+        let _ = write!(
+            out,
+            "  {} {} at_ns={} {} peer={}{source} netns={}\n    process={} exe_id={}",
+            a.wall,
+            a.kind,
+            a.at.as_nanos(),
+            a.protocol,
+            a.peer,
+            a.netns,
+            actor(page.boot_id, Some(a.process)),
+            reported(a.executable),
+        );
+        if let (Some(start), Some(interval), Some(samples)) = (a.started, a.interval_ns, a.samples)
+        {
+            let _ = write!(
+                out,
+                " started_ns={} interval_ns={interval} samples={samples}",
+                start.as_nanos()
+            );
+        }
+        if a.omitted > 0 || a.incomplete {
+            let least = if a.incomplete { ">=" } else { "" };
+            let _ = write!(out, " omitted_for_process={least}{}", a.omitted);
+        }
+        out.push('\n');
+    }
+}
+
 fn dns(out: &mut String, page: &NetworkPage, filter: &NetworkFilter) {
     if filter.protocol.is_some() || filter.direction.is_some() {
         out.push_str("DNS omitted: no protocol or direction field to filter\n");
@@ -346,7 +408,7 @@ pub fn network(page: &NetworkPage, filter: &NetworkFilter) -> String {
     }
     let _ = writeln!(
         out,
-        "Gaps: tracking={} ring={} invalid={} queue={} history={} traffic={} dns={} store={} cursor_lost={}",
+        "Gaps: tracking={} ring={} invalid={} queue={} history={} traffic={} dns={} store={} activity={} cursor_lost={}",
         reported(g.tracking),
         reported(g.ring),
         reported(g.invalid),
@@ -355,6 +417,7 @@ pub fn network(page: &NetworkPage, filter: &NetworkFilter) -> String {
         reported(g.traffic),
         reported(g.dns),
         reported(g.store),
+        reported(g.activity),
         g.cursor_lost
     );
     if g.cursor_lost {
@@ -383,6 +446,7 @@ pub fn network(page: &NetworkPage, filter: &NetworkFilter) -> String {
     if c.accounting {
         traffic(&mut out, page, filter);
     }
+    activity(&mut out, page, filter);
     if c.dns {
         dns(&mut out, page, filter);
     }

@@ -43,7 +43,7 @@ const networkEvidence = (() => {
       box.append(el('p', check.state === 'live' || check.state === 'off' ? '' : 'shell-warning',
         `${check.name}: ${check.state.replaceAll('_', ' ')} (${check.reason.replaceAll('_', ' ')}) · Last successful check: ${age === undefined ? 'unknown' : `${age} s ago`}`));
     }
-    const losses = ['tracking', 'ring', 'invalid', 'queue', 'history', 'traffic', 'dns', 'store'];
+    const losses = ['tracking', 'ring', 'invalid', 'queue', 'history', 'traffic', 'dns', 'store', 'activity'];
     box.append(el('p', 'muted', 'Losses in this scope: ' + losses.map(k => `${k} ${gaps[k] ?? 'unknown'}`).join(' · ')));
     return box;
   }
@@ -94,6 +94,19 @@ const networkEvidence = (() => {
       el('p', '', `Requester ${d.requester ? key(d.requester) : 'unknown'} · ${elapsed(BigInt(page.at) - BigInt(d.at))} before snapshot`));
     if (d.answer) box.append(el('p', 'mono', `${d.answer} · TTL ${d.ttl_s} s · Link expires ${d.expires} ns after boot`));
     if (d.requester) box.append(link('View requester', 'processes', { ...d.requester, boot_id: page.boot_id }));
+    return box;
+  }
+
+  // Informational only: no severity, alert or incident link.
+  function activityRow(a, more, { key, elapsed, page, link }) {
+    const box = el('article', 'net-name');
+    const periodic = a.kind === 'periodic';
+    box.append(el('strong', 'mono', `${periodic ? 'Similar intervals' : 'First seen'} · ${a.protocol.toUpperCase()} ${a.peer}${origin({ protocol: a.protocol, direction: 'outbound', remote: a.peer }, a.peer_source)}`),
+      el('p', '', `Process ${key(a.process)} · Image ${a.executable ?? 'unknown'} · Namespace ${a.netns}`),
+      el('p', '', `${stamp(a.wall)} · ${elapsed(BigInt(page.at) - BigInt(a.at))} before snapshot` + (periodic ?
+        ` · About every ${elapsed(BigInt(a.interval_ns))} · ${a.samples} operations in ${elapsed(BigInt(a.at) - BigInt(a.started))}` : '')));
+    if (more) box.append(el('p', 'muted', more));
+    box.append(link('View process', 'processes', { ...a.process, boot_id: page.boot_id }));
     return box;
   }
 
@@ -179,7 +192,7 @@ const networkEvidence = (() => {
     root.append(panel);
     let page, started, tick, timer, expiry, onOlder = false, following = false, busy = false, stopped = false;
     let tab = 'Applications';
-    const tabs = ['Applications', 'History', 'DNS'].map(name => button(name, () => {
+    const tabs = ['Applications', 'Activity', 'History', 'DNS'].map(name => button(name, () => {
       tab = name;
       following = false;
       draw();
@@ -195,6 +208,7 @@ const networkEvidence = (() => {
     }
     const protocol = select('Protocol', [['', 'All protocols'], ['tcp', 'TCP'], ['udp', 'UDP']]);
     const direction = select('Direction', [['', 'All directions'], ['inbound', 'Inbound'], ['outbound', 'Outbound'], ['none', 'Not reported']]);
+    const kind = select('Activity kind', [['', 'All activity'], ['first_peer', 'First seen'], ['periodic', 'Similar intervals']]);
     const span = select('Traffic window', [['0', 'All intervals'], ['10', 'Last 10 seconds'], ['60', 'Last minute'], ['300', 'Last 5 minutes']]);
     const search = el('input');
     search.type = 'search';
@@ -270,28 +284,31 @@ const networkEvidence = (() => {
       const at = BigInt(page.at), wall = BigInt(page.wall);
       page.dns = page.dns.filter(d => keep(BigInt(d.at) + 300n * second - at) && (!d.expires || keep(BigInt(d.expires) - at)));
       if (page.context) page.context = page.context.filter(m => keep(BigInt(m.expires) - wall));
+      if (page.activity) page.activity = page.activity.filter(a => keep(BigInt(a.at) + 1800n * second - at));
       const c = page.coverage;
       if (c.history_ms && page.records.some(r => !keep(BigInt(r.fact.wall) + BigInt(c.history_ms) * 1000000n - wall))) {
         return stop('History expired', 'Refresh to read retained records.');
       }
       expiry = setTimeout(draw, Math.max(1, Number(next / 1000000n)));
       updateFollow();
-      const app = tab === 'Applications', dns = tab === 'DNS';
+      const app = tab === 'Applications', dns = tab === 'DNS', activity = tab === 'Activity';
       for (const t of tabs) t.setAttribute('aria-pressed', String(t.textContent === tab));
-      protocol.hidden = direction.hidden = dns;
+      protocol.hidden = dns;
+      direction.hidden = dns || activity;
+      kind.hidden = !activity;
       span.hidden = !app;
       older.hidden = tab !== 'History' || !page.next_before;
       search.placeholder = dns ? 'Requester PID or resolver' : 'Image ID, PID or peer';
       const query = search.value.trim().toLowerCase();
       function match(c, process, image) {
-        if (!dns && ((protocol.value && protocol.value !== c.protocol) || (direction.value && direction.value !== (c.direction ?? 'none')))) return false;
+        if (!dns && ((protocol.value && protocol.value !== c.protocol) || (!activity && direction.value && direction.value !== (c.direction ?? 'none')))) return false;
         const id = process && helpers.key(process);
         if (/^\d+@\d+$/.test(query)) return id === query;
         return [id, image, c.remote, c.local].join(' ').includes(query);
       }
       const view = { ...helpers, page, ctx, link };
       const body = [];
-      let note;
+      let note, none = 'No matching evidence in this window. Check filters and coverage.';
       if (app) {
         const groups = new Map();
         const since = span.value === '0' ? 0n : at - BigInt(span.value) * second;
@@ -309,6 +326,21 @@ const networkEvidence = (() => {
         for (const d of page.dns) if (match(d, d.requester)) body.push(dnsRow(d, view));
         note = c.dns ? 'Transient questions and matched answers, not visits. A resolver may represent many clients. Encrypted DNS names are not visible.' :
           'DNS off. Requires separate UDP and DNS opt-ins.';
+      } else if (activity) {
+        const counted = new Set();
+        for (const a of page.activity ?? []) {
+          if ((kind.value && kind.value !== a.kind) || !match({ protocol: a.protocol, remote: a.peer }, a.process, a.executable)) continue;
+          const group = `${helpers.key(a.process)}/${a.kind}`;
+          const omitted = a.omitted && a.omitted !== '0';
+          body.push(activityRow(a, !counted.has(group) && (omitted || a.incomplete) &&
+            `${a.incomplete ? 'At least ' : ''}${a.omitted ?? '0'} more of this kind for this process not listed`, view));
+          counted.add(group);
+        }
+        note = 'Informational patterns, not alerts or threat verdicts. First seen means first by this process, in this namespace, while the detector remembers it: ' +
+          'since the agent started, up to 30 minutes. Not the first contact ever on this host. Polling and keepalives also produce similar intervals.';
+        none = !c.detection ? 'Audit detection off. An administrator can enable agent.network_detection.' :
+          !page.activity ? 'Activity unavailable. This agent does not report it.' :
+          page.activity.length ? 'No matching activity. Check filters.' : 'Nothing seen yet in the detector memory. Check coverage and gaps.';
       } else {
         for (const row of page.records) if (match(row.fact.connection, row.fact.process, row.executable)) body.push(history(row, view));
         note = `${onOlder ? 'Older page' : 'Newest page'} by admission. Attempts do not establish success. An originator is not a current owner. A UDP bind is neither a listener nor inbound traffic. Missing outcomes are unknown.`;
@@ -317,9 +349,9 @@ const networkEvidence = (() => {
       results.replaceChildren(el('p', 'muted', note), ...body);
       if (focused) tabs.find(t => t.textContent === tab).focus();
       if (!body.length && !(app && !c.accounting) && !(dns && !c.dns)) {
-        results.append(el('p', '', 'No matching evidence in this window. Check filters and coverage.'));
+        results.append(el('p', '', none));
       }
-      if (!app && !dns && !page.next_before) results.append(el('small', '', 'No older continuation reported.'));
+      if (tab === 'History' && !page.next_before) results.append(el('small', '', 'No older continuation reported.'));
       state.textContent = `${stamp(page.wall)} · ${retention(c)} · ${app ? 'Traffic groups' : tab}: ${body.length} shown${following ? ' · Following every 5 s' : ''}`;
     }
 
@@ -357,7 +389,7 @@ const networkEvidence = (() => {
         controls.hidden = filters.hidden = results.hidden = false;
         busy = false;
         draw();
-        if (olderPage) tabs[1].focus();
+        if (olderPage) tabs.find(t => t.textContent === tab).focus();
       } catch (error) {
         if (!fresh()) return;
         // Older agents can report unknown_request through the CLI's generic refusal exit.

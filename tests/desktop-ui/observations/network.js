@@ -40,6 +40,14 @@ document.addEventListener('DOMContentLoaded', () => {
       checks: [{ name: 'network_monitor', state: 'degraded', reason: 'queue_loss', last_success_age_s: 9, required: false }] },
     gaps: { cursor_lost: false, queue: '9007199254740998', ring: '0' }
   };
+  const first = { kind: 'first_peer', at: at(3), wall, process, executable, netns: socket.netns, protocol: 'udp', peer: '192.0.2.2:53', peer_source: 'connected_socket', omitted: '24', incomplete: true };
+  const periodic = { kind: 'periodic', at: at(2), wall, process: { pid: 77, start_ns: '12' }, netns: socket.netns, protocol: 'tcp', peer: '[2001:db8::7]:443',
+    started: at(122), interval_ns: '20000000000', samples: 7 };
+  const detected = p => {
+    p.coverage.detection = true;
+    p.activity = JSON.parse(JSON.stringify([periodic, first, { ...first, at: at(4), peer: '192.0.2.3:53', peer_source: undefined }]));
+    p.gaps.activity = '0';
+  };
   const older = { ...page, records: [{ boot_id: earlier, seq: '99', executable, fact, event: { boot_id: earlier, event_id: '99' } }] };
   delete older.next_before;
   const bridge = window.webkit.messageHandlers.agent;
@@ -158,6 +166,17 @@ document.addEventListener('DOMContentLoaded', () => {
       const rejected = await Agent.network({}, { boot_id }).then(() => false, e => e.title === 'Invalid response');
       assert(rejected, `Accepted malformed network reply: ${mutation}`);
     }
+    for (const mutation of [
+      p => { p.coverage.detection = false; }, p => { p.activity[0].kind = 'threat'; }, p => { p.activity[0].at = at(-1); }, p => { p.activity[0].at = at(1900); },
+      p => { p.activity.reverse(); }, p => { p.activity[0].samples = undefined; }, p => { p.activity[1].samples = 3; }, p => { p.activity[0].started = p.activity[0].at; },
+      p => { p.activity[0].peer = '0.0.0.0:443'; }, p => { p.activity[0].peer_source = 'message'; }, p => { p.activity[1].omitted = '23'; }, p => { p.activity[1].omitted = 24; },
+      p => { p.activity[0].name = 'example.com'; }, p => { p.activity = Array(65).fill(first); }, p => { p.activity = { items: [], truncated: true }; }
+    ]) {
+      change = p => { detected(p); mutation(p); p.activity = JSON.parse(JSON.stringify(p.activity)); };
+      assert(await Agent.network({}, { boot_id }).then(() => false, e => e.title === 'Invalid response'), `Accepted malformed activity: ${mutation}`);
+    }
+    change = detected;
+    assert((await Agent.network({}, { boot_id })).activity.length === 3, 'Refused valid activity');
     change = null;
     const before = requests;
     for (const bad of [{ limit: 0 }, { limit: 65 }, { before: '01' }, { before: '1' }, { json: true }]) {
@@ -203,6 +222,51 @@ document.addEventListener('DOMContentLoaded', () => {
       Desktop.go('network', 'evidence');
       await ready();
     }
+    click('Activity');
+    assert(has('Audit detection off.') && !has('Nothing seen') && !has('Activity unavailable') && find('Follow traffic').hidden &&
+      q('select[aria-label="Direction"]').hidden, 'Detection off is not distinct');
+    for (const [message, mutate] of [
+      ['Activity unavailable. This agent does not report it.', p => { p.coverage.detection = true; }],
+      ['Nothing seen yet in the detector memory.', p => { detected(p); p.activity = []; }]
+    ]) {
+      change = mutate;
+      click('Newest');
+      await ready();
+      assert(has(message) && !has('Audit detection off.') && !q('.net-name'), `Unclear empty activity: ${message}`);
+    }
+    change = detected;
+    click('Newest');
+    await ready();
+    checkWidth();
+    const rows = () => [...document.querySelectorAll('.net-name')].map(n => n.textContent);
+    assert(rows().length === 3 && rows()[0].includes('Similar intervals · TCP [2001:db8::7]:443') && rows()[0].includes('About every 20 s · 7 operations in 2m 0s') &&
+      rows()[1].includes('First seen · UDP 192.0.2.2:53 (from connected socket)') && rows()[1].includes('At least 24 more of this kind for this process not listed') &&
+      rows()[2].includes('(source not reported)') && !rows()[2].includes('not listed'), 'Wrong activity, interval, source or omitted count');
+    assert(has('not alerts or threat verdicts') && has('Not the first contact ever on this host') && has('Polling and keepalives') && has('activity 0') &&
+      !has('Open alert') && !has('example.com') && !has('severity'), 'Missing activity limits or unrelated claims');
+    for (const s of ['Protocol', 'Activity kind']) {
+      const control = q(`select[aria-label="${s}"]`);
+      control.focus();
+      assert(document.activeElement === control, `${s} cannot be focused`);
+    }
+    changeValue('Activity kind', 'periodic');
+    assert(rows().length === 1 && rows()[0].includes('77@12'), 'Activity kind filter');
+    changeValue('Protocol', 'udp');
+    assert(!rows().length && has('No matching activity. Check filters.'), 'Filtered activity looks like no activity');
+    changeValue('Activity kind', '');
+    changeValue('Protocol', '');
+    const filter = q('.net-evidence input');
+    filter.value = '501@9007199254740993';
+    filter.dispatchEvent(new Event('input'));
+    assert(rows().length === 2, 'Activity process filter');
+    filter.value = '';
+    filter.dispatchEvent(new Event('input'));
+    const action = q('.net-name button');
+    action.focus();
+    assert(document.activeElement === action && action.textContent === 'View process', 'Activity link is not keyboard reachable');
+    change = p => { detected(p); p.coverage.paused = true; };
+    assert(await Agent.network({}, { boot_id }).then(() => false, e => e.title === 'Invalid response'), 'Activity exposed while paused');
+    click('Applications');
     change = p => {
       p.records = [
         { boot_id, seq: '55', executable, fact: { ...operation, phase: 'udp_receive', peer_source: 'connected_socket', connection: { ...udp, direction: 'inbound' }, traffic: { source: 'syscall', received: '64' } } },
