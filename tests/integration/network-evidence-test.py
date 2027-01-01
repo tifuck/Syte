@@ -73,6 +73,25 @@ class EvidenceChecks(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'exposed'):
                 net.decode_reply(reply(dict(data, extra=value)), False)
 
+    def test_disabled_worker_is_not_an_empty_page_or_unknown_request(self):
+        net.decode_reply(reply(dict(code='unavailable'), 'error'), False, disabled=True)
+        for line in (reply(page(net.OFF)), reply(dict(code='unknown_request'), 'error')):
+            with self.assertRaisesRegex(RuntimeError, 'disabled network worker'):
+                net.decode_reply(line, False, disabled=True)
+
+    def test_refusal_join_uses_socket_and_start_not_a_guessed_local_port(self):
+        conn = dict(protocol='tcp', direction='outbound', remote=PEER)
+        attempt = record(1, connection=conn, started='70')
+        failed = record(2, 'failed', connection=conn, actor='originator', started='70', at='73')
+        args = PEER, LOCAL, CHILD, '42', 68, 74
+        data = page(net.TCP, failed, attempt)
+        self.assertEqual(net.refusal(data, *args), (attempt['fact'], failed['fact']))
+        failed['fact']['socket'] = dict(SOCK, lifetime='91')
+        self.assertIsNone(net.refusal(data, *args))
+        failed['fact'].update(socket=SOCK, connection=dict(conn, local=PEER))
+        with self.assertRaisesRegex(RuntimeError, 'refused socket'):
+            net.refusal(data, *args)
+
     def test_scope_pause_and_generation(self):
         validate(page(net.OFF), net.OFF)
         with self.assertRaisesRegex(RuntimeError, 'while disabled'):
@@ -144,6 +163,23 @@ class EvidenceChecks(unittest.TestCase):
             net.check_transfer(*args)
         with self.assertRaisesRegex(RuntimeError, 'zero packets'):
             net.check_traffic(dict(source='syscall', sent='5', sent_packets='0'))
+
+    def test_socket_transfer_deltas_cover_establishment_to_close(self):
+        def totals(sent, received):
+            return dict(source='socket_counter', sent=str(sent), received=str(received))
+
+        data = page(net.ACCOUNT,
+                    record(3, 'closed', actor='originator', at='90', traffic=totals(7, 8)),
+                    record(2, 'transfer', actor='originator', at='80', traffic=totals(7, 0)),
+                    record(1, 'established', actor='originator', at='70', traffic=totals(0, 0)))
+        conn = data['records'][0]['fact']['connection']
+        data['traffic'] = [dict(socket=SOCK, connection=conn, start='80', end='90', traffic=totals(0, 8)),
+                           dict(socket=SOCK, connection=conn, start='70', end='80', traffic=totals(7, 0))]
+        args = (data, LOCAL, PEER, SOCK, PARENT, CHILD, 7, 8)
+        net.check_transfer(*args)
+        data['traffic'][0]['traffic'] = totals(7, 8)
+        with self.assertRaisesRegex(RuntimeError, 'wrong TCP socket delta'):
+            net.check_transfer(*args)
 
     def test_bucket_actor_and_exact_bytes(self):
         data = page(net.UDP, record(1, 'udp_send', traffic=dict(source='syscall', sent='90')))
