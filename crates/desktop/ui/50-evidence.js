@@ -554,7 +554,7 @@ const networkEvidence = (() => {
       refine.textContent = active ? `Filters (${active})` : 'Filters';
       paging.hidden = tab !== 'History' || !page.next_before;
       seek.hidden = !search.value.trim() && !protocol.value && !direction.value;
-      search.placeholder = dns ? 'Requester PID or resolver' : 'Search apps or addresses';
+      search.placeholder = dns ? 'Requester PID or resolver' : 'App or address';
       search.setAttribute('aria-label', dns ? 'Filter by requester PID or resolver' : 'Filter by application name, image ID, PID, PID@start or peer');
       const view = { ...helpers, page, ctx, link, inspect, imageName, usable, verify, fail };
       const body = [], charts = [];

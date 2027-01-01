@@ -21,9 +21,10 @@
 .rules-columns { display: flex; gap: var(--gap); flex: 1; min-height: 0; }
 .rules-browser { display: flex; flex-direction: column; flex: 1; overflow: hidden; }
 .rules-filters { display: flex; align-items: center; gap: 10px; }
-.rules-filters label { display: flex; position: relative; align-items: center; min-width: 0; flex: 1; }
+.rules-filters label { max-width: var(--search-width); display: flex; position: relative; align-items: center; min-width: 0; flex: 1; }
 .rules-filters label .icon { position: absolute; left: 12px; color: var(--muted); pointer-events: none; }
 .rules-filters input { width: 100%; padding-left: 38px; }
+.rules-refine { margin-left: auto; }
 #overlay .rules-options { display: grid; gap: 10px; }
 .rules-list > p { margin: 18px; }
 .rules-list > button:not(.rules-row) { height: auto; width: auto; min-height: var(--control); margin: 0 18px 18px; }
@@ -32,10 +33,10 @@
   justify-content: space-between;
   align-items: center;
   gap: 14px;
-  padding: 0 20px;
+  padding: 0 var(--row-inset);
   text-align: left;
   border: none;
-  border-radius: 0;
+  border-radius: 8px;
 }
 .rules-row > span:first-child { min-width: 0; }
 .rules-row strong { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -67,7 +68,6 @@
 .rules-policy { padding: 14px 16px; background: var(--tint); border-radius: 10px; }
 .rules-policy strong { color: var(--accent); }
 @media (max-width: 960px) {
-  .rules-row { padding-inline: 14px; }
   .rules-inspector { padding-inline: 16px; }
 }
 @media (max-width: 859px), (max-height: 499px) {

@@ -30,7 +30,7 @@
     scope: 'The same file can appear under several processes. This is not a disk inventory or a history of file changes.',
     note: 'Mode bits describe owner, group and others, not effective access. File owner and group IDs are not reported.',
     empty: 'No program files were reported for the sampled processes. Refresh to check another sample.',
-    placeholder: 'Search files, folders or services',
+    placeholder: 'File or folder',
     search: 'Path, file ID, mode, PID or service',
     orders: {
       Name: (a, b) => a.name.localeCompare(b.name),

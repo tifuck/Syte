@@ -238,6 +238,7 @@
           if (active?.offsetWidth) active.focus();
           else document.querySelector('.alert-back')?.focus();
         }, 'alert-row');
+        if (row.state === 'acknowledged') item.classList.add('alert-reviewed');
         const when = iso(row.lastSeen);
         const date = when.slice(0, 10);
         const time = el('time');

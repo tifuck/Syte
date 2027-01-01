@@ -27,7 +27,7 @@
   gap: 10px;
 }
 .processes-route .proc-tools { grid-column: 1 / -1; position: relative; min-width: 0; }
-.processes-route .proc-tools label { position: relative; flex: 1; min-width: 0; }
+.processes-route .proc-tools label { position: relative; flex: 1; max-width: var(--search-width); min-width: 0; }
 .processes-route .proc-tools label svg { position: absolute; left: 12px; top: calc(50% - 7px); color: var(--muted); pointer-events: none; }
 .processes-route .proc-tools input { width: 100%; padding-left: 35px; }
 .processes-route .proc-modes { gap: 3px; white-space: nowrap; }
@@ -40,7 +40,7 @@
 }
 .processes-route .proc-tools button[aria-pressed=false]:not(:hover) { color: var(--muted); background: transparent; }
 .processes-route .proc-modes { padding-inline-start: 10px; border-left: 1px solid var(--line); }
-.processes-route .proc-toggle { display: block; white-space: nowrap; }
+.processes-route .proc-toggle { margin-left: auto; white-space: nowrap; }
 .processes-route .proc-toggle[aria-expanded=false] + .proc-options { display: none; }
 .processes-route .proc-options {
   position: absolute;
@@ -87,11 +87,12 @@
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 16px;
   align-items: center;
-  padding: 0 20px;
+  padding: 0 var(--row-inset);
   border: none;
-  border-radius: 0;
+  border-radius: 8px;
   text-align: left;
 }
+.processes-route:not(.proc-inspecting) .proc-row[aria-pressed=true]:not(:hover) { background: transparent; color: var(--text); }
 .processes-route .proc-name strong, .processes-route .proc-name small,
 .processes-route .proc-hive h3 span:first-child, .processes-route .proc-map-info strong {
   display: block;
@@ -105,12 +106,10 @@
   font-size: 13px;
   font-weight: 550;
   color: var(--tone);
-  background: color-mix(in srgb, var(--tone) 10%, transparent);
-  padding: 4px 10px;
-  border-radius: 20px;
+  white-space: nowrap;
 }
 @container (max-width: 540px) {
-  .processes-route .proc-row { grid-template-columns: minmax(0, 1fr) auto; gap: 8px; padding-inline: 14px; }
+  .processes-route .proc-row { gap: 8px; padding-inline: 12px; }
 }
 
 .processes-route .proc-hive {

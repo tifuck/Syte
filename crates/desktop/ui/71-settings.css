@@ -1,18 +1,19 @@
 .settings-view {
-  padding: clamp(16px, 6vh, 72px) var(--gutter);
+  padding: clamp(28px, 8vh, 88px) var(--gutter);
   max-width: 780px;
   margin: auto;
 }
 .settings-view section { padding: 20px; }
 .settings-view section > * + * { margin-top: 14px; }
-.settings-group { border-bottom: 1px solid var(--line); }
+.settings-group { border-bottom: 1px solid var(--line2); }
 .settings-group > summary { min-height: 72px; gap: 16px; }
 .settings-group > summary::before { order: 1; }
 .settings-group > summary small { margin-left: auto; text-align: right; }
 .settings-group > :not(summary) { margin-bottom: 16px; }
 .settings-group > details { margin-bottom: 0; }
-.settings-view h3 { display: flex; align-items: center; gap: 10px; }
-.settings-view h3 .icon { color: var(--accent); }
+.settings-view h3 { display: flex; align-items: center; gap: 14px; font-size: 15px; font-weight: 550; }
+.settings-view h3 .icon { color: var(--muted); }
+.settings-group[open] > summary h3 { color: var(--accent); }
 .settings-view p.muted, .settings-view .mono { font-size: 13px; }
 .settings-view .shell-details > :not(summary) { margin-bottom: 14px; }
 .settings-view .shell-details > :empty { margin-bottom: 0; }

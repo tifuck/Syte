@@ -1,4 +1,4 @@
-.net-evidence { align-content: start; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; }
+.net-evidence { max-width: var(--content-width); margin-inline: auto; align-content: start; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; }
 .net-evidence > :not(.net-tabs, .net-report), .net-evidence .net-report:has(details[open], button) { grid-column: 1 / -1; }
 .net-evidence .net-line, .net-evidence .net-app header {
   display: flex;

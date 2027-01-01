@@ -9,17 +9,19 @@
   min-height: 0;
 }
 .paged-route {
+  --search-width: clamp(320px, 33vw, 440px);
+  --row-inset: 16px;
   flex: 1;
   min-width: 0;
   min-height: 0;
   padding: clamp(10px, 3vh, 32px) var(--gutter);
   width: 100%;
-  max-width: 1160px;
+  max-width: var(--content-width);
   margin-inline: auto;
 }
 .paged-route .panel:has(> .page-list) { background: transparent; border: none; border-radius: 0; }
 .page-list {
-  --page-row: 70px;
+  --page-row: 66px;
   flex: 1 1 0;
   min-height: 0;
   padding: 0;
@@ -27,6 +29,7 @@
   overscroll-behavior: contain;
 }
 .page-list > button {
+  position: relative;
   width: 100%;
   height: var(--page-row);
   min-height: 0;
@@ -34,6 +37,14 @@
   flex: none;
 }
 .page-list > button:where(:not([aria-pressed="true"])) { background: transparent; }
+.page-list > button:not([hidden]) + button::before {
+  content: '';
+  position: absolute;
+  inset: 0 var(--row-inset) auto;
+  height: 1px;
+  background: var(--line2);
+}
+.page-list > button strong { font-weight: 500; }
 .page-list > button:hover:not(:disabled) { background-color: var(--raise); }
 @media (max-height: 700px) { .page-list { --page-row: 56px; } }
 .page-list > button:focus-visible { outline-offset: -3px; }
@@ -43,7 +54,7 @@
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
-  padding: 7px 16px;
+  padding: 8px var(--row-inset);
   min-height: 48px;
   border-top: 1px solid var(--line);
   color: var(--muted);
@@ -56,7 +67,7 @@
 .page-footer button { color: var(--text); background: transparent; border-color: transparent; }
 .page-footer button:disabled { opacity: .5; cursor: default; }
 .page-footer button:first-of-type svg { transform: rotate(180deg); }
-.page-footer input { width: 5.5ch; padding: 0 4px; text-align: center; color: var(--text); background: var(--bg); }
+.page-footer input { width: 5.5ch; padding: 0 4px; text-align: center; color: var(--text); background: var(--panel); border-color: var(--line); }
 .page-footer input:disabled { color: var(--muted); border-color: transparent; background: transparent; }
 @container (max-width: 290px) {
   .page-footer .page-range { font-size: 12px; }
@@ -65,6 +76,7 @@
 @container (max-width: 232px) {
   .page-footer .page-range { position: absolute; clip-path: inset(50%); width: 1px; overflow: hidden; }
 }
+@media (max-width: 760px) { .paged-route { --row-inset: 12px; } }
 @media (max-height: 499px) {
   .page-footer { padding-block: 1px; min-height: 40px; }
   .paged-route { padding-block: 4px; }

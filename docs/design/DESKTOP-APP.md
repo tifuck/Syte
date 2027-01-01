@@ -37,19 +37,19 @@ and selected controls. Reserve red, amber and mint for status.
 
 | Token | Value | Use |
 | --- | --- | --- |
-| `bg` | `#10131B` | window background |
-| `side` | `#0C0F16` | sidebar |
-| `panel` | `#181C27` | surfaces |
-| `raise` | `#222837` | hover, current route, chips |
-| `picked` | `#313954` | selected records |
-| `line` | `#2E3545` | surface borders |
-| `line2` | `#252C3B` | dividers |
-| `edge` | `#40495C` | fields and dialogs |
-| `text` | `#F3F5FC` | primary text and actions |
-| `muted` | `#AAB4C9` | secondary text |
+| `bg` | `#111318` | window background |
+| `side` | `#0D0F14` | sidebar |
+| `panel` | `#191C23` | surfaces |
+| `raise` | `#222630` | hover surfaces |
+| `picked` | `#282E42` | selected records |
+| `line` | `#2D323E` | surface borders |
+| `line2` | `#242833` | dividers |
+| `edge` | `#383F4D` | fields and dialogs |
+| `text` | `#F0F2F8` | primary text and actions |
+| `muted` | `#A7AFC1` | secondary text |
 | `dim` | `#77849E` | decoration only |
-| `accent` | `#B2BAFF` | links, active controls and focus |
-| `tint` | `#272E4C` | selected navigation and filters |
+| `accent` | `#B9C1FF` | links, active controls and focus |
+| `tint` | `#252B42` | selected navigation and filters |
 | `hi` | `#FF979B` | high severity, attention |
 | `mid` | `#F4C080` | medium severity, warnings |
 | `ok` | `#75DBBB` | connected, not a protection guarantee |
@@ -59,23 +59,24 @@ background. A light theme can be added later from the same token names.
 
 ## Type and spacing
 
-- Geist for text; Geist Mono for paths, hashes, addresses, process IDs and
-  command lines. Both SIL Open Font License 1.1. Use local fonts only,
+- Geist or Inter for text; Geist Mono for paths, hashes, addresses, process IDs and
+  command lines. All three use SIL Open Font License 1.1. Use local fonts only,
   with system sans-serif and monospace fallbacks. No Google Fonts requests.
 - Sizes: 14 px body, 13 px secondary, 16 px section headings, 22 px route
-  title, 25 to 36 px Overview heading. Use tabular figures for numbers.
-- Match field, select and button heights (38 px, 44 px for coarse pointers).
+  title, 22 to 32 px Overview heading. Use tabular figures for numbers.
+- Match field, select and button heights (38 px, 34 px in short
+  windows and 44 px for coarse pointers).
   Keep native select behavior but draw the same box and chevron across engines.
-- Spacing: 12 to 32 px gutters, 12 to 18 px between panels, 14 px panel
+- Spacing: 12 to 32 px gutters, 12 to 18 px between panels, 12 px panel
   radius, 9 px control radius. Select with neutral fill, not an edge stripe.
 - Use short transitions for navigation, disclosures and dialogs; no transition
   delays input. Respect `prefers-reduced-motion` including while refreshing.
 
 ## Layout
 
-**Sidebar and workspace.** Keep the device status, Monitor (Overview, Alerts, Processes,
-Network, Files), Respond (Quarantine, Allowlist, Response log), Configure
-(Rules, Settings) and response mode together. Mode explanations are not
+**Sidebar and workspace.** Group Monitor (Overview, Alerts, Processes,
+Network, Files), Respond (Quarantine, Allowlist, Response log) and Configure
+(Rules, Settings) above device and response status. Mode explanations are not
 switches (ADR-0006). The 216 px sidebar becomes 188 px below 1060 px, and a
 drawer at 760 px or less or below 500 px tall. The toolbar holds the title,
 command search (Ctrl K), applicable alert range, refresh and notifications.

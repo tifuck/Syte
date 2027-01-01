@@ -4,7 +4,7 @@
 
   function panel(title, symbol, preview) {
     const heading = el('h3', '', title);
-    heading.prepend(icon(symbol));
+    heading.prepend(icon(symbol, 18));
     if (preview === undefined) {
       const notice = el('section', 'panel');
       notice.append(heading);

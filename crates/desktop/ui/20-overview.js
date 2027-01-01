@@ -194,7 +194,7 @@ const agentCoverage = (() => {
 
 (() => {
   'use strict';
-  const { el, button, text, items, uptime, go, refresh } = window.Desktop;
+  const { el, button, icon, text, items, uptime, go, refresh } = window.Desktop;
   const isOpen = a => a.state === 'open' || a.state === 'reopened';
   const focusAlert = a => go('alerts', a.id);
   const clock = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
@@ -220,9 +220,10 @@ const agentCoverage = (() => {
 
   const expandedSections = new Set();
 
-  function section(label) {
+  function section(label, symbol) {
     const details = el('details', 'ov-section');
     const summary = el('summary', '', label);
+    summary.prepend(icon(symbol, 18));
     details.append(summary);
     details.open = expandedSections.has(label);
     details.addEventListener('toggle', () => {
@@ -360,15 +361,17 @@ const agentCoverage = (() => {
     const tone = ['high', 'critical'].includes(a.severity) ? 'ov-threat' : a.severity === 'medium' ? 'ov-warn' : '';
     const when = el('small', '', age(now, a.lastSeen));
     when.title = new Date(a.lastSeen).toLocaleString();
-    const meta = el('small', 'ov-meta');
+    const subject = el('span', 'ov-subject');
     const process = a.body.alert.proc?.snapshot;
+    const meta = [];
+    if (process?.name || process?.exe) meta.push(processName(process));
+    if (a.state === 'reopened') meta.push('Reopened');
+    subject.append(el('strong', '', a.title));
+    if (meta.length) subject.append(el('small', 'ov-meta', meta.join(' · ')));
     const severity = a.severity.charAt(0).toUpperCase() + a.severity.slice(1);
-    meta.append(el('span', tone, `${severity} priority`));
-    if (process?.name || process?.exe) meta.append(` · ${processName(process)}`);
-    if (a.state === 'reopened') meta.append(' · Reopened');
-    meta.append(el('span', 'sr-only', ` · ${a.rule}`));
-    row.title = `${a.title}\n${meta.textContent}`;
-    row.append(el('span', `ov-dot ${tone}`), el('strong', '', a.title), when, meta);
+    const priority = el('small', `ov-priority ${tone}`, `${severity} priority`);
+    row.title = [a.title, ...meta, a.rule].join(' · ');
+    row.append(subject, priority, when, el('span', 'sr-only', a.rule));
     return row;
   }
 
@@ -393,7 +396,7 @@ const agentCoverage = (() => {
   }
 
   function history(ctx) {
-    const box = section('Alert history');
+    const box = section('Alert history', 'history');
     if (ctx.findings.length) box.append(activity(ctx));
     const others = ctx.findings.filter(a => !isOpen(a));
     if (others.length) box.append(el('h3', '', 'Other alerts'), ...others.slice(0, 3).map(alertLink));
@@ -712,13 +715,14 @@ const agentCoverage = (() => {
     title.setAttribute('aria-live', 'polite');
     const map = panel('Grouped by parent', 'ov-map', title, button('Process list', () => go('processes'), 'ov-browse'));
     map.append(el('p', 'ov-note', 'Reading observed processes…'));
-    const programs = section('Process map');
+    const programs = section('Process map', 'processes');
     programs.append(map);
     const problems = ctx.status.health_problems;
     const state = !problems ? 'Status unavailable' : problems.length ? 'Monitoring limited' : 'Monitoring active';
     const status = el('div', `ov-status${problems?.length ? ' ov-warn' : problems ? ' ov-active' : ''}`, state);
+    status.prepend(icon('pulse', 18));
     status.append(el('small', '', `Updated ${clock.format(ctx.now)}`));
-    const diagnostic = section('Monitoring details');
+    const diagnostic = section('Monitoring details', 'settings');
     const health = Desktop.health(ctx.status);
     const read = el('div', 'ov-read');
     read.append(health, el('small', '', `Running for ${uptime(ctx.status.uptime_ns)}`));

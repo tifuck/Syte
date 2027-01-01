@@ -635,7 +635,7 @@ window.Desktop = (() => {
       ['close', 'close', () => overlay.close()], ['close-nav', 'close', () => menu.close()],
       ['menu', 'menu', () => { menu.append(byId('sidebar')); menu.showModal(); byId('close-nav').focus(); }]
     ]) {
-      byId(id).append(icon(name));
+      byId(id).append(icon(name, id === 'host' ? 16 : 18));
       byId(id).addEventListener('click', run);
     }
     menu.addEventListener('close', () => byId('console').prepend(byId('sidebar')));

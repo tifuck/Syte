@@ -693,7 +693,7 @@ const observationScreen = (() => {
     scope: 'A shared socket can appear more than once. Short-lived sockets and sockets in unreadable or unsampled network namespaces can be missed.',
     note: 'The network namespace belongs to the holder and does not prove where the socket was created. A sampled socket cannot tell you traffic direction, bytes transferred, connection history or whether an attempt succeeded.',
     empty: 'No programs with network sockets were reported. Refresh to check another sample.',
-    placeholder: 'Search apps or addresses',
+    placeholder: 'App or address',
     search: 'Application, state, address, port, PID, service or path',
     orders: {
       'Local port': (a, b) => portOf(a.socket.connection.local) - portOf(b.socket.connection.local),
