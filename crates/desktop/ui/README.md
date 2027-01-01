@@ -158,7 +158,10 @@ the shell in place; a failed renewal or changed run stops Follow.
   fields differ. Measurements are deltas in the current-run traffic window,
   not the raw counters in history. Expire traffic by interval end plus 60 s,
   records by their own retention and transient fields by their own clocks.
-  Never aggregate history pages into the traffic window.
+  Never aggregate history pages into the traffic window. Display optional
+  `totals` as received, independent of `traffic`, the interval selector
+  and history cursors. Keep unknown directions, callers and images distinct;
+  omit totals when filtering on connection or operation direction.
 - `await Desktop.networkImages()` returns sampled executable labels, keyed
   by PID@start and file ID within the verified boot. The native bridge
   projects `network.images` from observations without legacy traffic. Do

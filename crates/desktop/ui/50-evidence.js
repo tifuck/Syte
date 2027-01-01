@@ -280,6 +280,55 @@ const networkEvidence = (() => {
     return card;
   }
 
+  // Each row is already a subtotal across peers. Never fold rows into each
+  // other, the rate window or a previous page.
+  function runningTotals({ page, key, elapsed, byteSize, imageName, inspect }, match, direction, protocol) {
+    const box = el('section', 'net-totals');
+    const title = el('h3', '', 'Running totals');
+    box.append(title);
+    const totals = page.totals;
+    let reason;
+    if (!totals) reason = 'Unavailable. This agent did not report running totals.';
+    else if (direction) reason = 'Omitted while filtering direction. Totals have no connection or operation direction.';
+    else if (protocol === 'udp' && !page.coverage.udp) reason = 'UDP is off. An administrator can enable agent.udp_monitor.';
+    else if (!totals.length) reason = 'No byte measurements reported yet in this accounting scope.';
+    const rows = reason ? [] : totals.filter(t => match(t, t.process, t.executable));
+    if (!rows.length) {
+      box.append(el('p', 'muted', reason ?? 'No matching groups. Filter by application or protocol, not peer.'));
+      return box;
+    }
+    title.textContent += ` · ${rows.length} of ${totals.length} groups`;
+    const at = BigInt(page.at), since = BigInt(rows[0].since);
+    box.append(el('p', 'muted', `Across peers since ${since} ns after boot (${elapsed(at - since)} before snapshot). Measured bytes only, not wire totals. ` +
+      'The traffic window does not apply. Do not add sources, intervals or pages. Check coverage and gaps.'));
+    const more = rows.length > 3 && detail(`Show ${rows.length - 3} more groups`);
+    for (const [i, t] of rows.entries()) {
+      const row = el('article', 'net-total');
+      const caller = el('div');
+      const name = imageName(t.process, t.executable);
+      caller.append(el('strong', '', t.process ? `${name ? `${name} · ` : ''}PID ${key(t.process)}` : 'Unassigned · No verified caller'),
+        el('p', '', `${t.protocol.toUpperCase()} · ${source(t)} · Namespace ${t.netns}`));
+      if (t.process) {
+        const history = button('History for caller', () => inspect(history, key(t.process)), 'shell-link');
+        caller.append(el('p', '', `Image ID ${t.executable ?? 'unknown'}`), history);
+      }
+      const last = BigInt(t.last);
+      caller.append(el('small', '', `Last included ${last} ns after boot · ${elapsed(at - last)} before snapshot`));
+      if (t.incomplete) caller.append(el('p', 'shell-warning', 'Incomplete · Possible eviction or saturation.'));
+      row.append(caller);
+      for (const [field, label] of [['sent', 'Sent'], ['received', 'Received']]) {
+        const lane = el('div', `net-${field}`);
+        const bytes = t[field];
+        lane.append(el('strong', '', `${label} ${byteSize(bytes)}`));
+        if (bytes !== undefined) lane.append(el('small', 'mono', `${BigInt(bytes)} bytes`));
+        row.append(lane);
+      }
+      (i < 3 ? box : more).append(row);
+    }
+    if (more) box.append(more);
+    return box;
+  }
+
   function render(root, ctx, helpers) {
     const { signal } = ctx;
     const panel = el('section', 'shell-page net-evidence');
@@ -416,6 +465,7 @@ const networkEvidence = (() => {
       if (tab !== 'DNS' && ((protocol.value && protocol.value !== c.protocol) ||
           (tab !== 'Activity' && direction.value && direction.value !== (c.direction ?? 'none')))) return false;
       const id = process && helpers.key(process);
+      if (c.source && /^\d+$/.test(query)) return String(process?.pid) === query;
       if (/^\d+@\d+$/.test(query)) return id === query && boot === ctx.status.boot_id;
       if (/^\d+:\d+$/.test(query)) return image === query && boot === ctx.status.boot_id;
       return [id, image, c.remote, c.local, imageName(process, image, boot)].join(' ').toLowerCase().includes(query);
@@ -480,6 +530,11 @@ const networkEvidence = (() => {
           groups.get(id).rows.push(b);
         }
         for (const group of groups.values()) body.push(application(group.rows, group.label, view));
+        if (c.accounting) {
+          const current = expiring === true && results.querySelector('.net-totals');
+          charts.push(current || runningTotals(view, match, direction.value, protocol.value), el('h3', '', 'Window rates'));
+        }
+        none = 'No matching evidence in the rate window. Check filters and coverage.';
         note = c.accounting ? 'Window subtotals only, not wire totals. Up to 64 intervals ending in the last 60 s. Rates use whole reported intervals only. Bars share a scale within each group. Direction is the connection or operation direction.' :
           'Accounting off. An administrator can enable agent.network_accounting.';
       } else if (dns) {
@@ -516,6 +571,7 @@ const networkEvidence = (() => {
         }
         if (rows.length) charts.push(historyPlot(rows));
         note = `${onOlder ? 'Older page' : 'Newest page'} by admission. Attempts do not establish success. An originator is not a current owner. A UDP bind is neither a listener nor inbound traffic. Missing outcomes are unknown.`;
+        note += ' Retention is an upper bound. TCP transfer samples are transient. Repeated UDP operations may be sampled. History is not a complete packet ledger.';
         if (scanned) note += ` Checked ${scanned} older pages. Showing the last page only.`;
         if (expired) note += ` ${expired} expired since this read.`;
         if (!seek.hidden) note += ' Exact image IDs and PID@start match this run only. Find older matches checks up to four more pages.';
@@ -524,14 +580,16 @@ const networkEvidence = (() => {
       if (!dns && unavailable) note += ' Image labels unavailable on this CLI.';
       const focused = document.activeElement;
       const inside = results.contains(focused);
-      results.replaceChildren(el('p', 'muted', note), ...charts, ...body);
+      const explanation = el('p', 'muted', note);
+      if (app) results.replaceChildren(...charts, explanation, ...body);
+      else results.replaceChildren(explanation, ...charts, ...body);
       if (inside && focused.isConnected) focused.focus({ preventScroll: true });
       else if (inside) tabs.find(t => t.textContent === tab).focus();
       if (!body.length && !(app && !c.accounting) && !(dns && !c.dns)) {
         results.append(el('p', '', none));
       }
       if (tab === 'History' && !page.next_before) results.append(el('small', '', 'No older continuation reported.'));
-      state.textContent = `${stamp(page.wall)} · ${retention(c)} · ${app ? 'Traffic groups' : tab}: ${body.length} shown${following ? ' · Following every 5 s' : ''}`;
+      state.textContent = `${stamp(page.wall)} · ${retention(c)} · ${app ? 'Rate groups' : tab}: ${body.length} shown${following ? ' · Following every 5 s' : ''}`;
     }
 
     function fail(error) {
@@ -588,7 +646,8 @@ const networkEvidence = (() => {
             return;
           }
           let labels = new Map();
-          if (!unavailable && [...result.traffic, ...result.records, ...(result.activity ?? [])].some(row => row.executable && (!row.boot_id || row.boot_id === result.boot_id))) {
+          const actors = [...result.traffic, ...result.records, ...(result.activity ?? []), ...(result.totals ?? [])];
+          if (!unavailable && actors.some(row => row.executable && (!row.boot_id || row.boot_id === result.boot_id))) {
             try {
               labels = await Desktop.networkImages();
             } catch (error) {

@@ -140,10 +140,20 @@ No option changes collection. An administrator controls `agent.network_monitor`,
 `agent.dns_queries` and `store.network_history_ms`. New collection requires
 a restart. Opt-ins do not prove a working sensor.
 
-- **Applications** groups measured deltas by verified caller image ID, or
+- **Applications → Running totals** shows the agent's current accounting
+  scope, up to 64 groups across peers. Each group keeps its namespace,
+  protocol, source, PID@start and verified image ID when available.
+  Missing callers remain unassigned. An absent list means unavailable;
+  an empty list means no byte measurements yet. Incomplete groups may
+  have lost earlier counts to eviction or saturation. Filter by caller
+  or protocol. Direction filters omit running totals, since the groups
+  have no connection or operation direction. The traffic window does
+  not affect them. Never add these numbers across pages, sources or
+  intervals. **History for caller** filters by the exact process lifetime.
+- **Window rates** groups the measured deltas by verified caller image ID, or
   exact PID@start when the image is unknown. Unattributed deltas stay
   separate. Socket counters are never assigned to the original connector.
-  Sent and received are window subtotals for whole reported intervals
+  Sent and received here are window subtotals for whole reported intervals
   matching the filters (up to 64 entries ending in the last 60 seconds).
   Rates use the actual duration; each group has its own bar scale. No
   interpolation, wire totals or zero for missing observations. A sampled
@@ -177,9 +187,11 @@ a restart. Opt-ins do not prove a working sensor.
   **Older records** replaces the page; **Find older matches** checks up to
   four more pages, stopping at the first match. **Newest** starts over.
   Memory-only history uses this run (up to 1024 records). Persistent
-  retention ends at the configured age, 1024 records or 512 KiB of record
-  data, whichever comes first. Losses can shorten that window. Expired rows
-  disappear individually. Address context is display-only, from the current
+  retention is an upper bound: the configured age, 1024 records or 512 KiB
+  of record data, whichever comes first. TCP transfer samples are transient;
+  repeated UDP operations may be sampled. This is not a packet ledger.
+  Losses can shorten the window. Expired rows disappear individually.
+  Address context is display-only, from the current
   local snapshot if reported. Without an approved source it stays unknown.
 - Expand a record with a related event for citations in loaded alerts.
   **Check retained alerts** searches from the first retained change, up to

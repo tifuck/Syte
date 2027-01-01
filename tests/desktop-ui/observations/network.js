@@ -2,7 +2,7 @@
 document.addEventListener('DOMContentLoaded', () => {
   'use strict';
   const scenario = new URLSearchParams(location.search).get('case');
-  if (scenario !== 'obs-network') return;
+  if (!['obs-network', 'obs-network-totals'].includes(scenario)) return;
   const boot_id = '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0';
   const earlier = '01234567-89ab-cdef-0123-456789abcdef';
   const generation = '9007199254740993';
@@ -57,6 +57,17 @@ document.addEventListener('DOMContentLoaded', () => {
   const citations = [], incidentReads = [], details = [], opened = [];
   let labelError;
   const large = '18446744073709551615';
+  const total = { since: at(90), last: at(1), netns: socket.netns, protocol: 'tcp', source: 'syscall' };
+  const measured = p => {
+    p.totals = [
+      { ...total, process, executable, sent: '0', received: large, incomplete: true },
+      { ...total, process, executable, last: at(2), protocol: 'udp', sent: '16384' },
+      { ...total, process, executable, last: at(3), netns: large, received: '3584' },
+      { ...total, process: { ...process, start_ns: '9007199254740992' }, sent: '13' },
+      { ...total, sent: '5' }, { ...total, source: 'socket_counter', sent: '9' }
+    ];
+  };
+  if (scenario === 'obs-network-totals') change = measured;
   const key = event_id => ({ boot_id, event_id: String(event_id) });
   const alert = (id, event) => ({ type: 'alert', body: { cursor: `alert:${id}!`, alert: {
     ...key(id), host_id: earlier, kind: 'alert.raise', ts_wall: wall,
@@ -129,7 +140,7 @@ document.addEventListener('DOMContentLoaded', () => {
     };
     const ready = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     const has = s => q('.net-evidence').textContent.includes(s);
-    const clean = () => !has('example.com') && !has('192.0.2.') && !has('2001:db8') && !has(executable) && !q('.net-app');
+    const clean = () => !q('.net-total') && !has('example.com') && !has('192.0.2.') && !has('2001:db8') && !has(executable) && !q('.net-app');
     const checkWidth = () => {
       for (const node of [q('#topbar'), q('#main'), q('.net-evidence')]) assert(node.scrollWidth <= node.clientWidth + 1, `Overflow ${node.id || node.className}`);
     };
@@ -139,6 +150,7 @@ document.addEventListener('DOMContentLoaded', () => {
     checkWidth();
     assert(requests === 1 && has('Losses reported') && has('queue 9007199254740998') && has('ring 0') && has('traffic unknown') &&
       has('Last successful check: 9 s ago') && has('3,600,000 ms'), 'Missing gaps, coverage or retention');
+    assert(has('This agent did not report running totals') && !q('.net-total'), 'Missing totals became zero');
     assert(q('.net-app').textContent.includes('Sent 8 KiB · Received 3 KiB') && has('Sent 2 KiB/s') && has('Received 512 B/s') &&
       has('Sent 0 B/s') && has('Unattributed') && has('18446744073709551615') && has('Sent unknown') &&
       document.querySelectorAll('.net-app').length === 2 && document.querySelectorAll('.net-band').length === 4, 'Invalid basis, totals or interval rates');
@@ -237,6 +249,67 @@ document.addEventListener('DOMContentLoaded', () => {
     input.value = '';
     input.dispatchEvent(new Event('input'));
 
+    assert(has('Retention is an upper bound') && has('TCP transfer samples are transient') &&
+      has('Repeated UDP operations may be sampled') && has('not a complete packet ledger'), 'History completeness overstated');
+    click('Applications');
+    change = measured;
+    click('Newest');
+    await ready();
+    const totals = () => [...document.querySelectorAll('.net-total')].map(row => row.textContent);
+    const all = totals();
+    assert(all.length === 6 && has(`Across peers since ${at(90)} ns`) && all[0].includes('relay · PID 501@9007199254740993') &&
+      all[0].includes('Sent 0 B') && all[0].includes(`${large} bytes`) && all[0].includes('Incomplete') && all[0].includes(`Last included ${at(1)} ns`) &&
+      all[1].includes('UDP') && all[1].includes('Sent 16 KiB') && all[1].includes('Received unknown') && all[2].includes(`Namespace ${large}`) &&
+      all[3].includes('Image ID unknown') && !all[3].includes('relay') && all[4].includes('Unassigned') && all[4].includes('Successful operations') &&
+      all[5].includes('Unassigned') && all[5].includes('Socket counters'), 'Totals lost identity, source, namespace, precision or missing values');
+    q('.net-totals details').open = true;
+    checkWidth();
+    changeValue('Traffic window', '10');
+    assert(JSON.stringify(totals()) === JSON.stringify(all) && has('Sent 4 KiB · Received 1 KiB'), 'Traffic window changed scope totals');
+    changeValue('Traffic window', '0');
+    changeValue('Direction', 'inbound');
+    assert(!totals().length && has('Omitted while filtering direction'), 'Direction assigned to scope totals');
+    changeValue('Direction', '');
+    changeValue('Protocol', 'udp');
+    assert(totals().length === 1 && totals()[0] === all[1], 'Mixed protocol totals');
+    changeValue('Protocol', '');
+    for (const [query, expected] of [['501', 4], ['50', 0], ['501@9007199254740992', 1], ['501@9007199254740993', 3], [executable, 3], ['relay', 3], [udp.remote, 0]]) {
+      input.value = query;
+      input.dispatchEvent(new Event('input'));
+      assert(totals().length === expected && (expected || has('No matching groups')), `Totals filter: ${query}`);
+    }
+    input.value = '';
+    input.dispatchEvent(new Event('input'));
+    click('History for caller');
+    assert(input.value === '501@9007199254740993' && has('History: 4 shown'), 'Totals linked by name, not lifetime');
+    input.value = '';
+    input.dispatchEvent(new Event('input'));
+    click('Older records');
+    await ready();
+    click('Applications');
+    assert(JSON.stringify(totals()) === JSON.stringify(all), 'History paging accumulated totals');
+    change = p => { measured(p); p.traffic = []; p.records = []; delete p.context; delete p.next_before; };
+    click('Newest');
+    await ready();
+    assert(!q('.net-app') && totals()[0] === all[0], 'No buckets or current records incorrectly hid measurements');
+    change = p => { p.totals = []; };
+    click('Newest');
+    await ready();
+    assert(!totals().length && has('No byte measurements reported yet') && !has('did not report running totals'), 'Empty totals not distinguished');
+    for (const mutation of [
+      p => { p.totals[0].sent = 1; }, p => { p.totals[0].last = at(-1); }, p => { p.totals[1].since = at(100); },
+      p => { p.totals[2].netns = socket.netns; }, p => { p.totals[5].process = process; }, p => { p.totals[4].direction = 'outbound'; },
+      p => { p.totals[0].incomplete = 'false'; }, p => { p.totals = Array(65).fill(p.totals[0]); },
+      p => { p.totals = []; p.coverage.accounting = false; p.traffic = []; },
+      p => { p.totals = []; p.coverage.paused = true; p.traffic = []; p.records = []; p.dns = []; delete p.context; delete p.next_before; }
+    ]) {
+      change = p => { measured(p); mutation(p); };
+      assert(await Agent.network({}, { boot_id }).then(() => false, e => e.title === 'Invalid response'), `Accepted malformed totals: ${mutation}`);
+    }
+    change = null;
+    click('Newest');
+    await ready();
+    click('History');
     for (const mutation of [
       p => { p.next_before = '00'; }, p => { p.records[0].fact.actor = 'caller'; p.records[0].fact.phase = 'closed'; },
       p => { p.records[0].fact.connection.remote = '[::]:80'; }, p => { p.records[0].seq = '52'; },

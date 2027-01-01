@@ -58,6 +58,14 @@ focus, renewal, individual record and peer expiry, hiding, late responses
 and loss of access. The local address context is synthetic, not a data
 source. No bridge request contacts a real CLI or agent.
 
+The same automated case checks scope totals, absent and empty lists,
+large decimal IDs and counts, unassigned sources, process reuse and
+filtering without combining totals across pages. For manual checks use
+`?case=obs-network-totals`. Expand **Show 3 more groups** with Enter.
+The next **History for caller** must select the earlier process lifetime
+without linking the later one. Changing the traffic window must not
+change the totals; selecting a direction must omit them.
+
 For the separate interaction check, reload and tab to **Traffic & history**.
 Press Enter. Check the paired bars and exact interval counts. Start **Follow
 traffic**, wait for the next five-second foreground read, then stop. Tab from
