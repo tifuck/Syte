@@ -348,7 +348,9 @@ not native GTK/WebKitGTK, an installed service, live sensors or notifications.
   even without disk history. No credentials, account names or journal
   messages are collected by this reader. Missing structured audit fields,
   a fast exit or a clock gap can prevent attribution. This is not session
-  tracking or proof of a login. Live journal acceptance remains open.
+  tracking or proof of a login. The `network_auth` check on `network.list`
+  reports source health, not the reports themselves. Its age dates queue
+  admission, not a login. Live journal acceptance remains open.
 - **First seen** means the store first recorded a verified executable
   path after its 24-hour learning period. Learning starts with the first
   stored executable path. Recorded paths stay known across restarts.

@@ -1095,10 +1095,14 @@ reenabling reads or counting an invented row loss.
   worker can leave a tracking gap. `alerts.network_observed` and
   `alerts.network_lost` concern detector inputs and gaps. `alerts.network_stored`
   and `alerts.network_store_lost` concern history, not alert commits.
-- `network_auth` is a separate sensor in `status` when registered, not a
-  `network.list` policy bit. `seen`, `filtered`, `sent` and `dropped` count
-  reader and queue outcomes, not logins. Neither registration nor zero
-  drops proves that the journal supplies the required fields.
+- `network.list` reports `network_auth` in `coverage.checks`, not as a
+  separate policy bit. With a network worker, `status` includes the same
+  check. Only a verified report admitted to the queue in the last five
+  seconds can show `live` and a success age. The check carries no reporter
+  or session details. When registered, the sensor also appears in `status`:
+  `seen`, `filtered`, `sent` and `dropped` count reader and queue outcomes,
+  not logins. Neither registration nor zero drops proves that the journal
+  supplies the required fields.
 - Compare like scopes only. Page gaps distinguish tracking, ring, invalid
   data, queues, history, traffic, DNS, store and activity. Counts can overlap
   or saturate. An absent count is unknown. Zero reported losses or `live`

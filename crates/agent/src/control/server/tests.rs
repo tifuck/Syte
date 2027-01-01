@@ -1392,16 +1392,26 @@ fn network_list_default_off_is_an_empty_policy_page_not_a_failed_worker() {
                 ..Default::default()
             }
         );
-        assert_eq!(page.coverage.checks.items().len(), 7);
-        assert!(
-            page.coverage
-                .checks
-                .items()
-                .iter()
-                .all(|c| c.state.as_str() == "off"
-                    && c.reason.as_str() == "disabled"
-                    && c.last_success_age_s.is_none())
-        );
+        let expected = [
+            "network_monitor",
+            "udp_monitor",
+            "dns_queries",
+            "network_accounting",
+            "network_detection",
+            "network_indicators",
+            "network_history",
+            "network_auth",
+        ];
+        let rows = page.coverage.checks.items();
+        assert_eq!(rows.len(), expected.len());
+        for name in expected {
+            let row = check(rows, name);
+            assert_eq!(
+                (row.state.as_str(), row.reason.as_str()),
+                ("off", "disabled")
+            );
+            assert_eq!(row.last_success_age_s, None);
+        }
     }
     assert_eq!(fx.counters.served.load(Ordering::Relaxed), 2);
     assert_eq!(fx.counters.unavailable.load(Ordering::Relaxed), 0);
