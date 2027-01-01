@@ -60,8 +60,11 @@ without writing to the file; damage is `Error::Corrupt`, never a panic.
 - WAL journal, `synchronous=FULL`: SQLite syncs the WAL on commit.
   Durability depends on the storage honoring syncs. It does not extend
   to alerts still queued in the agent.
-- `foreign_keys=ON`; busy timeout 5 s for locks other connections hold,
-  except when starting a low-priority network history write.
+- `foreign_keys=ON`; the normal busy timeout is 5 s. Acquiring the write
+  lock for an alert insert or update waits at most 200 ms, leaving time
+  for the agent's bounded retries. A network history write does not wait
+  for another writer. Both restore the normal timeout immediately after
+  the lock attempt, including on failure. These are not I/O deadlines.
 - `secure_delete=ON`: deleted rows are zeroed, because alert data holds
   command lines that may carry secrets. Content can remain in the WAL until
   a checkpoint and in blocks the file system or flash keeps: this reduces
@@ -339,8 +342,11 @@ before publishing a page.
   `cursor_lost`, no rows and no continuation; restart at the newest. A
   malformed row fails the page. Validate the assembled page with
   `NetworkPage::valid_for`, including current-boot monotonic times.
-- `prune_network(scope, now, max_bytes)` returns the number removed. Call at
-  startup, periodically and on scope changes, **including opt-out**. Both
+- `prune_network(scope, now, max_bytes)` returns the number removed.
+  `maintain_network` takes the same arguments and returns `(removed,
+  sacrificed)`, distinguishing rows lost to alert pressure from ordinary
+  expiry and revocation. Call at startup, periodically and on scope changes,
+  **including opt-out**. An empty opt-out needs no write lock. Both
   maintenance and successful appends remove rows whose age reaches the
   limit, future rows and rows requiring revoked UDP or accounting access.
   Reads exclude them before applying the page limit even before maintenance.
@@ -349,12 +355,33 @@ before publishing a page.
   restricted and retry; do not assume erasure. SQLite's [secure delete
   limits](#connection-settings) apply.
 
+The agent polls for an append at most once per 200 ms, even with a backlog.
+Each turn takes at most 256 tickets and writes at most 64 rows. Alert work
+has priority between batches and reads. Shutdown drains at most four final
+batches without pacing, only after alerts and within the remaining time.
+
+**Persistent history is a sample, not a packet log.** The worker retains the
+first four uncited UDP sends or receives per stream in a one-second window
+starting at the first observation. It tracks at most 256 streams; untracked
+operations and operations without socket identity still face the queue and
+store limits. The key includes the boot, socket lifetime and namespace,
+endpoints, direction, peer source, process lifetime, image and measurement
+fields. An absent peer stays absent. Scope changes reset sampling. Kept
+rows contain only the original measurements, never sums. The agent logs
+omission counts locally, at most once per minute plus a final count, without
+endpoints. These omissions are not packet loss or store failures. Live
+accounting and detection receive their own inputs before storage; use the
+live totals and gap counters rather than summing history.
+
 History keeps at most 1024 rows and 512 KiB of JSON, newest admissions
-first. Each JSON value is capped at 2048 bytes. Even a complete purge is
-one bounded batch. Writers do not wait for a competing write lock. This
-is not an I/O deadline. Admission checks all live pages after the batch
-and leaves 2 MiB for alerts plus `ACK_HEADROOM_BYTES` for acknowledgements.
-If other writes consume this headroom, pruning clears socket history.
+first. Each JSON value is capped at 2048 bytes. On overflow, the oldest
+rows go first, protecting up to one page of transitions against rotation
+by UDP sends and receives. Expiry, revocation and alert priority still apply
+to every row. Even a complete purge is one bounded batch. Admission checks
+all live pages after the batch and leaves 2 MiB for alerts plus
+`ACK_HEADROOM_BYTES` for acknowledgements. If other writes consume this
+headroom, pruning clears socket history. On an alert capacity refusal,
+reclaiming history permits one immediate retry in the same queue position.
 Network operations never remove alerts or advance their change counter.
 
 ## Retention

@@ -3,8 +3,9 @@
 
 use sha2::Digest;
 use syte_common::{
-    Connection, Direction, DnsEvidence, NetActor, NetPhase, NetworkCoverage, NetworkFact,
-    NetworkPage, NetworkParams, NetworkRecord, Protocol, SocketKey,
+    ByteSource, Connection, Direction, DnsEvidence, NetActor, NetPhase, NetworkCoverage,
+    NetworkFact, NetworkPage, NetworkParams, NetworkRecord, PeerSource, Protocol, SocketKey,
+    Traffic,
 };
 use syte_engine::ioc::network::{Approval, NetworkIndicators};
 use syte_store::NetworkAppend;
@@ -411,6 +412,256 @@ fn history_stores_batches_serves_only_the_current_scope_and_clears_on_opt_out() 
     assert!(rows(&state).is_empty());
 }
 
+fn udp(bytes: u64) -> NetworkFact {
+    let mut f = fact(1, LISTED);
+    f.phase = NetPhase::UdpSend;
+    f.peer_source = Some(PeerSource::Message);
+    f.connection.protocol = Protocol::Udp;
+    f.traffic = Some(Traffic {
+        source: ByteSource::Syscall,
+        sent: Some(bytes),
+        received: None,
+        sent_packets: None,
+        received_packets: None,
+    });
+    f
+}
+
+#[test]
+fn sensor_channel_burst_samples_only_durable_operations_and_keeps_live_bytes() {
+    use crate::network::{Feed, Inputs, Sources};
+
+    let tmp = TempDir::new("network-burst");
+    let (mut path, _client, requests, stats) = detached();
+    let (mut writer, _forgotten) = worker_with(&tmp, Arc::clone(&path.shared));
+    let (net, worker, control) = connect(&mut path, ALL, no_lists);
+    writer.run(requests.try_recv().unwrap());
+    let (inputs, facts, _tap) = Inputs::new();
+    let sources = Sources {
+        exec: Some(Arc::default()),
+        datagrams: None,
+        control: Some(control),
+        host: true,
+        proc_root: tmp.path().join("proc"),
+    };
+    let mut feed = Feed::start(net.clone(), worker, inputs, sources).unwrap();
+    facts.try_send(fact(2, LISTED)).unwrap();
+    let first = udp(1);
+    for n in 1..=160 {
+        let mut send = udp(n);
+        send.at = MonoTime::from_nanos(first.at.as_nanos() + n);
+        facts.try_send(send).unwrap();
+    }
+    let mut close = udp(1);
+    close.phase = NetPhase::UdpClose;
+    close.connection.direction = None;
+    close.connection.remote = None;
+    close.peer_source = None;
+    close.traffic = None;
+    facts.try_send(close).unwrap();
+    assert!(feed.flush(Instant::now() + WAIT));
+    writer.maintain_network();
+    writer.turn_network();
+    assert_eq!(counter(&stats, "alerts.network_stored"), 6);
+    assert_eq!(counter(&stats, "alerts.network_store_lost"), 0);
+    let page = || net.page(NetworkParams::default()).unwrap();
+    test_support::wait_until("the measured second completed", || {
+        health_clock().0.as_nanos() / SEC > (first.at.as_nanos() + 160) / SEC
+    });
+    let live = page();
+    assert_eq!(live.gaps.store, None);
+    assert_eq!(live.gaps.traffic, None);
+    assert_eq!(live.records.items()[0].seq, 162);
+    let total: u64 = live
+        .traffic
+        .items()
+        .iter()
+        .map(|b| b.traffic.sent.unwrap())
+        .sum();
+    assert_eq!(total, (1..=160).sum::<u64>());
+    let rows = rows(&tmp.path().join("state"));
+    assert_eq!(
+        rows.iter().map(|r| r.seq).collect::<Vec<_>>(),
+        [162, 5, 4, 3, 2, 1]
+    );
+    assert_eq!(rows[0].fact.phase, NetPhase::UdpClose);
+    assert_eq!(rows[1].fact.traffic.unwrap().sent, Some(4));
+    assert_eq!(rows[5].fact.phase, NetPhase::Attempt);
+    assert!(feed.finish(Instant::now() + WAIT));
+}
+
+#[test]
+fn udp_sample_keys_keep_distinct_evidence_and_reset_when_scope_changes() {
+    let tmp = TempDir::new("network-samples");
+    let (mut path, _client, requests, stats) = detached();
+    let (mut writer, _forgotten) = worker_with(&tmp, Arc::clone(&path.shared));
+    let (net, worker, control) = connect(&mut path, ALL, no_lists);
+    assert!(net.set_udp_verified(true));
+    writer.run(requests.try_recv().unwrap());
+    for n in 1..=8 {
+        assert!(net.try_send(udp(n)));
+    }
+    let mut peer = udp(9);
+    peer.connection.remote = Some("192.0.2.56:443".parse().unwrap());
+    let mut connected = udp(10);
+    connected.peer_source = Some(PeerSource::ConnectedSocket);
+    let mut unknown = udp(11);
+    unknown.connection.remote = None;
+    unknown.peer_source = None;
+    let mut caller = udp(12);
+    caller.process = Some(ProcessKey::new(42, 2));
+    let mut socket = udp(13);
+    socket.socket.as_mut().unwrap().lifetime += 1;
+    let mut ns = udp(14);
+    ns.socket.as_mut().unwrap().netns += 1;
+    let mut inbound = udp(15);
+    inbound.phase = NetPhase::UdpReceive;
+    inbound.connection.direction = Some(Direction::Inbound);
+    let traffic = inbound.traffic.as_mut().unwrap();
+    traffic.received = traffic.sent.take();
+    for f in [peer, connected, unknown, caller, socket, ns, inbound] {
+        assert!(net.try_send(f));
+    }
+    assert!(net.try_linked(udp(16), None, Some(FileId::new(2, 3))));
+    assert!(net.try_linked(udp(17), Some(key(17)), None));
+    let wait_for = |seq| {
+        test_support::wait_until("sent to the history queue", || {
+            net.page(NetworkParams::default())
+                .unwrap()
+                .records
+                .items()
+                .first()
+                .is_some_and(|r| r.seq == seq)
+        });
+    };
+    wait_for(17);
+    writer.maintain_network();
+    writer.turn_network();
+    assert_eq!(counter(&stats, "alerts.network_stored"), 13);
+    assert_eq!(control.pause(true), Ok(0));
+    assert_eq!(control.pause(false), Ok(0));
+    assert!(net.set_udp_verified(true));
+    assert!(net.try_send(udp(18)));
+    wait_for(18);
+    let deadline = Instant::now() + WAIT;
+    writer.network.take().unwrap().finish(
+        &mut writer.store,
+        health_clock,
+        u64::MAX,
+        Some(deadline),
+    );
+    assert_eq!(counter(&stats, "alerts.network_stored"), 14);
+    assert_eq!(counter(&stats, "alerts.network_store_lost"), 0);
+    let rows = rows(&tmp.path().join("state"));
+    assert_eq!(rows[0].seq, 18);
+    assert_eq!(
+        rows.iter()
+            .find(|r| r.seq == 11)
+            .unwrap()
+            .fact
+            .connection
+            .remote,
+        None
+    );
+    assert!(worker.shutdown(deadline));
+}
+
+#[test]
+fn sparse_udp_after_a_burst_and_the_first_operation_after_restart_survive() {
+    let tmp = TempDir::new("network-sparse");
+    let state = tmp.path().join("state");
+    let config = config(
+        "[agent]\nnetwork_monitor = true\nudp_monitor = true\n[store]\nnetwork_history_ms = 60000",
+    );
+    let next = BootId::from_bytes([2; 16]);
+    for boot in [BOOT, next] {
+        let (service, mut path) = AlertService::start(&state, limits()).unwrap();
+        let (hooks, link) = path.connect_network(boot, &config).unwrap();
+        let (net, worker) = Network::start(boot, &config, hooks).unwrap();
+        let _control = link.connect(net.clone());
+        assert!(net.set_udp_verified(true));
+        if boot == BOOT {
+            let first = udp(1);
+            let start = first.at.as_nanos();
+            for n in 0..10 {
+                let mut send = first.clone();
+                send.at = MonoTime::from_nanos(start + n);
+                assert!(net.try_send(send));
+            }
+            test_support::wait_until("the burst window expired", || {
+                health_clock().0.as_nanos() >= start + SEC
+            });
+        }
+        assert!(net.try_send(udp(11)));
+        let expected = if boot == BOOT { 11 } else { 1 };
+        test_support::wait_until("all operations reached the queue", || {
+            net.page(NetworkParams::default())
+                .unwrap()
+                .records
+                .items()
+                .first()
+                .is_some_and(|r| r.seq == expected)
+        });
+        let deadline = Instant::now() + WAIT;
+        assert!(service.shutdown(deadline));
+        assert!(worker.shutdown(deadline));
+    }
+    let rows = rows(&state);
+    assert_eq!(
+        rows.iter().map(|r| (r.boot_id, r.seq)).collect::<Vec<_>>(),
+        [
+            (next, 1),
+            (BOOT, 11),
+            (BOOT, 4),
+            (BOOT, 3),
+            (BOOT, 2),
+            (BOOT, 1)
+        ]
+    );
+    assert!(rows.iter().all(|r| r.fact.traffic.is_none()));
+}
+
+#[test]
+fn expired_rows_cannot_poison_the_fresh_part_of_a_batch() {
+    let tmp = TempDir::new("network-expired");
+    let (mut path, _client, requests, stats) = detached();
+    let (mut writer, _forgotten) = worker_with(&tmp, Arc::clone(&path.shared));
+    let (net, worker, _control) = connect(&mut path, ALL, no_lists);
+    assert!(net.set_udp_verified(true));
+    writer.run(requests.try_recv().unwrap());
+    for n in 1..=5 {
+        let mut older = udp(n);
+        older.wall = WallTime::from_unix_nanos(older.wall.as_unix_nanos() - 40 * SEC);
+        assert!(net.try_send(older));
+    }
+    assert!(net.try_send(udp(6)));
+    test_support::wait_until("all tickets arrived", || {
+        net.page(NetworkParams::default())
+            .unwrap()
+            .records
+            .items()
+            .len()
+            == 6
+    });
+    writer.clock = || {
+        let (at, wall) = health_clock();
+        (
+            at,
+            WallTime::from_unix_nanos(wall.as_unix_nanos() + 30 * SEC),
+        )
+    };
+    writer.maintain_network();
+    writer.turn_network();
+    assert_eq!(counter(&stats, "alerts.network_store_lost"), 5);
+    assert_eq!(
+        net.page(NetworkParams::default()).unwrap().gaps.store,
+        Some(5)
+    );
+    assert_eq!(counter(&stats, "alerts.network_stored"), 1);
+    assert_eq!(rows(&tmp.path().join("state"))[0].seq, 6);
+    assert!(worker.shutdown(Instant::now() + WAIT));
+}
+
 #[test]
 fn records_without_room_are_reported_and_alerts_take_their_space() {
     let tmp = TempDir::new("network-full");
@@ -537,6 +788,91 @@ fn saturate(net: &Network) -> u64 {
     let gaps = net.page(NetworkParams::default()).unwrap().gaps;
     assert_eq!(gaps.store, Some(sent - 256));
     256
+}
+
+#[test]
+fn paced_batches_yield_to_an_alert_at_the_real_store_cap_before_its_update() {
+    let tmp = TempDir::new("network-cap");
+    let (mut path, _client, requests, stats) = detached();
+    let (mut writer, forgotten) = worker_with(&tmp, Arc::clone(&path.shared));
+    let (net, thread, _control) = connect(&mut path, HISTORY, no_lists);
+    writer.run(requests.try_recv().unwrap());
+    let queued = saturate(&net);
+    writer.maintain_network();
+    writer.turn_network();
+    writer.turn_network();
+    assert_eq!(
+        counter(&stats, "alerts.network_stored"),
+        64,
+        "one paced batch"
+    );
+    let until = Instant::now() + WAIT;
+    while counter(&stats, "alerts.network_stored") < queued {
+        assert!(Instant::now() < until);
+        let wake = writer.network.as_ref().unwrap().wake();
+        thread::sleep(wake.saturating_duration_since(Instant::now()));
+        writer.turn_network();
+    }
+
+    // The same production-sized live-page budget as the delivery cap test.
+    // History was admitted before these unacknowledged alerts took its room.
+    let mut ids = stamper();
+    let arg = "a".repeat(8000);
+    let mut large = |count: usize| {
+        let cited: Vec<_> = (0..count)
+            .map(|_| ids.stamp(bash(42, None, &arg)).unwrap())
+            .collect();
+        let mut alert = health_event(&mut ids, 1);
+        let EventPayload::AlertRaise(body) = &mut alert.payload else {
+            panic!("expected alert");
+        };
+        body.evidence.events = syte_common::List::from_items(cited.iter().map(Event::key));
+        (alert, cited)
+    };
+    for _ in 0..68 {
+        let (alert, cited) = large(syte_common::limits::ALERT_EVENTS_MAX);
+        writer.store.store_alert(&alert, &cited).unwrap();
+    }
+    writer.prune();
+    let live = writer.shared.store_bytes.load(Ordering::Relaxed);
+    let cap = live + syte_store::ACK_HEADROOM_BYTES;
+    assert!(cap >= 16 << 20);
+    writer.retention.max_bytes = cap;
+    let before = writer.store.last_change().unwrap();
+    let (alert, cited) = large(4);
+    let key = alert.key();
+    assert!(matches!(
+        writer.store.store_alert_bounded(&alert, &cited, cap),
+        Err(syte_store::Error::Capacity)
+    ));
+    assert_eq!(writer.store.last_change().unwrap(), before);
+    let bytes = alert.size_estimate() + cited.iter().map(Event::size_estimate).sum::<usize>();
+    assert!(path.submit(
+        Request::Store {
+            alert: Box::new(alert),
+            cited,
+            then: None,
+            bytes
+        },
+        bytes
+    ));
+    assert!(path.submit(Request::Update(update(key, 2)), 0));
+    writer.run(requests.try_recv().unwrap());
+    assert_eq!(writer.store.last_change().unwrap().get(), before.get() + 1);
+    assert_eq!(counter(&stats, "alerts.network_store_lost"), queued);
+    assert_eq!(path.shared.network.get().unwrap().cleared(), 1);
+    assert!(rows(&tmp.path().join("state")).is_empty());
+    writer.run(requests.try_recv().unwrap());
+    assert_eq!(writer.store.last_change().unwrap().get(), before.get() + 2);
+    assert_eq!(
+        count_of(&writer.store.get_alert(key).unwrap().unwrap().alert),
+        2
+    );
+    assert_eq!(forgotten.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(counter(&stats, "alerts.store_failed"), 0);
+    assert_eq!(counter(&stats, "alerts.update_failed"), 0);
+    assert!(!stats.delivery().degraded);
+    assert!(thread.shutdown(Instant::now() + WAIT));
 }
 
 #[test]
@@ -917,8 +1253,6 @@ fn an_approval_adds_to_the_ordinary_list_and_never_takes_from_it() {
 
 #[test]
 fn a_receive_matches_a_list_only_if_the_message_named_its_sender() {
-    use syte_common::PeerSource;
-
     for (phase, source, expected) in [
         (NetPhase::UdpReceive, Some(PeerSource::ConnectedSocket), 0),
         (NetPhase::UdpReceive, None, 0),

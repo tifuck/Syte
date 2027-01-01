@@ -1,5 +1,6 @@
 //! Opt-in socket history for display only, independent of alerts and their cursors.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
@@ -128,23 +129,45 @@ fn retain(tx: &Transaction<'_>, window: &Window) -> Result<usize> {
     if count <= NETWORK_ROWS_MAX && bytes <= NETWORK_BYTES_MAX {
         return Ok(removed);
     }
-    let mut through = 0;
+    // Keep a page of transitions even if a flood rotates every UDP operation.
+    // Walk oldest first, deferring up to a page of non-operations. The next
+    // transition releases the oldest deferred one. A page plus the incoming
+    // batch always fits both caps. Inspect UDP JSON only on overflow.
+    let mut deferred = VecDeque::new();
+    let mut evict = Vec::new();
     {
-        let mut stmt =
-            tx.prepare("SELECT cursor, octet_length(record) FROM network_history ORDER BY cursor")?;
-        let mut rows = stmt.query([])?;
+        let mut stmt = tx.prepare(
+            "SELECT cursor, octet_length(record), CASE WHEN features & 1 != 0 \
+             AND octet_length(record) <= ?1 THEN json_extract(record, '$.fact.phase') \
+             IN ('udp_send', 'udp_receive') ELSE 0 END FROM network_history ORDER BY cursor",
+        )?;
+        let mut rows = stmt.query([RECORD_MAX])?;
         while count > NETWORK_ROWS_MAX || bytes > NETWORK_BYTES_MAX {
             let row = rows
                 .next()?
                 .ok_or(Error::Malformed("network history size"))?;
-            through = row.get::<_, i64>(0)?;
+            let mut candidate = (row.get::<_, i64>(0)?, row.get::<_, u32>(1)?);
+            if !row.get::<_, bool>(2)? {
+                deferred.push_back(candidate);
+                if deferred.len() <= NETWORK_PAGE_SIZE {
+                    continue;
+                }
+                candidate = deferred
+                    .pop_front()
+                    .ok_or(Error::Malformed("network history size"))?;
+            }
+            evict.push(candidate.0);
             count -= 1;
             bytes = bytes
-                .checked_sub(row.get::<_, u32>(1)?)
+                .checked_sub(candidate.1)
                 .ok_or(Error::Malformed("network history size"))?;
         }
     }
-    Ok(removed + tx.execute("DELETE FROM network_history WHERE cursor <= ?1", [through])?)
+    let mut delete = tx.prepare_cached("DELETE FROM network_history WHERE cursor = ?1")?;
+    for cursor in &evict {
+        delete.execute([cursor])?;
+    }
+    Ok(removed + evict.len())
 }
 
 const INSERT: &str = "INSERT INTO network_history (boot_id, record_seq, wall_ns, features, record) \
@@ -307,14 +330,49 @@ impl Store {
         now: WallTime,
         max_bytes: u64,
     ) -> Result<usize> {
+        self.maintain_network(scope, now, max_bytes)
+            .map(|(removed, _)| removed)
+    }
+
+    /// Like [`Self::prune_network`], also reporting how many otherwise visible
+    /// rows were sacrificed for alert space. Pause does not revoke those rows.
+    pub fn maintain_network(
+        &mut self,
+        scope: &NetworkCoverage,
+        now: WallTime,
+        max_bytes: u64,
+    ) -> Result<(usize, usize)> {
         let window = window(scope, now)?;
+        // With persistence off, an empty store needs no write lock. In
+        // particular an unrelated writer is not a failed opt-out purge.
+        if window.is_none()
+            && !self
+                .conn
+                .query_row("SELECT EXISTS (SELECT 1 FROM network_history)", [], |row| {
+                    row.get::<_, bool>(0)
+                })?
+        {
+            return Ok((0, 0));
+        }
         let tx = begin(&self.conn)?;
-        let removed = match window {
-            Some(window) if fits(&tx, max_bytes)? => retain(&tx, &window)?,
-            _ => tx.execute("DELETE FROM network_history", [])?,
+        let result = match window {
+            Some(window) if fits(&tx, max_bytes)? => (retain(&tx, &window)?, 0),
+            Some(window) => {
+                let visible: u16 = tx.query_row(
+                    "SELECT count(*) FROM network_history WHERE wall_ns BETWEEN ?1 AND ?2 \
+                     AND features & ?3 = 0",
+                    [window.first, window.last, window.forbidden],
+                    |row| row.get(0),
+                )?;
+                (
+                    tx.execute("DELETE FROM network_history", [])?,
+                    usize::from(visible),
+                )
+            }
+            None => (tx.execute("DELETE FROM network_history", [])?, 0),
         };
         tx.commit()?;
-        Ok(removed)
+        Ok(result)
     }
 }
 
@@ -719,6 +777,97 @@ mod tests {
     }
 
     #[test]
+    fn rotating_udp_operations_keep_a_page_of_transitions_and_expose_evicted_cursors() {
+        let tmp = TempDir::new();
+        let mut db = store(&tmp);
+        let full = NetworkCoverage {
+            udp: true,
+            accounting: true,
+            ..scope()
+        };
+        let mut transitions: Vec<_> = (1..=64).map(record).collect();
+        let mut bind = large(2);
+        bind.fact.phase = NetPhase::UdpBind;
+        bind.fact.connection.direction = None;
+        bind.fact.connection.remote = None;
+        bind.fact.peer_source = None;
+        bind.fact.traffic = None;
+        transitions[1] = bind;
+        assert_eq!(
+            db.append_network(&transitions, &full, NOW, CAP).unwrap(),
+            NetworkAppend::Stored { removed: 0 }
+        );
+        let flood: Vec<_> = (65..=2048).map(large).collect();
+        let mut removed = 0;
+        let mut cursor = None;
+        for batch in flood.chunks(NETWORK_PAGE_SIZE) {
+            let NetworkAppend::Stored { removed: n } =
+                db.append_network(batch, &full, NOW, CAP).unwrap()
+            else {
+                panic!("unexpected live-page refusal");
+            };
+            removed += n;
+            if cursor.is_none() {
+                cursor = db
+                    .list_network(&next(None), &full, NOW)
+                    .unwrap()
+                    .next_before;
+            }
+        }
+        assert!(
+            db.list_network(&next(cursor), &full, NOW)
+                .unwrap()
+                .cursor_lost
+        );
+        let mut params = NetworkParams::default();
+        let mut retained = Vec::new();
+        loop {
+            let page = db.list_network(&params, &full, NOW).unwrap();
+            assert!(!page.cursor_lost);
+            retained.extend_from_slice(page.records.items());
+            params.before = page.next_before;
+            if params.before.is_none() {
+                break;
+            }
+        }
+        retained.reverse();
+        assert_eq!(&retained[..64], &transitions);
+        assert_eq!(&retained[64..], &flood[removed..]);
+        assert!(retained.len() <= 1024);
+        let bytes: usize = retained
+            .iter()
+            .map(|r| serde_json::to_vec(r).unwrap().len())
+            .sum();
+        assert!(bytes <= 512 * 1024);
+        assert_eq!(db.last_change().unwrap().get(), 0);
+    }
+
+    #[test]
+    fn pressure_counts_only_in_scope_unexpired_records() {
+        let tmp = TempDir::new();
+        let mut db = store(&tmp);
+        let full = NetworkCoverage {
+            udp: true,
+            accounting: true,
+            ..scope()
+        };
+        let mut expires = record(2);
+        expires.fact.wall = WallTime::from_unix_nanos(9_000_001);
+        assert_eq!(
+            db.append_network(&[record(1), expires, large(3)], &full, NOW, CAP)
+                .unwrap(),
+            NetworkAppend::Stored { removed: 0 }
+        );
+        let later = WallTime::from_unix_nanos(10_000_001);
+        let paused = NetworkCoverage {
+            paused: true,
+            ..scope()
+        };
+        assert_eq!(db.maintain_network(&paused, later, 0).unwrap(), (3, 1));
+        assert!(list(&db, &full, NOW).records.items().is_empty());
+    }
+
+    #[test]
     fn headroom_refusal_rolls_back_retention_and_never_reclaims_an_alert() {
         let tmp = TempDir::new();
         let mut db = store(&tmp);
@@ -835,6 +984,43 @@ mod tests {
         ));
         assert!(db.append_network(&[record(2)], &scope(), NOW, CAP).is_err());
         assert!(db.prune_network(&scope(), NOW, CAP).is_err());
+    }
+
+    #[test]
+    fn an_empty_opt_out_needs_no_lock_and_busy_writes_leave_the_alert_timeout_intact() {
+        let tmp = TempDir::new();
+        let mut db = store(&tmp);
+        let second = store(&tmp);
+        let writer =
+            Transaction::new_unchecked(&second.conn, TransactionBehavior::Immediate).unwrap();
+        let start = std::time::Instant::now();
+        assert_eq!(
+            db.prune_network(&NetworkCoverage::default(), NOW, CAP)
+                .unwrap(),
+            0
+        );
+        assert!(db.append_network(&[record(1)], &scope(), NOW, CAP).is_err());
+        let key = EventKey {
+            boot_id: BOOT,
+            event_id: EventId::new(1),
+        };
+        let update = |db: &mut Store| db.update_alert_bounded(key, NonZeroU32::MIN, NOW, CAP);
+        assert!(matches!(update(&mut db), Err(Error::Database(e))
+            if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "missed the alert retry window"
+        );
+        writer.rollback().unwrap();
+        assert!(matches!(update(&mut db), Err(Error::NotFound(k)) if k == key));
+        let restored: u32 = db
+            .conn
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            Duration::from_millis(u64::from(restored)),
+            crate::open::BUSY_TIMEOUT
+        );
     }
 
     #[test]
