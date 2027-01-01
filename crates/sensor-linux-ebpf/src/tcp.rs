@@ -14,7 +14,11 @@ pub const ESTABLISHED: u8 = 4;
 pub const FAILED: u8 = 5;
 pub const CLOSED: u8 = 6;
 pub const TRANSFER: u8 = 7;
+/// Both cumulative socket counters, never attributed to an I/O caller.
 pub const BYTES: u16 = 1;
+/// Exactly one positive operation result; the other field is absent.
+pub const SENT: u16 = 2;
+pub const RECEIVED: u16 = 4;
 
 /// `TCP_POLICY` bits. Set only on explicit opt-in.
 pub const ACTIVE: u32 = 1;
@@ -22,6 +26,8 @@ pub const ACCOUNTING: u32 = 2;
 pub const EVENTS: u32 = 4;
 /// The attached legacy hook also emits attempts. Fixed until deactivation.
 pub const WITH_CONNECT: u32 = 8;
+/// Readers without this bit still get the original sampled TRANSFER records.
+pub const DELTAS: u32 = 16;
 
 /// `TCP_COUNTS` indexes. Admitted minus removed at detach counts unresolved
 /// associations, not the number of sockets still open or closes lost.
@@ -54,8 +60,9 @@ pub struct Endpoints {
     pub reserved: [u8; 3],
 }
 
-/// No implicit padding. The caller and cgroup are always those observed at
-/// `started_ns`, **not** those of a task executing a later TCP transition.
+/// No implicit padding. SENT/RECEIVED identify the caller and cgroup at
+/// `at_ns`. Otherwise they are those observed at `started_ns`, **not**
+/// those of a task executing a later TCP transition.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TcpRecord {
@@ -177,22 +184,38 @@ impl TcpRecord {
             ESTABLISHED => e.state == 1,
             FAILED => e.state == 7,
             CLOSED => e.state == 7 || (e.state == 6 && self.origin != LISTEN),
-            TRANSFER => matches!(e.state, 1 | 8) && self.flags == BYTES,
+            TRANSFER => matches!(e.state, 1 | 8) && self.flags != 0,
+            _ => false,
+        };
+        let delta = matches!(self.flags, SENT | RECEIVED);
+        let valid_bytes = match self.flags {
+            0 => self.sent == 0 && self.received == 0,
+            BYTES => {
+                self.origin != LISTEN
+                    && matches!(self.phase, ESTABLISHED | TRANSFER | CLOSED | FAILED)
+            }
+            SENT => {
+                self.phase == TRANSFER
+                    && self.received == 0
+                    && (1..=i32::MAX as u64).contains(&self.sent)
+            }
+            RECEIVED => {
+                self.phase == TRANSFER
+                    && self.sent == 0
+                    && (1..=i32::MAX as u64).contains(&self.received)
+            }
             _ => false,
         };
         if !valid_phase
             || !valid_state
+            || !valid_bytes
             || self.lifetime == 0
             || self.lifetime >> 63 != 0
             || self.tgid == 0
             || self.start_boottime_ns == 0
-            || self.start_boottime_ns > self.started_ns
+            || self.started_ns == 0
+            || self.start_boottime_ns > if delta { self.at_ns } else { self.started_ns }
             || self.at_ns < self.started_ns
-            || self.flags & !BYTES != 0
-            || (self.flags == 0 && (self.sent != 0 || self.received != 0))
-            || (self.flags == BYTES
-                && (self.origin == LISTEN
-                    || !matches!(self.phase, ESTABLISHED | TRANSFER | CLOSED | FAILED)))
             || !(0..=4095).contains(&self.errno)
             || (self.errno != 0 && !matches!(self.phase, CLOSED | FAILED))
             || e.reserved != [0; 3]
@@ -266,6 +289,32 @@ pub mod tracking {
     use crate::connect::tracking::{CLOSE, Step, step};
 
     pub const LISTEN_STATE: i32 = 10;
+
+    /// A read of error metadata, a peek or a discarded/truncated read
+    /// does not establish bytes copied to the application.
+    #[inline(always)]
+    pub fn operation_bytes(result: i32, requested: u64, recv_flags: u32) -> Option<u64> {
+        const MSG_PEEK: u32 = 0x02;
+        const MSG_TRUNC: u32 = 0x20;
+        const MSG_ERRQUEUE: u32 = 0x2000;
+        if result <= 0 || recv_flags & (MSG_PEEK | MSG_TRUNC | MSG_ERRQUEUE) != 0 {
+            return None;
+        }
+        let n = result as u64;
+        (n <= requested).then_some(n)
+    }
+
+    /// Virtual finish time for this CPU: a 256-operation burst, then
+    /// 4,000 operations/s. Idle time cannot build an unbounded allowance.
+    #[inline(always)]
+    pub fn admit_delta(next: &mut u64, now: u64) -> bool {
+        const COST: u64 = 250_000;
+        if *next >= now.saturating_add(256 * COST) {
+            return false;
+        }
+        *next = (*next).max(now).saturating_add(COST);
+        true
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -376,6 +425,104 @@ mod tests {
             };
             assert!(TcpRecord::decode(&bad).is_err(), "offset {index}");
         }
+    }
+
+    #[test]
+    fn transfer_result_is_one_measured_direction_and_a_current_caller() {
+        let mut r = attempt();
+        r.endpoints.state = 1;
+        r.endpoints.local_port = 50000;
+        r.endpoints.local[..4].copy_from_slice(&[192, 0, 2, 2]);
+        r.phase = TRANSFER;
+        r.start_boottime_ns = r.started_ns + 1; // born after the connector
+        r.at_ns = r.started_ns + 3;
+        for (flags, sent, received) in [(SENT, 17, 0), (RECEIVED, 0, 18)] {
+            let good = TcpRecord {
+                flags,
+                sent,
+                received,
+                ..r
+            };
+            assert_eq!(TcpRecord::decode(&good.to_bytes()), Ok(good));
+            for bad in [
+                TcpRecord {
+                    phase: ESTABLISHED,
+                    ..good
+                },
+                TcpRecord {
+                    sent: 0,
+                    received: 0,
+                    ..good
+                },
+                TcpRecord {
+                    sent: 1,
+                    received: 2,
+                    ..good
+                },
+                TcpRecord {
+                    flags: BYTES,
+                    ..good
+                },
+                TcpRecord {
+                    flags: flags | BYTES,
+                    ..good
+                },
+                TcpRecord {
+                    flags: SENT | RECEIVED,
+                    ..good
+                },
+                TcpRecord {
+                    sent: received,
+                    received: sent,
+                    ..good
+                },
+                TcpRecord {
+                    sent: sent << 32,
+                    received: received << 32,
+                    ..good
+                },
+                TcpRecord {
+                    start_boottime_ns: good.at_ns + 1,
+                    ..good
+                },
+                TcpRecord {
+                    started_ns: 0,
+                    ..good
+                },
+            ] {
+                assert_eq!(
+                    TcpRecord::decode(&bad.to_bytes()),
+                    Err(DecodeError::Inconsistent)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn positive_partial_io_only_and_bounded_bursts() {
+        use tracking::{admit_delta, operation_bytes};
+        assert_eq!(operation_bytes(17, 8000, 0x40), Some(17));
+        assert_eq!(operation_bytes(19, 19, 0), Some(19));
+        for (result, size, flags) in [
+            (-11, 1, 0),
+            (0, 1, 0),
+            (2, 1, 0),
+            (1, 0, 0),
+            (1, 1, 0x42),
+            (1, 1, 0x20),
+            (1, 1, 0x2000),
+        ] {
+            assert_eq!(operation_bytes(result, size, flags), None);
+        }
+        let mut next = 0;
+        let now = 5_000_000_000;
+        for _ in 0..256 {
+            assert!(admit_delta(&mut next, now));
+        }
+        assert!(!admit_delta(&mut next, now));
+        assert!(admit_delta(&mut next, now + 250_000));
+        assert!(!admit_delta(&mut next, now + 250_000));
+        assert!(admit_delta(&mut next, now * 2));
     }
 
     #[test]

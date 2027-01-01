@@ -48,6 +48,9 @@ MAP(TCP_SERIAL, 6, 4, 8, 1)
 #endif
 MAP_FLAGS(TCP_STATE, TCP_TYPE, 8, 128, 16384, TCP_FLAGS)
 MAP(TCP_SAMPLE, 6, 4, 8, 256)
+#ifndef NO_TCP_BUDGET
+MAP(TCP_BUDGET, 6, 4, 8, 1)
+#endif
 MAP(TCP_EVENTS, 27, 0, 0, 1048576)
 MAP(TCP_COUNTS, 6, 4, 8, 9)
 #ifndef UDP_LEN
@@ -154,6 +157,7 @@ check readable-state 1 'map FLOW_STATE: expected max 16384 flags 16 and no pinni
 check split-lru 1 'map FLOW_STATE: expected max 16384 flags 16 and no pinning' -g -DSTATE_FLAGS=18
 check tcp-lru 1 'map TCP_STATE: type 9 key 8 value 128, expected 1 8 128' -g -DTCP_TYPE=9
 check tcp-readable 1 'map TCP_STATE: expected max 16384 flags 17 and no pinning' -g -DTCP_FLAGS=1
+check tcp-no-budget 1 'no 28-byte map definition TCP_BUDGET in section maps' -g -DNO_TCP_BUDGET
 check tcp-no-accept 1 'no program tcp_accept_ok in section fexit/inet_accept' -g -DNO_ACCEPT
 check udp-no-ring 1 'no 28-byte map definition UDP_EVENTS in section maps' -g -DNO_UDP_RING
 check udp-no-policy 1 'no 28-byte map definition UDP_POLICY in section maps' -g -DNO_UDP_POLICY

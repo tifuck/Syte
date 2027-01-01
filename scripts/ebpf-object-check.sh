@@ -55,6 +55,7 @@ TCP_POLICY:2:4:4
 TCP_SERIAL:6:4:8
 TCP_STATE:1:8:128
 TCP_SAMPLE:6:4:8
+TCP_BUDGET:6:4:8
 TCP_EVENTS:27:0:0
 TCP_COUNTS:6:4:8
 UDP_POLICY:2:4:4
@@ -142,7 +143,7 @@ for map in $MAPS; do
 	fi
 	case $name in
 	FLOW_EVENTS | TCP_EVENTS) max=1048576 flags=0 ;;
-	TCP_POLICY | TCP_SERIAL | UDP_POLICY) max=1 flags=0 ;;
+	TCP_POLICY | TCP_SERIAL | TCP_BUDGET | UDP_POLICY) max=1 flags=0 ;;
 	UDP_EVENTS) max=262144 flags=0 ;;
 	UDP_COUNTS) max=4 flags=0 ;;
 	TCP_SAMPLE) max=256 flags=0 ;;

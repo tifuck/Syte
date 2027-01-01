@@ -33,11 +33,30 @@ const OPERATIONS: [(&str, &str); 4] = [
 /// Independent permissions within an explicitly enabled TCP stream.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TcpOptions {
-    /// Sample socket byte counters at establishment, close and successful IO.
+    /// Sample socket counters on transitions and caller deltas on successful IO.
     pub accounting: bool,
     /// Also queue net.listen, net.accept and net.close in process ring order.
     /// The existing net.connect program is never duplicated.
     pub events: bool,
+}
+
+impl TcpOptions {
+    fn policy(self, connect: bool, deltas: bool) -> u32 {
+        let mut flags = abi::ACTIVE;
+        if connect {
+            flags |= abi::WITH_CONNECT;
+        }
+        if self.events {
+            flags |= abi::EVENTS;
+        }
+        if self.accounting {
+            flags |= abi::ACCOUNTING;
+            if deltas {
+                flags |= abi::DELTAS;
+            }
+        }
+        flags
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +70,13 @@ pub enum TcpPhase {
     Transfer,
 }
 
+/// Bytes accepted or copied by one successful TCP operation, not a wire total.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TcpDelta {
+    Sent(u64),
+    Received(u64),
+}
+
 /// One validated socket observation. No payload, ownership inference or
 /// reconstruction. The serial is scoped to this sensor load, not the boot.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,13 +88,15 @@ pub struct TcpFact {
     pub netns: u64,
     pub lifetime: u64,
     pub connection: Connection,
-    /// Actor of the original operation only, including on later transitions.
+    /// Caller of this delta, otherwise the actor at the original operation.
     pub process: ProcessKey,
     pub cgroup: Option<u64>,
     /// Positive socket error sampled at the transition, not syscall errno.
     pub errno: Option<i32>,
     /// Cumulative socket bytes (sent, received), not process or wire totals.
     pub bytes: Option<(u64, u64)>,
+    /// Mutually exclusive with `bytes`. The opposite direction is unmeasured.
+    pub delta: Option<TcpDelta>,
 }
 
 impl TcpFact {
@@ -76,7 +104,7 @@ impl TcpFact {
         matches!(
             self.phase,
             TcpPhase::Listen | TcpPhase::Accept | TcpPhase::Attempt
-        )
+        ) || (self.phase == TcpPhase::Transfer && self.delta.is_some())
     }
 
     /// Validated common evidence. The process on a transition is the earlier
@@ -85,10 +113,35 @@ impl TcpFact {
         if self.lifetime >> 63 != 0
             || self.wall.as_unix_nanos() == 0
             || self.connection.protocol != Protocol::Tcp
-            || (self.caller() && self.started != self.at)
+            || (self.caller() && self.delta.is_none() && self.started != self.at)
         {
             return None;
         }
+        let traffic = match (self.bytes, self.delta) {
+            (None, None) => None,
+            (Some((sent, received)), None) => Some(Traffic {
+                source: ByteSource::SocketCounter,
+                sent: Some(sent),
+                received: Some(received),
+                sent_packets: None,
+                received_packets: None,
+            }),
+            (None, Some(delta)) if self.phase == TcpPhase::Transfer => {
+                let (sent, received) = match delta {
+                    TcpDelta::Sent(n) if (1..=i32::MAX as u64).contains(&n) => (Some(n), None),
+                    TcpDelta::Received(n) if (1..=i32::MAX as u64).contains(&n) => (None, Some(n)),
+                    _ => return None,
+                };
+                Some(Traffic {
+                    source: ByteSource::Syscall,
+                    sent,
+                    received,
+                    sent_packets: None,
+                    received_packets: None,
+                })
+            }
+            _ => return None,
+        };
         let fact = NetworkFact {
             at: self.at,
             wall: self.wall,
@@ -117,13 +170,7 @@ impl TcpFact {
             ifindex: None,
             started: Some(self.started),
             errno: self.errno,
-            traffic: self.bytes.map(|(sent, received)| Traffic {
-                source: ByteSource::SocketCounter,
-                sent: Some(sent),
-                received: Some(received),
-                sent_packets: None,
-                received_packets: None,
-            }),
+            traffic,
         };
         fact.valid().then_some(fact)
     }
@@ -181,6 +228,11 @@ impl TcpFact {
             errno: (record.errno != 0).then_some(record.errno),
             bytes: (accounting && record.flags == abi::BYTES)
                 .then_some((record.sent, record.received)),
+            delta: match record.flags {
+                abi::SENT => Some(TcpDelta::Sent(record.sent)),
+                abi::RECEIVED => Some(TcpDelta::Received(record.received)),
+                _ => None,
+            },
         })
     }
 }
@@ -239,14 +291,9 @@ impl Maps {
         if policy.len() != 1 || counts.len() != counts::LEN {
             return None;
         }
-        let flags = abi::ACTIVE
-            | if connect { abi::WITH_CONNECT } else { 0 }
-            | if options.events { abi::EVENTS } else { 0 }
-            | if options.accounting {
-                abi::ACCOUNTING
-            } else {
-                0
-            };
+        // Only new objects have the delta budget map. Keep legacy socket
+        // samples usable without claiming caller accounting is available.
+        let flags = options.policy(connect, ebpf.map("TCP_BUDGET").is_some());
         let state = raw_tracepoint(ebpf, STATE).ok()?;
         state.load().ok()?;
         let link = state.attach(CONNECT).ok()?;
@@ -279,7 +326,7 @@ impl Maps {
     pub(super) fn hooks(&self) -> u64 {
         let mut bits = 1;
         for (i, link) in self.operations.iter().enumerate() {
-            if link.is_some() {
+            if link.is_some() && (i < 2 || self.flags & abi::DELTAS != 0) {
                 bits |= 2 << i;
             }
         }
@@ -302,7 +349,10 @@ impl Maps {
     /// Stop reading byte counters, here and in the state hook. `None` if the
     /// programs could not be told; a failed detach leaves an idle hook.
     pub(super) fn stop_accounting(&mut self, ebpf: &mut Ebpf) -> Option<bool> {
-        let flags = self.flags & !abi::ACCOUNTING;
+        if self.state.is_none() {
+            return Some(true);
+        }
+        let flags = self.flags & !(abi::ACCOUNTING | abi::DELTAS);
         self.policy.set(0, &flags, 0).ok()?;
         self.flags = flags;
         let mut ok = true;
@@ -368,6 +418,7 @@ pub struct TcpStatus {
     pub state: bool,
     pub listen: bool,
     pub accept: bool,
+    /// Successful send/receive hooks with caller delta support, not just counters.
     pub send_sample: bool,
     pub recv_sample: bool,
     pub revoked: bool,
@@ -400,7 +451,7 @@ impl ExecCounters {
         self.tcp.revoked.store(true, Ordering::Release);
     }
 
-    /// Stop socket byte counters for this run, in the programs at the reader's
+    /// Stop socket counters and caller deltas, in the programs at the reader's
     /// next pass and here at once. Lifetimes and events go on.
     pub fn disable_tcp_accounting(&self) {
         self.tcp.totals_revoked.store(true, Ordering::Release);
@@ -492,8 +543,13 @@ impl ExecSensor {
         let c = &self.counters.tcp;
         if !c.revoked.load(Ordering::Acquire) {
             c.settled.store(false, Ordering::Release);
-            let hooks = source.attach_tcp(out.options);
-            let expected = if out.options.accounting { 31 } else { 7 };
+            let mut options = out.options;
+            if c.totals_revoked.load(Ordering::Acquire) {
+                options.accounting = false;
+                c.totals_stopped.store(true, Ordering::Relaxed);
+            }
+            let hooks = source.attach_tcp(options);
+            let expected = if options.accounting { 31 } else { 7 };
             if hooks != expected {
                 ExecCounters::add(&c.attach_failed, 1);
             }
@@ -593,7 +649,7 @@ impl ExecSensor {
 
 #[cfg(test)]
 mod tests {
-    use syte_sensor_linux_ebpf::connect::AF_INET6;
+    use syte_sensor_linux_ebpf::connect::{AF_INET, AF_INET6};
 
     use super::*;
 
@@ -666,6 +722,139 @@ mod tests {
         );
         transfer.connection.protocol = Protocol::Udp;
         assert!(transfer.into_network().is_none());
+    }
+
+    #[test]
+    fn deltas_require_both_consent_and_support() {
+        let mut options = TcpOptions::default();
+        assert_eq!(options.policy(false, true), abi::ACTIVE);
+        options.events = true;
+        let base = abi::ACTIVE | abi::WITH_CONNECT | abi::EVENTS;
+        assert_eq!(options.policy(true, true), base);
+        options.accounting = true;
+        assert_eq!(options.policy(true, false), base | abi::ACCOUNTING);
+        assert_eq!(
+            options.policy(true, true),
+            base | abi::ACCOUNTING | abi::DELTAS
+        );
+    }
+
+    #[test]
+    fn shared_socket_deltas_identify_callers_not_the_originator() {
+        let decode = |r: TcpRecord, accounting| {
+            let record = TcpRecord::decode(&r.to_bytes()).unwrap();
+            TcpFact::convert(record, WallTime::from_unix_nanos(99), accounting)
+        };
+        for (family, origin, direction, local, peer) in [
+            (
+                AF_INET,
+                abi::ATTEMPT,
+                Direction::Outbound,
+                "192.0.2.1:30000",
+                "192.0.2.2:443",
+            ),
+            (
+                AF_INET6,
+                abi::ACCEPT,
+                Direction::Inbound,
+                "[2001:db8::1]:30000",
+                "[2001:db8::2]:443",
+            ),
+        ] {
+            let mut ep = abi::Endpoints {
+                family,
+                netns: 19,
+                protocol: 6,
+                local_port: 30000,
+                remote_port: 443,
+                state: 1,
+                ..Default::default()
+            };
+            if family == AF_INET {
+                ep.local[..4].copy_from_slice(&[192, 0, 2, 1]);
+                ep.remote[..4].copy_from_slice(&[192, 0, 2, 2]);
+            } else {
+                ep.local = "2001:db8::1"
+                    .parse::<std::net::Ipv6Addr>()
+                    .unwrap()
+                    .octets();
+                ep.remote = "2001:db8::2"
+                    .parse::<std::net::Ipv6Addr>()
+                    .unwrap()
+                    .octets();
+            }
+            let counter = TcpRecord {
+                abi: abi::TCP_ABI,
+                phase: abi::TRANSFER,
+                origin,
+                flags: abi::BYTES,
+                lifetime: 17,
+                at_ns: 51_000_000,
+                started_ns: 20_000_000,
+                start_boottime_ns: 10_000_000,
+                tgid: 42,
+                cgroup: 8,
+                endpoints: ep,
+                sent: 197,
+                received: 1543,
+                ..Default::default()
+            };
+            let old = decode(counter, true).unwrap();
+            assert!(!old.caller());
+            assert_eq!((old.bytes, old.delta), (Some((197, 1543)), None));
+            let old = old.into_network().unwrap();
+            assert_eq!(old.actor, NetActor::Originator);
+            assert_eq!(old.traffic.unwrap().source, ByteSource::SocketCounter);
+            for (flags, pid, sent, received) in [
+                (abi::SENT, 44, Some(197), None),
+                (abi::RECEIVED, 45, None, Some(1543)),
+            ] {
+                let r = TcpRecord {
+                    flags,
+                    tgid: pid,
+                    start_boottime_ns: 31_000_000,
+                    cgroup: 9,
+                    sent: sent.unwrap_or_default(),
+                    received: received.unwrap_or_default(),
+                    ..counter
+                };
+                assert!(decode(r, false).is_none());
+                let raw = decode(r, true).unwrap();
+                assert!(raw.caller());
+                assert_eq!(raw.bytes, None);
+                let mut mixed = raw.clone();
+                mixed.bytes = Some((197, 1543));
+                assert!(mixed.into_network().is_none());
+                let fact = raw.into_network().unwrap();
+                assert_eq!(
+                    (fact.phase, fact.actor),
+                    (NetPhase::Transfer, NetActor::Caller)
+                );
+                assert_eq!(fact.process, Some(ProcessKey::new(pid, 30_000_000)));
+                assert_eq!(fact.cgroup, Some(9));
+                assert_eq!(
+                    fact.socket,
+                    Some(SocketKey {
+                        netns: 19,
+                        lifetime: 17
+                    })
+                );
+                assert_eq!((fact.started, fact.at), (old.started, old.at));
+                assert_eq!(fact.connection.direction, Some(direction));
+                assert_eq!(fact.connection.local, Some(local.parse().unwrap()));
+                assert_eq!(fact.connection.remote, Some(peer.parse().unwrap()));
+                assert_eq!(
+                    fact.traffic,
+                    Some(Traffic {
+                        source: ByteSource::Syscall,
+                        sent,
+                        received,
+                        sent_packets: None,
+                        received_packets: None,
+                    })
+                );
+            }
+        }
     }
 
     #[test]

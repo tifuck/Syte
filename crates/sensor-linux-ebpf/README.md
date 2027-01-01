@@ -78,11 +78,23 @@ Programs and record layouts:
   120-byte `TCP_ABI` records, with socket namespace inode, a per-load serial
   (per-CPU sequence plus CPU, high bit clear), caller key, optional cgroup,
   boot times and IPv4/IPv6 endpoints. No interface or container is inferred.
-  With accounting, successful `tcp_sendmsg`/`tcp_recvmsg` returns permit a
-  socket counter sample at most once per second per CPU and serial bucket
-  (256 buckets); collisions can defer samples. Establishment and terminal
-  reads are separate. Readable establishment counters allow a linked
-  baseline; an accept alone is not a zero-byte baseline.
+  With accounting and `TCP_POLICY.DELTAS`, each positive `tcp_sendmsg` or
+  `tcp_recvmsg` result on a verified tracked file socket can produce a
+  `TRANSFER`. `SENT` or `RECEIVED` identifies the one measured field and
+  the caller and cgroup **at return**, not the earlier connector/acceptor.
+  Connection direction does not change for a read or write. Only these
+  FEXIT hooks count, not also their IPv4/IPv6 wrappers or locked callees.
+  They require function argument helpers. No peeks, error queue, truncated
+  reads, workers, pre-attachment sockets, EOF or guessed requested sizes.
+  Paths bypassing these hooks (e.g. splice reads) are not measured.
+  `TCP_BUDGET` limits deltas to a 256-operation burst then 4,000/s per CPU;
+  deltas also yield above half of `TCP_EVENTS` unread. Both refusals count
+  as `LOST`. Deltas never enter the ordered process ring.
+  Older accounting readers without `DELTAS` receive a socket counter sample
+  instead, at most once per second per CPU and serial bucket (256 buckets);
+  collisions can defer samples. In both modes establishment and terminal
+  reads are independent cumulative `BYTES` records, not caller transfers.
+  A readable establishment gives a baseline; an accept alone does not.
   With event output enabled, listen, accept and close also use the ordered
   process ring while at most one quarter is unread. `TCP_COUNTS` separates
   admissions, removals, refusals, known misses, invalid transitions, each
