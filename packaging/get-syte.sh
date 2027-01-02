@@ -53,7 +53,7 @@ while [ $# -gt 0 ]; do
 		--desktop) [ -z "$mode" ] || usage; mode=desktop; shift ;;
 		--dry-run) dry=yes; shift ;;
 		--network-profile)
-			[ -z "$network_profile" ] && [ "${2-}" = recommended ] || usage
+			if [ -n "$network_profile" ] || [ "${2-}" != recommended ]; then usage; fi
 			network_profile=$2; shift 2 ;;
 		--user|--version|--pubkey|--repo|--base-url|--insecure-sha256)
 			[ $# -ge 2 ] || usage

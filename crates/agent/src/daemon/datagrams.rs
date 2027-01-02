@@ -135,19 +135,14 @@ impl CounterSource for Datagrams {
                 out.push(Counter { name, value });
             }
         }
-        // Only where answers are collected. `network.list` has the rest.
-        if self.answers {
-            let state = self.state();
-            let matched = state.dns.counts.matched;
-            drop(state);
-            for (name, value) in [
-                ("network.dns.matched", matched),
-                ("network.dns.lost", self.dns_losses()),
-            ] {
-                if let Ok(name) = Ident::new(name) {
-                    out.push(Counter { name, value });
-                }
-            }
+        // Keep losses in the bounded status list; matched answers are in `network.list`.
+        if self.answers
+            && let Ok(name) = Ident::new("network.dns.lost")
+        {
+            out.push(Counter {
+                name,
+                value: self.dns_losses(),
+            });
         }
     }
 
