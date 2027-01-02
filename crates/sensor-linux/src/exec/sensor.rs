@@ -39,6 +39,7 @@
 //!   a second and at stop. Kernel losses never reach `seen`.
 
 mod flows;
+pub mod raw;
 mod records;
 pub mod tcp;
 pub mod udp;

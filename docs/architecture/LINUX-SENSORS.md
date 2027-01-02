@@ -1023,7 +1023,7 @@ address or link to a later connection follows.
 `network.list` holds at most 64 question/answer rows, questions for up to
 five minutes and answers no longer than TTL or 60 seconds from the question.
 Packet pause or scope loss revokes that window, not unrelated TCP evidence.
-`network.dns.matched` counts matched addresses. `network.dns.lost` counts
+`status` reports `network.dns.lost`, which counts
 refused questions, ambiguity, expiry, drops and gaps. An unsupported or
 unsolicited reply alone is not a loss. A refused reply can preclude an
 address link without invalidating an independently verified question.

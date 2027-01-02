@@ -155,6 +155,9 @@
 .alert-page .alert-content { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap); }
 .alert-page .alert-object code { white-space: pre-wrap; font-size: 13px; }
 .alert-page .alert-guidance { max-width: 76ch; }
+.alert-page .alert-network { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin-top: 10px; }
+.alert-page .alert-network p { flex: 1 1 30ch; }
+.alert-page .alert-network button { color: var(--accent); }
 .alert-page .alert-section header { justify-content: space-between; margin-bottom: 4px; }
 .alert-page .alert-section p + p, .alert-page .alert-section dl + p { margin-top: 6px; }
 .alert-page .alert-section > h3, .alert-page .alert-facts .alert-section { margin-top: var(--gap); }

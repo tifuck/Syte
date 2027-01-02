@@ -3,7 +3,7 @@
 // CO-RE field reads for the production exec program (P1.3.1, ADR-0010)
 // and the fork, exit (P1.3.2) and connect (P2.2.1) programs of the same
 // object, src/exec_sensor.rs. Reads only: no maps, no helpers beyond
-// bpf_probe_read_kernel inside the read macros, and no decisions beyond
+// kernel probe reads inside the read macros, and no decisions beyond
 // stopping at the first failed read. Pointers that may be NULL (the
 // controlling terminal, a descriptor's file, a socket) are returned to
 // Rust, which decides whether to follow them. Each function returns 0 or
@@ -90,6 +90,38 @@ int am_exec_filename_loc(const void *ctx, __u32 *out)
 	const struct trace_event_raw_sched_process_exec *r = ctx;
 
 	return BPF_CORE_READ_INTO(out, r, __data_loc_filename);
+}
+
+// Host network namespace checks for the optional raw socket and device hooks.
+int am_raw_netns(const void *task, __u32 *out)
+{
+	const struct task_struct *t = task;
+
+	return BPF_CORE_READ_INTO(out, t, nsproxy, net_ns, ns.inum);
+}
+
+struct am_promisc {
+	__u32 netns, references, flags;
+};
+
+int am_promisc_state(const void *device, struct am_promisc *out)
+{
+	const struct net_device *dev = device;
+	int err = BPF_CORE_READ_INTO(&out->netns, dev, nd_net.net, ns.inum);
+
+	if (err)
+		return err;
+	err = BPF_CORE_READ_INTO(&out->references, dev, promiscuity);
+	if (err)
+		return err;
+	return BPF_CORE_READ_INTO(&out->flags, dev, flags);
+}
+
+int am_promisc_name(const void *device, char *out)
+{
+	const struct net_device *dev = device;
+
+	return bpf_core_read_str(out, 16, &dev->name);
 }
 
 // task->group_leader->start_boottime.

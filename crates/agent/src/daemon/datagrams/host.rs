@@ -11,9 +11,12 @@ const LIMIT: usize = 32;
 const INVALID: io::ErrorKind = io::ErrorKind::InvalidData;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) struct Local {
+pub(in crate::daemon) struct Local {
     pub index: i32,
     pub ip: IpAddr,
+    pub kind: u16,
+    // Keep excluded addresses in the snapshot: they are not remote peers.
+    pub excluded: Option<&'static str>,
 }
 
 fn small(path: impl AsRef<Path>, limit: u64) -> io::Result<String> {
@@ -106,22 +109,31 @@ impl std::fmt::Display for Gap {
 
 impl std::error::Error for Gap {}
 
-pub(super) fn reason(error: &io::Error) -> &'static str {
+pub(in crate::daemon) fn reason(error: &io::Error) -> &'static str {
     match error.get_ref().and_then(|e| e.downcast_ref::<Gap>()) {
         Some(gap) => gap.0,
         None => "packet capture or local interface check failed",
     }
 }
 
-fn interface(kind: &str, forwarding: bool, bridged: bool) -> io::Result<bool> {
-    let gap = match kind {
-        _ if forwarding => "IP forwarding enabled",
-        _ if bridged => "bridge or enslaved interface present",
-        "1" => return Ok(false),  // ARPHRD_ETHER
-        "772" => return Ok(true), // ARPHRD_LOOPBACK
-        _ => "unsupported link type",
-    };
-    Err(io::Error::other(Gap(gap)))
+pub(in crate::daemon) const LOOPBACK: u16 = 772;
+
+// Linux ARPHRD_NONE (TUN, WireGuard), PPP, TUNNEL, TUNNEL6, SIT, IPGRE, IP6GRE.
+// Only the IP packet on the addressed point-to-point device is in scope.
+fn tunnel(kind: u16) -> bool {
+    matches!(kind, 65534 | 512 | 768 | 769 | 776 | 778 | 823)
+}
+
+fn excluded(kind: u16, flags: u32, forwarding: bool, bridged: bool) -> Option<&'static str> {
+    const POINT_TO_POINT_NO_ARP: u32 = 0x10 | 0x80;
+    match kind {
+        _ if bridged => Some("bridge or enslaved interface present"),
+        LOOPBACK => None,
+        _ if forwarding => Some("IP forwarding enabled"),
+        1 => None, // ARPHRD_ETHER
+        k if tunnel(k) && flags & POINT_TO_POINT_NO_ARP == POINT_TO_POINT_NO_ARP => None,
+        _ => Some("unsupported link type"),
+    }
 }
 
 // SIOCGIFCONF supplies an address label, not necessarily the device name.
@@ -136,24 +148,48 @@ fn matches_device(label: &str, name: &str) -> bool {
 }
 
 fn verified(mut result: Vec<Local>, expected: usize) -> io::Result<Vec<Local>> {
-    result.sort_unstable_by_key(|local| local.ip);
+    result.sort_unstable_by_key(|local| (local.ip, local.index));
     if result.len() != expected {
         return Err(io::Error::other(Gap(
             "unmatched interface or address label",
         )));
     }
-    if result.is_empty() || result.windows(2).any(|pair| pair[0].ip == pair[1].ip) {
+    for group in result.chunk_by_mut(|a, b| a.ip == b.ip) {
+        if group.len() > 1 {
+            for local in group {
+                local.excluded = Some("ambiguous local address");
+            }
+        }
+    }
+    if result.iter().all(|local| local.excluded.is_some()) {
+        let reason = result.first().and_then(|local| local.excluded);
         return Err(io::Error::other(Gap(
-            "missing or ambiguous local addresses",
+            reason.unwrap_or("missing local addresses")
         )));
     }
     Ok(result)
 }
 
-pub(super) fn snapshot(fd: &OwnedFd) -> io::Result<Vec<Local>> {
+fn forwarding(name: &str, ipv6: bool) -> io::Result<[bool; 2]> {
+    let v4 = small(format!("/proc/sys/net/ipv4/conf/{name}/forwarding"), 8)?.trim() != "0";
+    if !ipv6 {
+        return Ok([v4, false]);
+    }
+    let base = format!("/proc/sys/net/ipv6/conf/{name}");
+    let v6 = small(format!("{base}/forwarding"), 8)?.trim() != "0";
+    // Newer kernels can enable forwarding per device even when 'all' is off.
+    let forced = match small(format!("{base}/force_forwarding"), 8) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        result => result?.trim() != "0",
+    };
+    Ok([v4, v6 || forced])
+}
+
+pub(in crate::daemon) fn snapshot(fd: &OwnedFd) -> io::Result<Vec<Local>> {
     let v4 = ipv4(fd)?;
     let v6 = ipv6()?;
     let mut result = Vec::new();
+    let mut routed = forwarding("all", !v6.is_empty())?;
     for (n, entry) in fs::read_dir("/sys/class/net")?.enumerate() {
         if n == LIMIT {
             return Err(INVALID.into());
@@ -163,24 +199,25 @@ pub(super) fn snapshot(fd: &OwnedFd) -> io::Result<Vec<Local>> {
         let path = entry.path();
         // A forwarded packet can carry the host's own source after SNAT.
         // Check every ingress device, even ones with no assigned address.
-        let mut forwarding = false;
-        for family in ["ipv4", "ipv6"] {
-            if family == "ipv6" && v6.is_empty() {
-                continue;
-            }
-            let flag = format!("/proc/sys/net/{family}/conf/{name}/forwarding");
-            if small(flag, 8)?.trim() != "0" {
-                forwarding = true;
-                break;
-            }
-        }
+        let ingress = forwarding(&name, !v6.is_empty())?;
+        routed[0] |= ingress[0];
+        routed[1] |= ingress[1];
         let bridged = path.join("bridge").try_exists()? || path.join("master").try_exists()?;
         let index = small(path.join("ifindex"), 16)?
             .trim()
             .parse::<i32>()
             .map_err(|_| INVALID)?;
-        let kind = small(path.join("type"), 16)?;
-        let loopback = interface(kind.trim(), forwarding, bridged)?;
+        let kind = small(path.join("type"), 16)?
+            .trim()
+            .parse()
+            .map_err(|_| INVALID)?;
+        let flags = if tunnel(kind) {
+            let flags = small(path.join("flags"), 16)?;
+            u32::from_str_radix(flags.trim().strip_prefix("0x").ok_or(INVALID)?, 16)
+                .map_err(|_| INVALID)?
+        } else {
+            0
+        };
         let ips = v4
             .iter()
             .filter(|(dev, _)| matches_device(dev, &name))
@@ -191,13 +228,22 @@ pub(super) fn snapshot(fd: &OwnedFd) -> io::Result<Vec<Local>> {
                     .map(|(_, ip)| IpAddr::V6(*ip)),
             );
         for ip in ips {
-            if index <= 0 || ip.is_loopback() != loopback || result.len() == LIMIT {
+            if index <= 0 || ip.is_loopback() != (kind == LOOPBACK) || result.len() == LIMIT {
                 return Err(INVALID.into());
             }
-            result.push(Local { index, ip });
+            result.push((index, ip, kind, flags, bridged));
         }
     }
-    verified(result, v4.len() + v6.len())
+    let locals = result
+        .into_iter()
+        .map(|(index, ip, kind, flags, bridged)| Local {
+            index,
+            ip,
+            kind,
+            excluded: excluded(kind, flags, routed[usize::from(ip.is_ipv6())], bridged),
+        })
+        .collect();
+    verified(locals, v4.len() + v6.len())
 }
 
 #[cfg(test)]
@@ -214,6 +260,8 @@ mod tests {
         let local = Local {
             index: 1,
             ip: Ipv4Addr::LOCALHOST.into(),
+            kind: LOOPBACK,
+            excluded: None,
         };
         assert!(verified(vec![local], 1).is_ok());
         assert!(verified(vec![local], 2).is_err());
@@ -221,15 +269,50 @@ mod tests {
     }
 
     #[test]
+    fn mixed_topology_excludes_only_unproven_endpoints() {
+        for kind in [65534, 512, 768, 769, 776, 778, 823] {
+            assert_eq!(excluded(kind, 0x90, false, false), None);
+            for flags in [0x10, 0x80] {
+                assert!(excluded(kind, flags, false, false).is_some());
+            }
+            assert!(excluded(kind, 0x90, true, false).is_some());
+            assert!(excluded(kind, 0x90, false, true).is_some());
+        }
+        let local = Local {
+            index: 1,
+            ip: Ipv4Addr::LOCALHOST.into(),
+            kind: LOOPBACK,
+            excluded: excluded(LOOPBACK, 0, true, false),
+        };
+        let bridge = Local {
+            index: 2,
+            ip: Ipv4Addr::new(192, 0, 2, 1).into(),
+            kind: 1,
+            excluded: excluded(1, 0, false, true),
+        };
+        let duplicate = Local {
+            index: 3,
+            excluded: None,
+            ..bridge
+        };
+        let addresses = verified(vec![bridge, local, duplicate], 3).unwrap();
+        assert_eq!(addresses[0], local);
+        assert!(addresses[0].excluded.is_none());
+        assert!(addresses[1..].iter().all(|a| a.excluded.is_some()));
+        assert!(verified(vec![bridge], 1).is_err());
+    }
+
+    #[test]
     fn topology_gaps_have_only_fixed_diagnostics() {
-        assert!(!interface("1", false, false).unwrap());
-        assert!(interface("772", false, false).unwrap());
+        assert_eq!(excluded(1, 0, false, false), None);
+        assert_eq!(excluded(LOOPBACK, 0, false, false), None);
         for (kind, forwarding, bridged, expected) in [
-            ("1", true, false, "IP forwarding enabled"),
-            ("1", false, true, "bridge or enslaved interface present"),
-            ("65534", false, false, "unsupported link type"),
+            (1, true, false, "IP forwarding enabled"),
+            (1, false, true, "bridge or enslaved interface present"),
+            (65534, false, false, "unsupported link type"),
         ] {
-            let error = interface(kind, forwarding, bridged).unwrap_err();
+            let gap = excluded(kind, 0, forwarding, bridged).unwrap();
+            let error = io::Error::other(Gap(gap));
             assert_eq!(reason(&error), expected);
         }
         let error = io::Error::other("untrusted detail");

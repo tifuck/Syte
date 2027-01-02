@@ -243,7 +243,11 @@ impl Feed {
     /// rest of its reload. Returns whether there were any. Opt-ins it adds
     /// wait for a restart.
     pub(crate) fn narrow(&self, file: &Config) -> bool {
-        let changed = self.network.narrows(file);
+        let changed = self.network.narrows(file)
+            || self
+                .control
+                .as_ref()
+                .is_some_and(|c| c.narrows_baselines(file));
         if changed {
             self.follow(file);
         }
@@ -389,10 +393,11 @@ impl Bridge {
         self.follow_scope();
         // Read before the channel is emptied, for SendProof::check.
         let sends = self.exec.as_ref().map(|exec| exec.udp());
+        let reads = sends.as_ref().is_some_and(receives);
         let mut taken = 0;
         for fact in first.into_iter().chain(facts.try_iter().take(FACTS)) {
             taken += 1;
-            self.accept(fact, boot_ns());
+            self.accept(fact, boot_ns(), reads);
         }
         let drained = taken < FACTS;
         self.read_notes();
@@ -423,26 +428,25 @@ impl Bridge {
         }
     }
 
-    fn accept(&mut self, fact: NetworkFact, now: u64) {
-        if fact.phase == NetPhase::UdpSend
-            && let Some(datagrams) = &self.datagrams
-        {
-            match send(&fact) {
-                Send::Dns(send) => datagrams.observe_dns_send(send),
-                Send::Other => {}
-                Send::Unknown => self.proof.uncertain(&fact, now),
-            }
-        } else if fact.phase == NetPhase::UdpReceive
-            && fact.peer_evidence().is_some_and(|peer| peer.port() == 53)
+    fn accept(&mut self, fact: NetworkFact, now: u64, reads: bool) {
+        if self.host
+            && matches!(fact.phase, NetPhase::UdpSend | NetPhase::UdpReceive)
             && let Some(datagrams) = &self.datagrams
         {
             let policy = self.network.policy();
-            if policy.generation == self.generation
-                && policy.active
-                && policy.dns
-                && policy.accounting
-            {
-                datagrams.observe_dns_receive(&fact);
+            if policy.generation == self.generation && policy.active && policy.dns {
+                if fact.phase == NetPhase::UdpSend {
+                    match send(&fact) {
+                        Send::Dns(send) => datagrams.observe_dns_send(send),
+                        Send::Other => {}
+                        Send::Unknown => self.proof.uncertain(&fact, now),
+                    }
+                } else if policy.accounting
+                    && reads
+                    && fact.connection.remote.is_none_or(|peer| peer.port() == 53)
+                {
+                    datagrams.observe_dns_receive(&fact);
+                }
             }
         }
         if self.held.len() == FACTS
@@ -554,6 +558,7 @@ impl Bridge {
             .datagrams
             .as_ref()
             .is_some_and(|d| d.dns_epoch().is_some());
+        sample.capture_partial = self.datagrams.as_ref().is_some_and(|d| d.partial());
         sample.dns_lost = lost != 0;
         sample.sends_complete = self.proof.current(&sample.packets, now);
         if first {
@@ -726,6 +731,13 @@ fn current(root: &Path, key: ProcessKey) -> Option<FileId> {
     enrich(root, key, Some(id)).ok().map(|_| id)
 }
 
+// The receive hook follows its send hook in udp::HOOKS. A partial set
+// cannot prove that a competing read on the same socket was absent.
+fn receives(s: &udp::Snapshot) -> bool {
+    let required = UDP_SENDS | (UDP_SENDS << 1);
+    !s.revoked && s.attached & required == required
+}
+
 enum Send {
     Dns(dns::DnsSend),
     Other,
@@ -734,6 +746,9 @@ enum Send {
 }
 
 fn send(f: &NetworkFact) -> Send {
+    if f.phase != NetPhase::UdpSend || f.peer_source.is_none() || !f.valid() {
+        return Send::Unknown;
+    }
     let Some(remote) = f.connection.remote else {
         return Send::Unknown;
     };
@@ -758,9 +773,7 @@ fn send(f: &NetworkFact) -> Send {
         remote,
         bytes,
         requester: f.process,
-        message_peer: f.peer_source == Some(PeerSource::Message)
-            && f.actor == NetActor::Caller
-            && f.valid(),
+        message_peer: f.peer_source == Some(PeerSource::Message) && f.actor == NetActor::Caller,
     })
 }
 
@@ -836,9 +849,14 @@ impl SendProof {
     /// Whether `row`'s caller could be mistaken for the sender of an
     /// uncertain send from the same local port.
     fn contested(&self, row: &dns::DnsEvidence) -> bool {
-        self.uncertain
-            .get(&(row.netns, row.local.port()))
-            .is_some_and(|at| at.saturating_add(dns::SEND_SKEW) >= row.query_at.as_nanos())
+        let first = row
+            .paired_at
+            .map_or(row.query_at, |at| at.min(row.query_at));
+        first.as_nanos().saturating_sub(self.doubted) < dns::SEND_SKEW
+            || self
+                .uncertain
+                .get(&(row.netns, row.local.port()))
+                .is_some_and(|at| at.saturating_add(dns::SEND_SKEW) >= first.as_nanos())
     }
 
     fn gap(s: &udp::Snapshot, prior: &udp::Snapshot) -> bool {

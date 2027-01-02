@@ -1,3 +1,5 @@
+mod correlated;
+
 use std::net::Ipv4Addr;
 
 use syte_common::{

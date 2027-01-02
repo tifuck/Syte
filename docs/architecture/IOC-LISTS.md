@@ -45,15 +45,35 @@ authors.
 ### Approved network indicators
 
 This is a separate opt-in input for [network audit](DETECTION.md#network-audit),
-not a third directory for the ordinary loader. No provider or feed. The
-[approval contract](../../crates/agent/NETWORK-SOURCES.md) pins operator
-files by digest, source, terms and publication and expiry times (maximum
-30 days). Load at most 16 named `local-` lists, 2 MiB and 32,768 lines
+not a third directory for the ordinary loader. No provider, bundled feed
+or automatic download. The [approval contract](../../crates/agent/NETWORK-SOURCES.md)
+pins operator files by digest, source, terms and publication and expiry
+times (maximum 30 days for manual pins). Load at most 16 named `local-`
+lists, 2 MiB and 32,768 lines
 combined. Domain files additionally require DNS permission. Replace files
 atomically and reload; there is no watcher. A failed source load leaves no
 approved set for that source, not the last known good one. Reload a valid
 configuration to apply changes. A scope cut can reload indicators before
 a replacement ruleset is refused.
+
+The alternative [signed offline import](../../crates/agent/NETWORK-SOURCES.md#signed-offline-indicator-import)
+uses the same in-house licence, not a general third-party ingestion path.
+The administrator approves an exact manifest digest. A separate local
+utility verifies the detached minisign signature with the update trust
+roots, then enforces a monotonic edition, minimum agent version, publication
+window (maximum 24 hours), sizes and hashes. A single protected receipt
+selects immutable content-addressed files; it is the operator authorization,
+not the staging directory. Removal is by full replacement or a withdrawal
+tombstone retaining the edition floor. Never infer authorization from a
+release, a list header or an ordinary IOC match. The daemon revalidates
+approved bytes on reload and never invokes a verifier or updater.
+
+Imported lists allow exact IP hosts and exact DNS names only. Reject
+special-use address ranges and duplicate canonical claims. Review shared
+hosting and reassignment independently; a hit is an observation, not a
+verdict. `Hit.publication` binds the edition, manifest and signer fingerprints
+alongside list-specific provenance in the engine. These fingerprints are not
+new alert, status or retained-history fields.
 
 Check `network_indicators` separately from ordinary list counts.
 `approved_lists_loaded` is not proof of a hit. Detector, idle and status
@@ -63,7 +83,7 @@ or a clock fault can revoke a publication until a fresh authorized reload.
 An idle clock fault is not a lost match. Lookup rechecks validity; a missing clock,
 expired coverage or ambiguous best match is a gap, not a negative. Prefer
 the most specific active prefix (mapped IPv4 as IPv4), or an exact ASCII
-question before the longest `*.` suffix. A wildcard requires a subdomain,
+question before the longest `*.` suffix for manual pins. A wildcard requires a subdomain,
 not the bare suffix. Names are case-insensitive; ignore one trailing dot.
 Never infer a domain from an IP, response or later connection.
 

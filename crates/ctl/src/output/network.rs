@@ -364,6 +364,53 @@ fn activity(out: &mut String, page: &NetworkPage, filter: &NetworkFilter) {
     }
 }
 
+fn packets(out: &mut String, page: &NetworkPage, filter: &NetworkFilter) {
+    let Some(window) = &page.packets else { return };
+    let _ = writeln!(
+        out,
+        "Host packets: since_ns={} checked_ns={} expires_ns={} partial_topology={} kernel_dropped={} rejected={} omitted={}\n\
+         Fixed unicast headers only; measured host copies, not wire totals or proof of delivery. No caller attribution.",
+        window.since.as_nanos(),
+        window.checked.as_nanos(),
+        window.expires(),
+        window.partial,
+        window.kernel_dropped,
+        window.rejected,
+        window.omitted
+    );
+    if filter.process.is_some() {
+        out.push_str("  Omitted under process filter\n");
+    } else if window.peers.items().is_empty() {
+        out.push_str("  No packet groups measured in this window\n");
+    } else {
+        for row in window.peers.items() {
+            if filter.direction.is_some_and(|d| d != row.direction)
+                || filter.protocol.as_ref().is_some_and(|p| {
+                    !matches!((p, row.protocol), (Protocol::Tcp, 6) | (Protocol::Udp, 17))
+                })
+            {
+                continue;
+            }
+            let name = match row.protocol {
+                1 => "ICMP",
+                58 => "ICMPv6",
+                6 => "TCP",
+                17 => "UDP",
+                _ => "IP",
+            };
+            let _ = write!(
+                out,
+                "  {name} protocol={} {} peer={} ifindex={} packets={}",
+                row.protocol, row.direction, row.peer, row.ifindex, row.count
+            );
+            if let Some([kind, code]) = row.icmp {
+                let _ = write!(out, " type={kind} code={code}");
+            }
+            out.push('\n');
+        }
+    }
+}
+
 fn dns(out: &mut String, page: &NetworkPage, filter: &NetworkFilter) {
     if filter.protocol.is_some() || filter.direction.is_some() {
         out.push_str("DNS omitted: no protocol or direction field to filter\n");
@@ -508,6 +555,7 @@ pub fn network(page: &NetworkPage, filter: &NetworkFilter) -> String {
         traffic(&mut out, page, filter);
     }
     running_totals(&mut out, page, filter);
+    packets(&mut out, page, filter);
     activity(&mut out, page, filter);
     if c.dns {
         dns(&mut out, page, filter);

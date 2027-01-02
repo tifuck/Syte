@@ -1,13 +1,14 @@
 //! Local SQLite storage: alerts with their event context, incidents, FIM
 //! baseline, first-seen records, scan history, quarantine index, allowlists
-//! the action audit and opt-in network history.
+//! the action audit and opt-in network history and caller-image baselines.
 //!
 //! One [`Store`] owns one SQLite connection to `store.db` in the agent's
 //! state directory. The API is synchronous: every call blocks the calling
 //! thread until SQLite returns, and the agent decides which thread that is.
 //! A writer holds the database lock for one transaction: at most one alert
 //! with 32 cited events and their links, one prune batch, 256 executable
-//! paths or 64 socket records with history retention, plus one `fsync`.
+//! paths, 64 socket records with history retention, or 256 network projections
+//! with up to 512 retained minute aggregates, plus one `fsync`.
 //! Other connections wait up to 5 s for it.
 //! The rolling event window is not stored; it stays in memory.
 //!
@@ -24,6 +25,7 @@
 mod alerts;
 mod allowlists;
 mod audit;
+mod baselines;
 mod error;
 mod first_seen;
 mod incidents;
@@ -53,6 +55,7 @@ pub use allowlists::{
     NewAllowlistEntry, StoredAllowlistEntry,
 };
 pub use audit::{ACTION_AUDIT_PAGE_MAX, ActionAuditRecord, AuditAllowlist, AuditedAction};
+pub use baselines::{BASELINE_BATCH_MAX, NetworkBaselines, NetworkObservation, NetworkPrior};
 pub use error::{Error, Result};
 pub use first_seen::{
     EXE_BATCH_MAX, EXE_PATH_MAX_BYTES, EXE_PATHS_MAX, EXE_PATHS_MAX_BYTES, ExeBaseline,

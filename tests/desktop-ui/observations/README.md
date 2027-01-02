@@ -43,7 +43,15 @@ out=$(mktemp -d)
 sh tests/desktop-ui/assemble.sh --network > "$out/network.html"
 ```
 
-Use an offline browser with UTC and en-US. Open the file with
+Use an offline browser with UTC and en-US. For `?case=obs-dashboard`,
+choose **Network** and run `await window.checkDashboard()` once the sample
+appears. Repeat at 1280×800, 900×600 and 450×300. It checks source states
+independently of a partial sample, open and reopened alert IDs, shared
+sockets, distinct peer endpoints, measured interval rates, shortcuts, grouped
+and raw pagination, keyboard focus and clearing hidden results. The holder
+view must issue no `network.list` request before an explicit shortcut.
+
+Open the file with
 `?case=obs-network`, choose **Network**, wait for the sampled holders,
 then run `await window.checkNetwork()` on a fresh document at 1280×800,
 900×600 and 450×300. This supplement includes the older observation cases
@@ -55,7 +63,11 @@ boot, PID@start and image ID; skips nonmatching history pages; checks the
 graph count; and follows exact references across alert and incident pages.
 The simulated clock advances past a minute during Follow. The test checks
 focus, renewal, individual record and peer expiry, hiding, late responses
-and loss of access. The local address context is synthetic, not a data
+and loss of access. It checks shortcut and manual tab selection across
+refresh and reset on leaving the view. Host packet cases cover UDP off
+with empty and populated groups, expiry and rejection of duplicate groups,
+inconsistent loss state, disabled UDP, mismatched ICMP families and stale
+windows. The local address context is synthetic, not a data
 source. No bridge request contacts a real CLI or agent.
 
 The same automated case checks scope totals, absent and empty lists,
@@ -85,8 +97,8 @@ assistive technology and live opt-in behavior still need guest verification.
 ## Recent activity
 
 Run `window.checkObservations()` on Network for each case. At 450×300 and
-1280×800, open the sample details or limits when rows are present.
-Tab to **Recent activity**, open it with Enter and switch between
+1280×800, check that **IP checks** and **Recent activity** are visible
+outside the sample details. Tab to **Recent activity**, open it with Enter and switch between
 **TCP outcomes** and **UDP / DNS** with the keyboard. Tab to the records,
 scroll to the end and press Escape. Check focus returns to the opener and
 the holder selection is unchanged.
@@ -266,7 +278,9 @@ using the [desktop design](../../../docs/design/DESKTOP-APP.md).
   sort survive Refresh. Tab to the selected row; arrows, Home and End switch
   rows. Enter or Space focuses details. Escape and Back to list return focus.
   View process should select the exact boot, PID and start on the Processes route.
-- Network: expect 42 records, 21 TCP, 21 UDP, 11 TCP listeners and 12 with
+- Network: expect eight application groups and 41 distinct sampled sockets.
+  Expand a group, move to a holder with Down and return with Escape. In
+  **All holders**, expect 42 records, 21 TCP, 21 UDP, 11 TCP listeners and 12 with
   a peer. Two holders share `192.0.2.5:8080` with one inode. Check UDP with
   and without peer (listening only without), IPv6 peer port zero on PID 508
   and non-listening TCP without a peer on PID 503.

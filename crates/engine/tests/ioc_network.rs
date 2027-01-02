@@ -7,7 +7,8 @@ mod ioc_common;
 use sha2::Digest;
 use syte_common::{NameText, Sha256, WallTime};
 use syte_engine::ioc::network::{
-    Approval, Gap, LoadError, MAX_BYTES, MAX_LINES, MAX_LISTS, NetworkIndicators,
+    Approval, Gap, LoadError, MAX_BYTES, MAX_LINES, MAX_LISTS, NetworkIndicators, Publication,
+    digest,
 };
 use syte_engine::ioc::{Code, parse_list};
 use syte_engine::rules::Source;
@@ -57,6 +58,7 @@ fn most_specific_live_prefix_and_provenance_at_lookup_not_reload() {
         assert_eq!(hit.approval, files[1].1);
         assert_eq!(hit.matched_at, at(DAY - 1));
         assert_eq!(hit.generation, set.generation());
+        assert!(hit.publication.is_none());
     }
     assert_eq!(
         peer("192.0.2.128:80", DAY - 1)
@@ -231,6 +233,111 @@ fn conflicts_are_unknown_until_one_approval_expires() {
     assert_eq!(
         NetworkIndicators::load(&[files[0]; 2], Some(at(1))).err(),
         Some(LoadError::Invalid)
+    );
+}
+
+#[test]
+fn imported_hosts_only_with_bounded_validity_and_stable_provenance() {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    let publication = Publication {
+        edition: 2,
+        manifest: digest(b"synthetic manifest"),
+        signer: digest(b"synthetic signer"),
+    };
+    let now = Some(at(1));
+    let load = |text: &str, expiry| {
+        NetworkIndicators::load_import(&[approved(text, expiry)], now, publication)
+    };
+    // Synthetic neighbors of documentation ranges, never contacted.
+    let v4 = Ipv4Addr::new(192, 0, 2, 255).to_bits() + 1;
+    let v6 =
+        Ipv6Addr::from_bits(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).to_bits() + (1 << 96));
+    let peer = Ipv4Addr::from_bits(v4);
+    let hosts = list("ip", "local-hosts", &format!("{peer}\n{v6}"));
+    let set = load(&hosts, DAY).unwrap();
+    for addr in [peer.into(), peer.to_ipv6_mapped().into(), v6.into()] {
+        let hit = set
+            .lookup_peer(SocketAddr::new(addr, 80), now)
+            .unwrap()
+            .hit
+            .unwrap();
+        assert_eq!(hit.publication, Some(publication));
+        assert_eq!(hit.approval, approved(&hosts, DAY).1);
+    }
+    assert!(
+        set.lookup_peer(SocketAddr::new(Ipv4Addr::from_bits(v4 + 1).into(), 80), now)
+            .unwrap()
+            .hit
+            .is_none()
+    );
+    assert_eq!(load(&hosts, DAY + 1).err(), Some(LoadError::Time));
+    assert_eq!(
+        set.lookup_peer(SocketAddr::new(peer.into(), 80), Some(at(DAY))),
+        Err(Gap::Expired)
+    );
+    let names = list("domain", "local-names", "Example.com.");
+    let set = load(&names, DAY).unwrap();
+    assert_eq!(
+        set.lookup_domain(&"example.com".into(), now)
+            .unwrap()
+            .hit
+            .unwrap()
+            .publication,
+        Some(publication)
+    );
+    for near in ["a.example.com", "notexample.com", "example.com.test"] {
+        assert!(set.lookup_domain(&near.into(), now).unwrap().hit.is_none());
+    }
+    for bad in [
+        "0.0.0.0/0",
+        "127.0.0.1",
+        "192.0.2.1",
+        "::ffff:127.0.0.1",
+        "::1",
+        "2001:db8::1",
+        &format!("{peer}/24"),
+        &format!("{peer}\n::ffff:{peer}"),
+    ] {
+        assert_eq!(
+            load(&list("ip", "local-ip", bad), DAY).err(),
+            Some(LoadError::Invalid),
+            "{bad}"
+        );
+    }
+    for bad in [
+        "*.example.com",
+        "a.local",
+        "a.arpa",
+        "a.012",
+        "example.com\nEXAMPLE.COM.",
+    ] {
+        assert_eq!(
+            load(&list("domain", "local-d", bad), DAY).err(),
+            Some(LoadError::Invalid),
+            "{bad}"
+        );
+    }
+    let second = list("domain", "local-extra", "example.com");
+    assert_eq!(
+        NetworkIndicators::load_import(
+            &[approved(&names, DAY), approved(&second, DAY)],
+            now,
+            publication
+        )
+        .err(),
+        Some(LoadError::Invalid)
+    );
+    // Verify every digest before parsing even the first list.
+    let invalid = approved("malformed", DAY);
+    assert_eq!(
+        NetworkIndicators::load_import(
+            &[invalid, (second.as_bytes(), approved(&names, DAY).1)],
+            now,
+            publication
+        )
+        .err(),
+        Some(LoadError::Digest)
     );
 }
 

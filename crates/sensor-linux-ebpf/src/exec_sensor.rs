@@ -48,6 +48,8 @@
 fn main() {}
 
 #[cfg(target_arch = "bpf")]
+mod raw_sensor;
+#[cfg(target_arch = "bpf")]
 mod udp_sensor;
 
 // Rust's BPF target does not expose AtomicU64 read-modify-write. Use BPF's

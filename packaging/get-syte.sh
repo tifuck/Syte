@@ -8,10 +8,15 @@
 # release.manifest from the authenticated archive. install.sh itself
 # requires root.
 #
-#   sh get-syte.sh (--cli | --desktop --user LOGIN) [--version TAG]
+#   sh get-syte.sh (--cli | --desktop --user LOGIN) [--network-profile recommended] [--version TAG]
 #       [--pubkey KEY] [--repo OWNER/REPO] [--base-url URL] [--dry-run]
 #       [--insecure-sha256 MANIFEST_SHA256]
 #
+# --network-profile recommended is for a fresh install only. It opts into
+# endpoint and packet metadata, raw socket events, DNS names, accounting,
+# audit detection and up to 24 hours of local socket history and baselines.
+# Alerts persist separately.
+# No payload storage or authentication correlation.
 # --base-url takes https://, http://, file:/// or an absolute directory
 # holding the release assets (mirrors and offline tests). Without
 # --version the latest published release is used.
@@ -29,7 +34,7 @@ PUBKEY=RWSW20+6VcqnW7CGuMiszYpKlpTtf1zNFXHzc7OozJr2eNJzb4krSDeY
 
 die() { printf 'get-syte: %s\n' "$*" >&2; exit 1; }
 usage() {
-	die 'usage: get-syte.sh (--cli | --desktop --user LOGIN) [--version TAG] [--pubkey KEY] [--repo OWNER/REPO] [--base-url URL] [--insecure-sha256 MANIFEST_SHA256] [--dry-run]'
+	die 'usage: get-syte.sh (--cli | --desktop --user LOGIN) [--network-profile recommended] [--version TAG] [--pubkey KEY] [--repo OWNER/REPO] [--base-url URL] [--insecure-sha256 MANIFEST_SHA256] [--dry-run]'
 }
 # matches ERE VALUE: the whole single-line value matches.
 matches() {
@@ -39,7 +44,7 @@ matches() {
 }
 hash() { result=$(sha256sum < "$1") || exit 1; printf '%s\n' "${result%% *}"; }
 
-mode='' user='' tag='' base='' dry='' insecure='' verifier=''
+mode='' user='' tag='' base='' dry='' insecure='' verifier='' network_profile=''
 repo=tifuck/Syte
 pubkey=${SYTE_PUBKEY:-$PUBKEY}
 while [ $# -gt 0 ]; do
@@ -47,6 +52,9 @@ while [ $# -gt 0 ]; do
 		--cli) [ -z "$mode" ] || usage; mode=cli; shift ;;
 		--desktop) [ -z "$mode" ] || usage; mode=desktop; shift ;;
 		--dry-run) dry=yes; shift ;;
+		--network-profile)
+			if [ -n "$network_profile" ] || [ "${2-}" != recommended ]; then usage; fi
+			network_profile=$2; shift 2 ;;
 		--user|--version|--pubkey|--repo|--base-url|--insecure-sha256)
 			[ $# -ge 2 ] || usage
 			case $1 in
@@ -241,12 +249,18 @@ dir=$work/bundle/$name
 { [ -f "$dir/install.sh" ] && [ -f "$dir/release.manifest" ]; } || die 'bundle lacks install.sh or release.manifest'
 bundle_sha=$(hash "$dir/release.manifest")
 if [ "$mode" = desktop ]; then
-	set -- --desktop --user "$user" --sha256 "$bundle_sha"
+	set -- --desktop --user "$user"
 else
-	set -- --cli --sha256 "$bundle_sha"
+	set -- --cli
 fi
+if [ -n "$network_profile" ]; then set -- "$@" --network-profile "$network_profile"; fi
+set -- "$@" --sha256 "$bundle_sha"
 printf 'Verified %s %s (SHA-256 %s)\n' "$release_tag" "$archive" "$sha"
 if [ -n "$dry" ]; then
+	if [ -n "$network_profile" ]; then
+		echo 'Fresh install only: TCP/UDP endpoints, packet metadata, raw socket events, DNS names, accounting and audit detection.'
+		echo 'Up to 24 hours of local socket history and baselines; alerts retained separately. No payload storage or authentication correlation.'
+	fi
 	printf 'Dry run: would run sh ./install.sh %s\n' "$*"
 	exit 0
 fi

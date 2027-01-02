@@ -5,7 +5,8 @@ Systemd units, portable release bundles, installer, updater and default `agent.t
 What exists:
 
 - `agent.toml`: the default configuration the packages install as
-  `/etc/syte/agent.toml` (root-owned, mode `0600`). Every key is
+  `/etc/syte/agent.toml` (root-owned, mode `0600`). Unless you opt into the
+  [recommended network profile](#recommended-network-profile), every key is
   commented out and shows its default. A test in `crates/common`
   (`config.rs`) checks that the file, and the file with every key
   uncommented, parse to the defaults, and that it lists exactly the keys
@@ -347,8 +348,10 @@ Recommendations and requirements (not guest evidence):
 Run `sh packaging/install-test.sh` unprivileged for the full fixture lifecycle.
 To check desktop removal, enrollment rollback and retained state alone, run
 `sh packaging/install-test.sh --desktop-removal`; for the AppArmor profile
-and cache refresh paths alone, `--desktop-userns`. All use a fresh private
-directory under `/tmp` (or set `TMPDIR` to a private directory under `/tmp`).
+and cache refresh paths alone, `--desktop-userns`; for network opt-ins,
+configuration preservation and profile rollback, `--network-profile`.
+All use a fresh private directory under `/tmp` (or set `TMPDIR` to a
+private directory under `/tmp`).
 
 For real verification use a disposable guest, never a workstation. As root,
 place the archive in a private directory and set `ARCHIVE_SHA` and
@@ -634,7 +637,7 @@ mirror. Offline tests:
   on the terminal; the script never takes one from arguments or the
   environment. The new signature is verified with the public key, then
   uploaded; `--publish` takes the release out of draft.
-- `sh get-syte.sh (--cli | --desktop --user LOGIN) [--version TAG]
+- `sh get-syte.sh (--cli | --desktop --user LOGIN) [--network-profile recommended] [--version TAG]
   [--pubkey KEY] [--repo OWNER/REPO] [--base-url URL] [--dry-run]`
   (default repository `tifuck/Syte`, latest release). It verifies the
   minisign signature of `release-manifest.txt` before reading it, then the
@@ -673,6 +676,72 @@ desktop_size: <bytes>
 exec_sensor_sha256: <64 lowercase hex>
 ```
 
+## Recommended network profile
+
+**Optional, audit only.** Without this choice all settings below stay off
+on a fresh install. The profile lets authorized local readers see TCP and
+UDP endpoints, process identities where known, traffic counts, packet
+metadata, raw socket events and supported plaintext DNS names. Names can
+reveal browsing activity. The network view expires DNS evidence within
+five minutes and matched answers by TTL. No encrypted DNS inspection or
+payload storage. Local socket history and separate per-image baselines
+have a **24-hour age limit**; capacity and sampling can shorten coverage.
+Neither stores DNS names. Alerts have separate retention and can outlive
+that limit. The profile does not enable authentication correlation,
+file monitors or enforcement. Local context and indicator lists still
+require [separate approval](../crates/agent/NETWORK-SOURCES.md).
+
+**Fresh install.** Use a trusted [release installer](#github-releases-and-offline-signing)
+and matching bundle that support the option. Choose one command in a
+disposable guest; add `--dry-run` to preview the request without installing:
+
+```sh
+sudo sh ./get-syte.sh --cli --network-profile recommended
+sudo sh ./get-syte.sh --desktop --user "$USER" --network-profile recommended
+```
+
+For a verified offline bundle, insert `--network-profile recommended`
+immediately before `--sha256` in the [install command](#install-and-remove-in-a-disposable-guest-only).
+The option refuses upgrades, store recovery and any existing `agent.toml`,
+even an empty one. It edits only a staged copy of the authenticated
+configuration. The installed file stays outside the portable receipt;
+normal upgrades preserve it and removal leaves it in place.
+
+**Existing install.** Upgrade agent and CLI together **without** the flag.
+Older binaries can reject new keys even when set to `false`. Use
+`sudoedit /etc/syte/agent.toml` and set the following keys **in their
+respective sections**. Replace existing values, don't duplicate keys or
+headers. Leave other settings intact. Omit any unwanted opt-ins and their
+dependents; see [individual controls](#changing-the-configuration) below.
+
+```toml
+[agent]
+udp_monitor = true
+dns_queries = true
+network_monitor = true
+network_accounting = true
+network_detection = true
+network_packets = true
+network_baselines = true
+
+[store]
+network_history_ms = 86_400_000
+```
+
+Validate before restarting. Check coverage and gaps rather than assuming
+that a requested source is working or an empty view means no traffic:
+
+```sh
+sudo syte-ctl config check && sudo systemctl restart syte-agent
+sudo syte-ctl status
+sudo syte-ctl network --limit 12
+```
+
+To withdraw all these opt-ins, set the booleans to `false` and history
+to `0` together. Disable `network_auth` too if separately enabled.
+Validate again. While the socket monitor runs, reload can restrict scope
+immediately. New access or longer retention always needs a restart.
+
 ## Changing the configuration
 
 `/etc/syte/agent.toml` must stay owned by root and not writable by
@@ -700,7 +769,9 @@ these `[agent]` keys. The `v0.1.5` release rejects them as unknown even
 when set to `false`. Older commented configurations remain valid and may
 not list the keys. Each defaults to `false`; use a single literal `true`
 or `false` per key. Validate with `syte-ctl config check`, then run
-`systemctl restart syte-agent`, not just reload, even to opt out. Compare
+`systemctl restart syte-agent` to enable. Outside the running socket
+monitor's [scope cuts](../docs/architecture/OVERVIEW.md#configuration),
+opt-outs also require restart. Compare
 `requested` and `running` in `syte-ctl status`; neither proves coverage.
 Authorized readers can see endpoints and DNS names in `observations` and
 home paths and file metadata in `events.tail`.
@@ -717,6 +788,18 @@ home paths and file metadata in `events.tail`.
   application. Requires `network_monitor = true`. Not wire totals.
 - `network_detection`: audit live evidence without blocking. Requires
   `network_monitor = true`. Does not enable accounting, UDP or DNS.
+- `network_auth`: **separate opt-in**, requires `network_detection = true`.
+  Correlate selected local journal PAM outcomes with a verified reporting
+  process, not a user or session. Service, outcome and time can enter alerts.
+- `network_packets`: host packet header counts by peer and raw socket
+  events. Requires `network_monitor = true`; UDP counts additionally need
+  `udp_monitor = true`. No process or delivery inference from a packet.
+- `network_baselines`: store bounded local summaries of verified caller
+  images, peer addresses, service ports and enabled traffic counts.
+  Retain up to 64 active UTC minute rows per image across all lanes,
+  512 per host, subject to the history time limit.
+  Requires `network_detection = true` and positive `store.network_history_ms`.
+  Does not turn on accounting, packets, UDP, DNS or authentication.
 - `scan_downloads`: check eligible direct entries in watched `Downloads`
   directories after a write closes or a file moves in, not a directory
   sweep. This can read private file contents.

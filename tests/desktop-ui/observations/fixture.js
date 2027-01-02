@@ -136,6 +136,17 @@ document.addEventListener('DOMContentLoaded', () => {
         processes[2].key.pid = 501; processes[2].key.start_ns = '90071992547409930';
         processes[3].service = '501@9007199254740993.service';
         break;
+      case 'obs-dashboard':
+        data.incomplete = true;
+        data.socket_gaps.unmatched = 5;
+        processes[4].executable = processes[0].executable;
+        for (const i of [8, 16]) {
+          sockets[i].listening = false;
+          sockets[i].tcp_state = 'established';
+          sockets[i].connection.remote = '203.0.113.7:443';
+          sockets[i].connection.local = `192.0.2.5:${8080 + i}`;
+        }
+        break;
       case 'obs-socket-gap':
         data.incomplete = true; data.socket_gaps.denied = 1; data.sockets = [];
         break;

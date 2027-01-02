@@ -8,7 +8,7 @@ use syte_common::{
     Traffic,
 };
 use syte_engine::ioc::network::{Approval, NetworkIndicators};
-use syte_store::NetworkAppend;
+use syte_store::{NetworkAppend, NetworkObservation};
 
 use super::*;
 use crate::alerts::network::{Indicators, Source};
@@ -156,7 +156,11 @@ impl Rig {
 
     /// See [`listed_rules`] for `ordinary`.
     fn with_ordinary(label: &str, text: &str, local: &str, load: Load, ordinary: bool) -> Self {
-        let fx = Fixture::new(label);
+        Self::start(TempDir::new(label), text, local, load, ordinary)
+    }
+
+    fn start(tmp: TempDir, text: &str, local: &str, load: Load, ordinary: bool) -> Self {
+        let fx = Fixture::start(tmp);
         let rules = listed_rules(&fx.tmp, local, ordinary);
         let mut path = fx.path;
         let (net, worker, control) = connect(&mut path, text, load);
@@ -459,6 +463,482 @@ fn history_stores_batches_serves_only_the_current_scope_and_clears_on_opt_out() 
     let (_tmp, state) = fx.shutdown();
     assert!(worker.shutdown(Instant::now() + WAIT));
     assert!(rows(&state).is_empty());
+}
+
+const LEARN: &str = "[agent]\nnetwork_monitor = true\nnetwork_accounting = true\nnetwork_detection = true\nnetwork_baselines = true\n[store]\nnetwork_history_ms = 600000";
+const IMAGE: FileId = FileId::new(7, 9);
+
+fn transfer(id: u64, peer: &str, bytes: u64) -> NetworkFact {
+    let mut f = fact(id, peer);
+    f.phase = NetPhase::Transfer;
+    f.traffic = Some(Traffic {
+        source: ByteSource::Syscall,
+        sent: Some(bytes),
+        received: None,
+        sent_packets: None,
+        received_packets: None,
+    });
+    f
+}
+
+fn projection(id: u64, age: u64) -> NetworkObservation {
+    let mut f = transfer(id, LISTED, 1 << 20);
+    f.wall = WallTime::from_unix_nanos(f.wall.as_unix_nanos() - age * SEC);
+    NetworkObservation::from_live(&NetworkRecord {
+        boot_id: BootId::from_bytes([1; 16]),
+        seq: id,
+        executable: Some(IMAGE),
+        event: None,
+        fact: f,
+    })
+    .unwrap()
+}
+
+fn trained() -> TempDir {
+    let tmp = TempDir::new("network-baselines");
+    let mut store = Store::open(&tmp.path().join("state")).unwrap();
+    let scope = NetworkCoverage::from(&config(LEARN));
+    let batch: Vec<_> = (1..=4).map(|id| projection(id, 60 * id)).collect();
+    store
+        .network_baselines(&batch, Some(&scope), health_clock().1, u64::MAX)
+        .unwrap();
+    tmp
+}
+
+fn samples(state: &Path) -> u32 {
+    samples_for(state, IMAGE)
+}
+
+fn samples_for(state: &Path, image: FileId) -> u32 {
+    let mut store = Store::open(state).unwrap();
+    let scope = NetworkCoverage::from(&config(LEARN));
+    let snapshot = store
+        .network_baselines(&[], Some(&scope), health_clock().1, u64::MAX)
+        .unwrap();
+    let mut next = transfer(10, LISTED, 1);
+    next.wall = WallTime::from_unix_nanos(next.wall.as_unix_nanos() + 60 * SEC);
+    let now = next.wall;
+    let probe = NetworkObservation::from_live(&NetworkRecord {
+        boot_id: BOOT,
+        seq: 10,
+        executable: Some(image),
+        event: None,
+        fact: next,
+    })
+    .unwrap();
+    snapshot.prior(&probe, now).map_or(0, |p| p.samples)
+}
+
+fn baseline_status(stats: &AlertStats) -> Option<String> {
+    let mut checks = syte_common::List::<_, 16>::new();
+    stats.include_network_purge(&mut checks);
+    checks
+        .items()
+        .iter()
+        .find(|c| c.name.as_str() == "network_baselines")
+        .map(|c| c.reason.to_string())
+}
+
+#[test]
+fn network_baselines_restart_compares_only_verified_images_and_not_the_trigger() {
+    for (peer, image, expected, learned) in [
+        ("198.51.100.2:443", Some(IMAGE), true, 5),
+        (LISTED, Some(IMAGE), false, 5),
+        ("198.51.100.2:443", None, false, 4),
+        ("198.51.100.2:443", Some(FileId::new(7, 10)), false, 4),
+    ] {
+        let mut rig = Rig::start(trained(), LEARN, "", no_lists, false);
+        test_support::wait_until("prior loaded", || {
+            baseline_status(&rig.service.stats()).as_deref() == Some("learning")
+        });
+        assert_eq!(rig.counter("alerts.network_observed"), 0);
+        let movement = transfer(1, peer, 64 << 20);
+        assert!(rig.net.try_linked(movement.clone(), None, image));
+        assert!(rig.net.try_linked(movement, None, image));
+        rig.observe(1);
+        let (alerts, count) = rig.finish_with(samples);
+        assert_eq!(count, learned, "duplicate must not train");
+        assert_eq!(alerts.len(), usize::from(expected));
+        if expected {
+            assert_eq!(ids(&alerts), ["network:exfiltration"]);
+        }
+    }
+}
+
+#[test]
+fn network_baselines_chunked_upload_stays_new_after_flush() {
+    let tmp = trained();
+    let state = tmp.path().join("state");
+    let (mut path, _client, requests, stats) = detached();
+    let (mut worker, _forgotten) = worker_with(&tmp, Arc::clone(&path.shared));
+    let (_net, thread, _control) = connect(&mut path, LEARN, no_lists);
+    worker.run(requests.try_recv().unwrap());
+    worker.maintain_network();
+    let mut detector = path.network.take().unwrap();
+    detector.sync();
+    let mut stamper = stamper();
+    let peer = "198.51.100.2:443";
+    let attempt = fact(1, peer);
+    let mut send = |seq, mut f: NetworkFact| {
+        f.wall = attempt.wall;
+        f.at = MonoTime::from_nanos(attempt.at.as_nanos() + seq);
+        let record = NetworkRecord {
+            boot_id: BOOT,
+            seq,
+            executable: Some(IMAGE),
+            event: None,
+            fact: f,
+        };
+        detector.fact(&record, &mut path, &mut stamper);
+    };
+    send(1, attempt.clone());
+    // More calls than queue slots, but only one active lane-minute.
+    for seq in 2..=513 {
+        send(seq, transfer(1, peer, 64 << 10));
+    }
+    worker.turn_network();
+    worker.turn_network();
+    assert_eq!(samples(&state), 5);
+    assert_eq!(baseline_status(&stats).as_deref(), Some("learning"));
+    send(514, transfer(1, peer, 16 << 20));
+    send(515, transfer(1, peer, 16 << 20));
+    for request in requests.try_iter() {
+        worker.run(request);
+    }
+    assert_eq!(ids(&reopened(&state)), ["network:exfiltration"]);
+    // The last two chunks cannot be flushed within the deadline.
+    worker.network.as_mut().unwrap().finish(
+        &mut worker.store,
+        health_clock,
+        u64::MAX,
+        Some(Instant::now()),
+    );
+    assert_eq!(samples(&state), 4);
+    assert!(
+        worker
+            .store
+            .network_baselines(
+                &[],
+                Some(&NetworkCoverage::from(&config(LEARN))),
+                health_clock().1,
+                u64::MAX
+            )
+            .unwrap()
+            .incomplete()
+    );
+    assert!(thread.shutdown(Instant::now() + WAIT));
+}
+
+#[test]
+fn network_baselines_failed_batch_preserves_prior_minutes() {
+    let tmp = trained();
+    let state = tmp.path().join("state");
+    let (mut path, _client, requests, stats) = detached();
+    let (mut worker, _forgotten) = worker_with(&tmp, Arc::clone(&path.shared));
+    let (_net, thread, _control) = connect(&mut path, LEARN, no_lists);
+    worker.run(requests.try_recv().unwrap());
+    worker.maintain_network();
+    let mut detector = path.network.take().unwrap();
+    detector.sync();
+    let f = transfer(1, LISTED, 1);
+    let record = NetworkRecord {
+        boot_id: BOOT,
+        seq: 1,
+        executable: Some(IMAGE),
+        event: None,
+        fact: f,
+    };
+    let scope = NetworkCoverage::from(&config(LEARN));
+    let earlier = NetworkObservation::from_live(&record).unwrap();
+    worker
+        .store
+        .network_baselines(&[earlier], Some(&scope), health_clock().1, u64::MAX)
+        .unwrap();
+    detector.fact(&record, &mut path, &mut stamper());
+    worker.retention.max_bytes = 1;
+    worker.turn_network();
+    worker.turn_network();
+    assert_eq!(
+        baseline_status(&stats).as_deref(),
+        Some("baseline_store_failed")
+    );
+    worker.network.as_mut().unwrap().finish(
+        &mut worker.store,
+        health_clock,
+        u64::MAX,
+        Some(Instant::now()),
+    );
+    assert!(
+        worker
+            .store
+            .network_baselines(&[], Some(&scope), health_clock().1, u64::MAX)
+            .unwrap()
+            .incomplete()
+    );
+    assert_eq!(samples(&state), 4);
+    assert!(thread.shutdown(Instant::now() + WAIT));
+}
+
+#[test]
+fn network_baselines_kernel_loss_spans_the_minute_boundary() {
+    let mut rig = Rig::new("network-ring-loss", LEARN, "", no_lists);
+    let detector = rig.live.network.as_mut().unwrap();
+    detector.sync();
+    let minute = 60 * SEC;
+    let boundary = health_clock().1.as_unix_nanos() / minute * minute;
+    detector.poll_losses(WallTime::from_unix_nanos(boundary - 1));
+    for (seq, wall) in [(1, boundary - 2 * minute), (2, boundary - 1), (3, boundary)] {
+        let mut f = transfer(seq, LISTED, 1);
+        f.wall = WallTime::from_unix_nanos(wall);
+        detector.fact(
+            &NetworkRecord {
+                boot_id: BOOT,
+                seq,
+                executable: Some(IMAGE),
+                event: None,
+                fact: f,
+            },
+            rig.live.output.as_mut().ok().unwrap(),
+            &mut rig.ids,
+        );
+    }
+    rig.net.gaps(syte_common::NetworkGaps {
+        ring: Some(1),
+        ..Default::default()
+    });
+    assert_eq!(rig.net.upstream_loss_count(), 1);
+    detector.poll_losses(WallTime::from_unix_nanos(boundary + 1));
+    // Only the observation two minutes earlier remains complete.
+    assert_eq!(rig.finish_with(samples).1, 1);
+}
+
+#[test]
+fn network_baselines_ignore_unlearnable_loopback_accounting_gaps() {
+    let mut rig = Rig::start(trained(), LEARN, "", no_lists, false);
+    test_support::wait_until("prior loaded", || {
+        baseline_status(&rig.service.stats()).as_deref() == Some("learning")
+    });
+    let external = transfer(1, LISTED, 1);
+    assert!(rig.net.try_linked(external, None, Some(IMAGE)));
+    let mut close = transfer(2, "127.0.0.1:443", 4096);
+    close.connection.local = Some("127.0.0.1:40000".parse().unwrap());
+    close.actor = NetActor::Originator;
+    close.phase = NetPhase::Closed;
+    close.started = Some(close.at);
+    close.traffic.as_mut().unwrap().source = ByteSource::SocketCounter;
+    assert!(rig.net.try_linked(close, None, Some(FileId::new(7, 10))));
+    rig.observe(2);
+    assert_eq!(rig.counter("alerts.network_lost"), 1);
+    assert_eq!(
+        baseline_status(&rig.service.stats()).as_deref(),
+        Some("learning")
+    );
+    assert_eq!(rig.finish_with(samples).1, 5);
+}
+
+#[test]
+fn network_baselines_mark_expired_rejected_and_upstream_loss_partial() {
+    for cause in ["expired", "rejected", "upstream"] {
+        let mut rig = Rig::start(trained(), LEARN, "", no_lists, false);
+        test_support::wait_until("prior loaded", || {
+            baseline_status(&rig.service.stats()).as_deref() == Some("learning")
+        });
+        if cause == "expired" {
+            let mut old = transfer(2, LISTED, 1);
+            old.wall = WallTime::from_unix_nanos(old.wall.as_unix_nanos() - 599 * SEC);
+            assert!(rig.net.try_send(old));
+            test_support::wait_until("ticket queued", || {
+                rig.net
+                    .page(NetworkParams::default())
+                    .is_some_and(|p| !p.records.items().is_empty())
+            });
+            thread::sleep(Duration::from_millis(1010));
+        }
+        let f = transfer(1, LISTED, 1);
+        assert!(rig.net.try_linked(f.clone(), None, Some(IMAGE)));
+        if cause == "upstream" {
+            rig.net.gaps(syte_common::NetworkGaps {
+                queue: Some(1),
+                ..Default::default()
+            });
+        }
+        rig.observe(1);
+        let other = FileId::new(7, 10);
+        if cause == "rejected" {
+            let mut unrelated = transfer(3, LISTED, 1);
+            unrelated.wall = f.wall;
+            assert!(rig.net.try_linked(unrelated, None, Some(other)));
+            rig.observe(2);
+            let record = NetworkRecord {
+                boot_id: BOOT,
+                seq: 2,
+                executable: Some(IMAGE),
+                event: None,
+                fact: f,
+            };
+            rig.live.network.as_mut().unwrap().fact(
+                &record,
+                rig.live.output.as_mut().ok().unwrap(),
+                &mut rig.ids,
+            );
+        }
+        if cause == "expired" {
+            assert!(rig.counter("alerts.network_lost") > 0);
+        }
+        let (_, partial) = rig.finish_with(|state| {
+            if cause == "rejected" {
+                assert_eq!(samples_for(state, other), 1);
+                assert_eq!(samples(state), 4);
+            }
+            let mut store = Store::open(state).unwrap();
+            store
+                .network_baselines(
+                    &[],
+                    Some(&NetworkCoverage::from(&config(LEARN))),
+                    health_clock().1,
+                    u64::MAX,
+                )
+                .unwrap()
+                .incomplete()
+        });
+        assert!(partial, "{cause}");
+    }
+}
+
+#[test]
+fn network_baselines_only_opt_out_applies_before_rules_are_accepted() {
+    use crate::network::{Feed, Inputs, Sources};
+
+    let mut fx = Fixture::start(trained());
+    let (net, worker, control) = connect(&mut fx.path, LEARN, no_lists);
+    let (inputs, _facts, _tap) = Inputs::new();
+    let sources = Sources {
+        exec: None,
+        datagrams: None,
+        control: Some(control),
+        host: true,
+        proc_root: fx.tmp.path().into(),
+    };
+    let mut feed = Feed::start(net, worker, inputs, sources).unwrap();
+    let disabled = config(&LEARN.replace("network_baselines = true", ""));
+    assert!(feed.narrow(&disabled));
+    assert!(!feed.narrow(&disabled));
+    assert_eq!(
+        baseline_status(&fx.service.stats()).as_deref(),
+        Some("disabled")
+    );
+    // No Feed::reload: the replacement rules were refused.
+    assert!(feed.flush(Instant::now() + WAIT));
+    let (_tmp, state) = fx.shutdown();
+    assert!(feed.finish(Instant::now() + WAIT));
+    assert_eq!(samples(&state), 0);
+}
+
+#[test]
+fn network_baselines_withdraw_on_reload_pause_and_disabled_restart() {
+    let disabled = LEARN.replace("network_baselines = true", "network_baselines = false");
+    for mode in ["reload", "pause", "startup"] {
+        let text = if mode == "startup" { &disabled } else { LEARN };
+        let mut rig = Rig::start(trained(), text, "", peers, false);
+        if mode == "reload" {
+            assert!(rig.control.narrows_baselines(&config(&disabled)));
+            assert_eq!(rig.control.reload(&config(&disabled)), Ok(1));
+            assert!(!rig.control.narrows_baselines(&config(&disabled)));
+            // Re-enabling requires a restart, even with history still on.
+            assert_eq!(rig.control.reload(&config(LEARN)), Ok(1));
+            assert_eq!(
+                baseline_status(&rig.service.stats()).as_deref(),
+                Some("disabled")
+            );
+        } else if mode == "pause" {
+            assert_eq!(rig.control.pause(true), Ok(0));
+            assert_eq!(rig.control.pause(false), Ok(1));
+            assert_eq!(rig.finish_with(samples).1, 0);
+            continue;
+        } else {
+            assert_eq!(baseline_status(&rig.service.stats()), None);
+        }
+        assert!(
+            rig.net
+                .try_linked(transfer(1, "198.51.100.2:443", 64 << 20), None, Some(IMAGE))
+        );
+        assert!(rig.net.try_linked(fact(2, LISTED), None, Some(IMAGE)));
+        rig.observe(2);
+        let (alerts, count) = rig.finish_with(samples);
+        assert_eq!(count, 0);
+        assert_eq!(ids(&alerts), ["network:listed-peer"]);
+    }
+}
+
+#[test]
+fn network_baselines_disabled_worker_stays_attached_until_last_batch() {
+    let tmp = trained();
+    let (mut path, _client, requests, _stats) = detached();
+    let (mut writer, _forgotten) = worker_with(&tmp, Arc::clone(&path.shared));
+    let scope = NetworkCoverage::from(&config(LEARN));
+    let batch: Vec<_> = (1..=syte_store::BASELINE_BATCH_MAX)
+        .map(|id| {
+            NetworkObservation::from_live(&NetworkRecord {
+                boot_id: BootId::from_bytes([1; 16]),
+                seq: 1,
+                executable: Some(FileId::new(8, id as u128)),
+                event: None,
+                fact: transfer(1, LISTED, 1),
+            })
+            .unwrap()
+        })
+        .collect();
+    let now = health_clock().1;
+    writer
+        .store
+        .network_baselines(&batch, Some(&scope), now, u64::MAX)
+        .unwrap();
+    let (_hooks, _link) = path.connect_network(BOOT, &Config::default()).unwrap();
+    writer.run(requests.try_recv().unwrap());
+    writer.maintain_network();
+    assert!(writer.network.is_some());
+    let deadline = Instant::now() + WAIT;
+    while let Some(history) = &writer.network {
+        assert!(Instant::now() < deadline);
+        thread::sleep(history.wake().saturating_duration_since(Instant::now()));
+        writer.maintain_network();
+        writer.turn_network();
+    }
+    let left = writer
+        .store
+        .network_baselines(&[], None, now, u64::MAX)
+        .unwrap();
+    assert_eq!(left.removed, 0);
+}
+
+#[test]
+fn network_baselines_failed_disabled_purge_stays_visible_until_retry() {
+    let tmp = trained();
+    let state = tmp.path().join("state");
+    let (mut path, _client, requests, stats) = detached();
+    let (mut writer, _forgotten) = worker_with(&tmp, Arc::clone(&path.shared));
+    let Some(refusing) = read_only(&state, || Store::open(&state).unwrap()) else {
+        return;
+    };
+    let writable = std::mem::replace(&mut writer.store, refusing);
+    let (_hooks, _link) = path.connect_network(BOOT, &Config::default()).unwrap();
+    writer.run(requests.try_recv().unwrap());
+    writer.maintain_network();
+    assert_eq!(
+        baseline_status(&stats).as_deref(),
+        Some("baseline_purge_failed")
+    );
+    writer.store = writable;
+    let deadline = Instant::now() + WAIT;
+    while let Some(history) = &writer.network {
+        assert!(Instant::now() < deadline);
+        thread::sleep(history.wake().saturating_duration_since(Instant::now()));
+        writer.maintain_network();
+        writer.turn_network();
+    }
+    assert_eq!(baseline_status(&stats), None);
+    drop(writer);
+    assert_eq!(samples(&state), 0);
 }
 
 fn udp(bytes: u64) -> NetworkFact {
@@ -1136,6 +1616,39 @@ fn a_linked_start_is_reported_once_and_other_rules_do_not_need_the_direct_one() 
             }
         }
     }
+}
+
+#[test]
+fn direct_list_match_still_corroborates_the_tcp_beacon() {
+    let mut rig = Rig::new("network-linked-beacon", DETECT, "", peers);
+    let now = health_clock().0.as_nanos();
+    // Supply a synthetic cadence directly: a live ticket lasts only five seconds.
+    for seq in 1..=6 {
+        let mut f = fact(seq, LISTED);
+        f.at = MonoTime::from_nanos(now - (6 - seq) * 10 * SEC);
+        let event = rig.event(connected(&f));
+        let record = NetworkRecord {
+            boot_id: BOOT,
+            seq,
+            executable: None,
+            event: Some(event.key()),
+            fact: f,
+        };
+        rig.live.network.as_mut().unwrap().fact(
+            &record,
+            rig.live.output.as_mut().ok().unwrap(),
+            &mut rig.ids,
+        );
+    }
+    let alerts = rig.finish();
+    let rules = ids(&alerts);
+    assert!(rules.iter().any(|id| id == "LNX-C2-0001"));
+    assert!(!rules.iter().any(|id| id == "network:listed-peer"));
+    let beacon = alerts
+        .iter()
+        .find(|a| rule_of(a) == b"network:beacon")
+        .unwrap();
+    assert!(title(beacon).contains("listed"));
 }
 
 #[test]

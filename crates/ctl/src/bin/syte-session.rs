@@ -326,18 +326,42 @@ struct Chain {
 
 impl Chain {
     fn from_alert(alert: &syte_common::Alert, item: &AlertItem) -> Option<Self> {
-        if alert.rule_id.is_truncated() || alert.category != syte_common::Category::Behavior {
+        use syte_common::Category::{Anomaly, Behavior};
+
+        if alert.rule_id.is_truncated() {
             return None;
         }
-        let reason = match alert.rule_id.as_str()? {
-            "LNX-C2-0002" => {
+        let reason = match (alert.category, alert.rule_id.as_str()?) {
+            (Behavior, "LNX-C2-0002") => {
                 "launch from shared memory and TCP connection attempt observed. Success unknown. Open Syte to review."
             }
-            "LNX-C2-0003" => {
+            (Behavior, "LNX-C2-0003") => {
                 "memory-backed or deleted program launch and TCP attempt observed. Success unknown. Open Syte to review."
             }
-            "LNX-PERSIST-0005" => {
+            (Behavior, "LNX-PERSIST-0005") => {
                 "temporary program launch and cron or systemd file change observed. Persistence not confirmed. Check timing in Syte."
+            }
+            (Anomaly, _) if alert.confidence == syte_common::Confidence::Low => return None,
+            (Anomaly, "network:beacon") => {
+                "repeated network activity with supporting evidence. Review the timing and peer in Syte."
+            }
+            (Anomaly, "network:exfiltration") => {
+                "unusual upload with supporting evidence. Review the destination and byte counts in Syte."
+            }
+            (Anomaly, "network:download-surge") => {
+                "unusual download with supporting evidence. Review the source and byte counts in Syte."
+            }
+            (Anomaly, "network:unexpected-service") => {
+                "unexpected outbound service with supporting evidence. Review the process and port in Syte."
+            }
+            (Anomaly, "network:generated-domains") => {
+                "unusual pattern of DNS names. Review the requester and timing in Syte. No visit confirmed."
+            }
+            (Anomaly, "network:dns-tunnel") => {
+                "unusual DNS questions with supporting evidence. Review the requester in Syte. No visit confirmed."
+            }
+            (Anomaly, "network:fan-out") => {
+                "unusual outbound activity across destinations. Review the process and peers in Syte."
             }
             _ => return None,
         };
@@ -617,7 +641,11 @@ impl Session {
             }
             return Ok(());
         };
-        if state.acknowledged.is_some() || severity < MIN_SEVERITY {
+        // Only the detector's corroborated rules can interrupt. Never infer a
+        // reason from an activity label, title, score or the severity alone.
+        let chain = Chain::from_alert(alert, item);
+        let unconfirmed = alert.rule_id.as_bytes().starts_with(b"network:") && chain.is_none();
+        if state.acknowledged.is_some() || severity < MIN_SEVERITY || unconfirmed {
             // Observed acknowledgement ends deduplication, so a reopen
             // can notify again.
             self.pending.retain(|p| p.mark.key != key);
@@ -641,10 +669,7 @@ impl Session {
             return Ok(());
         }
         // Presentation details are not part of replay identity.
-        let pending = Pending {
-            mark,
-            chain: Chain::from_alert(alert, item),
-        };
+        let pending = Pending { mark, chain };
         self.enqueue(pending, staging)
     }
 

@@ -217,7 +217,7 @@ or incomplete sample can still exit 0.
 holders, TCP states and listeners, use `observations` separately. An older
 agent's `unknown_request` exits 1; `ctl` never substitutes another view.
 No command here enables collection. The network monitor, accounting,
-detection, UDP and additional DNS settings are opt-ins.
+detection, packet counters, per-image baselines, UDP and DNS are opt-ins.
 
 ```text
 syte-ctl network --limit 12
@@ -292,6 +292,16 @@ syte-ctl network --before 35 --json
   delta. One sequence byte can be FIN. Retransmissions, unread data and
   unobserved paths make the counts incomparable: a sampled direction can
   still miss calls. Check coverage and gaps even without that flag.
+- **Host packets** (`packets`) is a separate, transient window with
+  `agent.network_packets` and `agent.network_monitor`. UDP additionally
+  requires `agent.udp_monitor`. Up to 64 groups count observed host copies
+  by interface, unicast peer, packet direction, IP protocol and optional
+  ICMP type/code. No payloads, ports, process attribution, wire totals or
+  delivery inference. `--process` hides the groups. Never add across pages.
+  The window expires at the earlier of 60 seconds from `since` and five
+  seconds from `checked` (the last completed check, not a packet time).
+  Check `partial` (`partial_topology` in text), `kernel_dropped`, `rejected`
+  and `omitted`. An absent window is unavailable, not zero traffic.
 - `activity` lists informational patterns of the audit detector, newest first
   and independent of the cursor: current run only, in memory up to 30
   minutes, at most 64 rows. These are never alerts, stored or a threat
@@ -520,6 +530,22 @@ open ones, even under size pressure. New writes can fail instead. A valid
 cursor cannot prove every finding reached storage. Omit `--since` to
 start live. The event tap has no replay: after a restart, reconnect
 reports a gap with both agent boot ids and an unknown count on stderr.
+
+For `network:` alerts, inspect the operation, connection and match fields
+of the first match. `net.endpoint` can group by local service instead of
+peer; use the recorded remote endpoint when available. `net.resolver`
+identifies a DNS resolver, not a listed site. `net.list` identifies a
+matched indicator source at lookup time, not its current validity.
+`net.support` gives the evidence behind a correlated pattern. Earlier
+cited events provide context, not proof of cause. The stored alert can
+outlast both its citations and the separate `network` windows.
+
+`agent.network_baselines` requires detection and nonzero
+`store.network_history_ms`. A profile comparison describes prior measured
+activity for an image, not all host activity. A new peer or service is new
+to that profile. A peak comparison uses observed bytes per minute, not
+wire throughput. Neither a missing profile nor a familiar peer clears an
+independent finding.
 
 ## Change local policy
 
@@ -994,11 +1020,25 @@ and their highest severity. For a behavior alert with the exact, complete
 ID `LNX-C2-0002`, `LNX-C2-0003` or `LNX-PERSIST-0005`, the batch can include
 one fixed reason and the numeric PID when available. For `LNX-C2-0003`
 the reason describes a memory-backed or deleted program launch and TCP
-attempt, explicitly leaving success unknown. Each batch includes
-`syte-ctl alerts show <boot-uuid>/<event-id>` for the alert behind the
-reason, otherwise one at the highest severity. Use the ID in the desktop's
-Ctrl+K search too. No rule title, path, observed command line, address or
-other free-form agent text goes to `notify-send`. Critical batches request
+attempt, explicitly leaving success unknown.
+
+Within `network:`, only corroborated anomalies with at least medium
+confidence and the same high or critical severity threshold qualify:
+`network:beacon`, `network:fan-out`, `network:unexpected-service`,
+`network:exfiltration`, `network:download-surge`, `network:dns-tunnel`
+and `network:generated-domains`. The helper matches complete IDs, not
+words in a title or a score. A first peer, periodic Activity or a list
+match alone does not interrupt. This does not change notifications for
+`LNX-C2-0001`. A batch can show one fixed reason and
+review suggestion, never a peer, DNS name or file path. Review the
+stored evidence in Alerts, not a PID alone. A DNS question does not
+establish a visit; measured bytes do not identify what was transferred.
+
+Each batch includes `syte-ctl alerts show <boot-uuid>/<event-id>` for
+the alert behind the reason, otherwise one at the highest severity.
+Use the ID in the desktop's Ctrl+K search too. No rule title, path,
+observed command line, address or other free-form agent text goes to
+`notify-send`. Critical batches request
 critical urgency. Before dispatch the helper processes complete lines
 already buffered by the last 8 KiB read without waiting for more. An
 acknowledgement removes that pending alert. It cannot

@@ -795,13 +795,54 @@ window.Agent = (() => {
     }
   }
 
+  // Keep timing outside the wire object and include the full request in its age.
+  const packetWindows = new WeakMap();
+  function packetRemaining(window) {
+    const clock = packetWindows.get(window);
+    if (!clock) return 0;
+    return clock.ms - Math.ceil(Math.max(0, performance.now() - clock.tick, Date.now() - clock.start));
+  }
+
+  function networkPackets(p, start, tick) {
+    const checks = p.coverage.checks.filter(c => c.name === 'network_packets');
+    check(checks.length <= 1);
+    const state = checks[0]?.state, w = p.packets;
+    if (w === undefined) return check(!['live', 'degraded'].includes(state));
+    const losses = ['kernel_dropped', 'rejected', 'omitted'];
+    check(p.coverage.enabled && !p.coverage.paused && fields(w, ['since', 'checked', 'partial', 'peers', ...losses]) &&
+      positive(w.since) && positive(w.checked) && BigInt(w.since) <= BigInt(w.checked) && BigInt(w.checked) <= BigInt(p.at) &&
+      typeof w.partial === 'boolean' && losses.every(k => unsigned(w[k])) &&
+      state === (w.partial || losses.some(k => positive(w[k])) ? 'degraded' : 'live'));
+    const windowLeft = BigInt(w.since) + 60000000000n - BigInt(p.at);
+    const checkLeft = BigInt(w.checked) + 5000000000n - BigInt(p.at);
+    check(windowLeft > 0n && checkLeft > 0n);
+    const groups = new Set(), byte = n => u32(n) && n <= 255;
+    for (const row of observationList(w.peers, 64)) {
+      check(fields(row, ['peer', 'ifindex', 'protocol', 'direction', 'icmp', 'count']) && positive(row.count) &&
+        typeof row.peer === 'string' && row.peer.length <= 39 && u32(row.ifindex) && row.ifindex > 0 && row.ifindex <= 2147483647 &&
+        ['inbound', 'outbound'].includes(row.direction) && byte(row.protocol) &&
+        ![0, 43, 44, 59, 60, 135, 139, 140, 255].includes(row.protocol) && (row.protocol !== 17 || p.coverage.udp));
+      const v4 = ipv4(row.peer), first = Number(row.peer.split('.')[0]);
+      check(v4 ? first > 0 && first < 224 : /^[0-9a-f:]+$/.test(row.peer) && networkEndpoint(`[${row.peer}]:1`));
+      check(row.direction === 'outbound' || !(v4 ? first === 127 : row.peer === '::1'));
+      if (row.protocol === 1 || row.protocol === 58) {
+        check((row.protocol === 1) === v4 && Array.isArray(row.icmp) && row.icmp.length === 2 && row.icmp.every(byte));
+      } else check(row.icmp === undefined);
+      const id = `${row.peer}/${row.ifindex}/${row.direction}/${row.protocol}/${row.icmp}`;
+      check(!groups.has(id));
+      groups.add(id);
+    }
+    packetWindows.set(w, { start, tick, ms: Number((windowLeft < checkLeft ? windowLeft : checkLeft) / 1000000n) });
+  }
+
   async function network(args = {}, status, previous) {
     if (!fields(args, ['before', 'limit']) || (Object.hasOwn(args, 'before') && !positive(args.before)) ||
         (Object.hasOwn(args, 'limit') && !(u32(args.limit) && args.limit >= 1 && args.limit <= 64)) ||
         args.before !== previous?.next_before) throw failure('invalid desktop request');
+    const start = Date.now(), tick = performance.now();
     const data = await read('network.list', args);
     const p = data[0];
-    check(data.length === 1 && fields(p, ['boot_id', 'at', 'wall', 'generation', 'next_before', 'records', 'traffic', 'totals', 'dns', 'context', 'activity', 'coverage', 'gaps']) &&
+    check(data.length === 1 && fields(p, ['boot_id', 'at', 'wall', 'generation', 'next_before', 'records', 'traffic', 'totals', 'dns', 'context', 'activity', 'packets', 'coverage', 'gaps']) &&
       canonicalUuid(p.boot_id) && positive(p.at) && unsigned(p.wall) && unsigned(p.generation));
     if (p.boot_id !== status?.boot_id) throw failure('stale snapshot');
     const c = p.coverage, gaps = p.gaps;
@@ -845,6 +886,7 @@ window.Agent = (() => {
     }
     if (p.context !== undefined) for (const item of observationList(p.context, 64)) networkContext(item, p);
     if (p.activity !== undefined) networkActivity(p);
+    networkPackets(p, start, tick);
     return p;
   }
 
@@ -922,5 +964,5 @@ window.Agent = (() => {
     return { cancel, detach: () => { cancel(); ackListeners.delete(gen); } };
   }
 
-  return Object.freeze({ status, sameRun, confirmRun, alerts, alertId, show, processes, actions, allowlist, rules, config, observations, network, networkImages, cites, citations, incidents, peerAddress, updateStatus, recordScopes, items, text, processKey, ackSupport, acknowledge });
+  return Object.freeze({ status, sameRun, confirmRun, alerts, alertId, show, processes, actions, allowlist, rules, config, observations, network, networkImages, packetRemaining, cites, citations, incidents, peerAddress, updateStatus, recordScopes, items, text, processKey, ackSupport, acknowledge });
 })();

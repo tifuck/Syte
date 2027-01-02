@@ -95,7 +95,7 @@
 .obs-view .obs-record .obs-extra small { flex: 1; min-width: 0; color: var(--text); }
 .obs-view .obs-record .obs-tag small { display: inline; margin-left: 8px; }
 .obs-view .obs-list > p { padding: 16px var(--row-inset) 8px; }
-.obs-view .obs-list > button:not(.obs-record) { margin: 0 var(--row-inset) 12px; height: var(--control); width: auto; }
+.obs-view .obs-list > button:not(.obs-record, .obs-app) { margin: 0 var(--row-inset) 12px; height: var(--control); width: auto; }
 
 .obs-view .obs-detail { flex: 0 0 clamp(300px, 36%, 440px); }
 .obs-view .obs-detail header, .obs-view .obs-detail footer, .obs-view .obs-detail footer button {

@@ -904,6 +904,12 @@ fn full_taps_do_not_block_history_or_silently_lose_data() {
     assert_eq!(snapshot.gaps.history, Some(2));
     assert_eq!(snapshot.gaps.store, Some(1025));
     assert_eq!(snapshot.gaps.queue, Some(1025));
+    assert_eq!(net.upstream_loss_count(), 1025);
+    net.gaps(NetworkGaps {
+        queue: Some(u64::MAX - 1),
+        ..Default::default()
+    });
+    assert_eq!(net.upstream_loss_count(), u64::MAX);
     let missing = net
         .page(NetworkParams {
             before: Some(2),
@@ -976,6 +982,81 @@ fn pause_and_file_revocation_invalidate_queued_live_and_store_tickets() {
     assert_eq!(final_page.coverage.history_ms, 0);
     assert!(net.restrict(&Config::default()));
     assert!(!net.try_send(attempt()));
+}
+
+#[test]
+fn raw_delivery_allows_a_scope_writer_before_consumer_reentry() {
+    let net = make(&format!("{ON}network_packets=true\nudp_monitor=true"));
+    let writer = net.clone();
+    let (tx, rx) = mpsc::channel();
+    let initial = net.generation();
+    net.deliver_raw(health_clock().0, || {
+        let handle = thread::spawn(move || tx.send(writer.set_udp_verified(true)).unwrap());
+        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        assert_ne!(net.generation(), initial);
+        handle.join().unwrap();
+    });
+    assert_ne!(net.generation(), initial);
+}
+
+#[test]
+fn upstream_losses_include_kernel_gaps_but_not_raw_events() {
+    let net = make(&format!("{ON}network_packets=true"));
+    let delta = NetworkGaps {
+        ring: Some(2),
+        tracking: Some(3),
+        invalid: Some(5),
+        queue: Some(7),
+        ..Default::default()
+    };
+    net.gaps(delta);
+    net.raw_gaps(net.generation(), delta);
+    assert_eq!(net.upstream_loss_count(), 17);
+    let gaps = page(&net).gaps;
+    assert_eq!(
+        (gaps.ring, gaps.tracking, gaps.invalid, gaps.queue),
+        (Some(4), Some(6), Some(10), Some(14))
+    );
+    net.gaps(NetworkGaps {
+        ring: Some(u64::MAX),
+        ..Default::default()
+    });
+    assert_eq!(net.upstream_loss_count(), u64::MAX);
+}
+
+#[test]
+fn packets_only_opt_out_preserves_independent_evidence() {
+    use syte_engine::network::NetworkDetector;
+    let (tx, _rx) = mpsc::sync_channel(4);
+    let hooks = Hooks {
+        detection: Some(tx),
+        ..Hooks::default()
+    };
+    let on = config(&ALL.replace("[agent]", "[agent]\nnetwork_packets=true"));
+    let net = Network::new(BOOT, &on, hooks, MonoTime::from_nanos(1));
+    assert!(net.set_udp_verified(true));
+    let generation = net.generation();
+    let mut f = attempt();
+    f.connection.remote = Some("198.51.100.4:443".parse().unwrap());
+    let mut detector = NetworkDetector::new(BOOT);
+    let finding = detector.observe(&f).pop().unwrap();
+    assert!(net.activity(Some(generation), &finding, Some(FileId::new(3, 4))));
+    assert!(net.try_send(f));
+    assert!(net.try_dns(question()));
+    drain(&net);
+    assert!(net.record_packets(generation, health_clock().0, 0, false, &[]));
+    let (before, permit) = net.snapshot(Default::default(), None).unwrap();
+    assert!(before.packets.is_some());
+    assert_eq!(before.activity.unwrap().items().len(), 1);
+    assert!(permit.while_current(|| ()).is_some());
+    assert!(net.restrict(&config(ALL)));
+    assert!(permit.while_current(|| ()).is_none());
+    let after = page(&net);
+    assert!(after.packets.is_none());
+    assert_eq!(after.generation, generation);
+    assert_eq!(after.records.items().len(), 1);
+    assert_eq!(after.dns.items().len(), 1);
+    assert_eq!(after.activity.unwrap().items().len(), 1);
 }
 
 #[test]

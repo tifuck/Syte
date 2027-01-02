@@ -145,6 +145,21 @@ Programs and record layouts:
   offload or delivery. `UDP_COUNTS` separates output losses, unreadable
   fields, excluded workers and excluded transfers (including peeks and
   truncated reads). Neither optional stream measures kernel-skipped runs.
+- `src/raw.rs` and `src/raw_sensor.rs`: optional FEXIT pair. `raw_open`
+  reports a successful `__sys_socket` for IPv4/IPv6 `SOCK_RAW` or
+  `AF_PACKET` raw or cooked sockets, including legacy `SOCK_PACKET` with
+  `AF_INET` or `AF_PACKET` (both reported as packet sockets). Packet
+  EtherTypes use the low 16 bits converted to host order. Only the observed caller's
+  tgid and group-leader start time are used. Excludes the agent, kernel and
+  I/O workers; does not cover alternative paths such as io_uring socket
+  creation or existing sockets. `raw_promisc` reports successful
+  `__dev_set_promiscuity` zero crossings confirmed by the resulting device
+  flags. A reference can be released asynchronously, so it names only the
+  interface and state, never an actor. `RAW_POLICY` sets host network
+  namespace (zero disables) and agent tgid. `RAW_EVENTS` (64 KiB) carries
+  48-byte `RAW_ABI` records. `RAW_COUNTS` separates ring failures and
+  unreadable evidence. Neither hook captures packets or sets device flags.
+  Both need traceable functions and the FEXIT argument count helper.
 - `shim/exec_record.c`: its CO-RE C shim, one read function per path
   (start, parent, `real_cred` ids and capabilities, exe inode, argument
   range, session, terminal, descriptor table, open file, socket family),
@@ -231,8 +246,8 @@ only other functions are the `memcpy`, `memmove`, `memset`, `memcmp` and
 The verifier accepted them on Rocky 9 (kernel 5.14.0-741.22.1.el9_9) in
 the P1.1.1 VM run (`tests/integration/README.md`, exec-spike.sh).
 
-The production `exec-sensor` object contains the exec, fork, exit and
-TCP/UDP programs. A build check does not verify runtime attachment.
+The production `exec-sensor` object contains the exec, fork, exit, TCP/UDP
+and raw network programs. A build check does not verify runtime attachment.
 The CI `ebpf` job and the release workflow build it with the same tools
 and both checks above (P0.2.11).
 

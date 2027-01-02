@@ -66,6 +66,14 @@ MAP(UDP_EVENTS, 27, 0, 0, 262144)
 #ifndef NO_UDP_POLICY
 MAP(UDP_POLICY, 2, 4, 4, 1)
 #endif
+#ifndef NO_RAW_POLICY
+MAP(RAW_POLICY, 2, 4, 4, 2)
+#endif
+#ifndef RAW_SIZE
+#define RAW_SIZE 65536
+#endif
+MAP(RAW_EVENTS, 27, 0, 0, RAW_SIZE)
+MAP(RAW_COUNTS, 6, 4, 8, 2)
 #ifndef NO_SCRATCH
 MAP(EXEC_SCRATCH, 6, 4, 12744, 1)
 #endif
@@ -79,6 +87,12 @@ struct task { int tgid; int pid; };
 #else
 struct task { int tgid; int pid; } __attribute__((preserve_access_index));
 #endif
+#ifndef NO_RAW_OPEN
+__attribute__((section("fexit/__sys_socket"), used))
+int raw_open(struct task *t) { return t->tgid; }
+#endif
+__attribute__((section("fexit/__dev_set_promiscuity"), used))
+int raw_promisc(struct task *t) { return t->tgid; }
 #ifndef FORK_SECTION
 #define FORK_SECTION "raw_tp/sched_process_fork"
 #endif
@@ -182,6 +196,9 @@ check udp-no-policy 1 'no 28-byte map definition UDP_POLICY in section maps' -g 
 check udp-short-counts 1 'map UDP_COUNTS: expected max 4 flags 0 and no pinning' -g -DUDP_LEN=3
 check udp-no-recv 1 'no program udp4_recv in section fexit/inet_recvmsg' -g -DNO_UDP_RECV
 check udp-release-at-exit 1 'no program udp6_release in section fentry/inet6_release' -g -DRELEASE_SECTION='"fexit/inet6_release"'
+check raw-no-open 1 'no program raw_open in section fexit/__sys_socket' -g -DNO_RAW_OPEN
+check raw-no-policy 1 'no 28-byte map definition RAW_POLICY in section maps' -g -DNO_RAW_POLICY
+check raw-short-ring 1 'map RAW_EVENTS: expected max 65536 flags 0 and no pinning' -g -DRAW_SIZE=32768
 check no-scratch 1 'no 28-byte map definition EXEC_SCRATCH in section maps' -g -DNO_SCRATCH
 check fork-as-tracepoint 1 'no program sched_process_fork in section raw_tp/sched_process_fork' \
 	-g -DFORK_SECTION='"tracepoint/sched/sched_process_fork"'

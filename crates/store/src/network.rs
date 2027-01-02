@@ -81,12 +81,16 @@ fn window(scope: &NetworkCoverage, now: WallTime) -> Result<Option<Window>> {
 
 // Never wait behind another writer for low-priority history. Restore the
 // connection's own timeout even if BEGIN IMMEDIATE failed.
-fn begin(conn: &Connection) -> Result<Transaction<'_>> {
+pub(super) fn begin_network(conn: &Connection) -> Result<Transaction<'_>> {
     let ms: u32 = conn.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
     conn.busy_timeout(Duration::ZERO)?;
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate);
     conn.busy_timeout(Duration::from_millis(u64::from(ms)))?;
-    let tx = tx?;
+    Ok(tx?)
+}
+
+fn begin(conn: &Connection) -> Result<Transaction<'_>> {
+    let tx = begin_network(conn)?;
     check_size(&tx)?;
     Ok(tx)
 }
@@ -104,7 +108,7 @@ fn check_size(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-fn fits(tx: &Transaction<'_>, max_bytes: u64) -> Result<bool> {
+pub(super) fn fits(tx: &Transaction<'_>, max_bytes: u64) -> Result<bool> {
     let limit = max_bytes.saturating_sub(NETWORK_HEADROOM_BYTES);
     // Same live pages as alert admission, including indices and the pending transaction.
     Ok(tx.query_row(
@@ -505,6 +509,7 @@ mod tests {
                 records: history.records,
                 traffic: List::new(),
                 totals: None,
+                packets: None,
                 dns: List::new(),
                 context: None,
                 activity: None,

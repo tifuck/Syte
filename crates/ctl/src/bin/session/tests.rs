@@ -1736,6 +1736,119 @@ fn chain_catch_up_notifies_once_despite_activity_replay_and_reconnect() {
     );
 }
 
+fn network_alert(rule: &str, severity: Severity) -> AlertItem {
+    let mut item = chain_alert(rule);
+    let EventPayload::AlertRaise(alert) = &mut item.alert.payload else {
+        unreachable!()
+    };
+    alert.category = Category::Anomaly;
+    alert.severity = severity;
+    alert.title = TitleText::from("<b>private</b> 203.0.113.24:443 example.com");
+    item
+}
+
+#[test]
+fn network_catch_up_retries_one_fixed_reason_with_its_own_review_id() {
+    let mut session = Session::default();
+    let item = network_alert("network:exfiltration", Severity::High);
+    let mut repeat = item.clone();
+    repeat.cursor = cursor("repeat");
+    exchange(
+        &mut session,
+        [
+            (LIST, change(item.clone())),
+            (LIST, page_end()),
+            (TAIL, subscribed()),
+            (TAIL, change(repeat.clone())),
+            (TAIL, change(alert(9, Severity::Critical))),
+        ],
+        Stop::Link,
+    );
+    assert_eq!(flush(&mut session, false), (Severity::Critical, 2));
+    assert!(session.checkpoint.is_none());
+    assert_eq!(
+        delivered_args(&mut session).last().unwrap(),
+        "2 alerts. Highest severity: critical. High alert: PID 4242: unusual upload with supporting evidence. Review the destination and byte counts in Syte.\nsyte-ctl alerts show 01010101-0101-0101-0101-010101010101/7"
+    );
+    exchange(
+        &mut session,
+        [(TAIL, subscribed()), (TAIL, change(repeat))],
+        Stop::Link,
+    );
+    assert!(session.pending.is_empty());
+    assert_eq!(session.checkpoint, Some(cursor("repeat")));
+    session.change(&ack(item)).unwrap();
+    assert!(session.pending.is_empty());
+}
+
+#[test]
+fn network_notices_require_open_high_and_exact_corroborated_rules() {
+    for (rule, reason) in [
+        ("network:beacon", "Review the timing and peer"),
+        ("network:dns-tunnel", "No visit confirmed"),
+        ("network:fan-out", "Review the process and peers"),
+        ("network:unexpected-service", "Review the process and port"),
+        (
+            "network:download-surge",
+            "Review the source and byte counts",
+        ),
+        (
+            "network:generated-domains",
+            "Review the requester and timing",
+        ),
+    ] {
+        let mut session = Session::default();
+        let mut item = network_alert(rule, Severity::Critical);
+        item.alert.proc = None;
+        session.change(&item).unwrap();
+        session.schedule(Instant::now());
+        let args = delivered_args(&mut session);
+        assert_eq!(args[0], "--urgency=critical");
+        let body = args.last().unwrap();
+        assert!(body.contains(reason) && body.contains("PID unavailable"));
+        assert!(
+            !body.contains("private")
+                && !body.contains("203.0.113")
+                && !body.contains("example.com")
+        );
+    }
+    let mut session = Session::default();
+    for rule in [
+        "network:first-peer",
+        "network:peer-limit",
+        "network:periodic",
+        "network:score",
+        "network:beacon-extra",
+    ] {
+        session
+            .change(&network_alert(rule, Severity::High))
+            .unwrap();
+        assert!(session.pending.is_empty(), "{rule}");
+    }
+    let mut cut = network_alert("network:beacon", Severity::High);
+    if let EventPayload::AlertRaise(alert) = &mut cut.alert.payload {
+        alert.rule_id = NameText::from_partial_bytes(b"network:beacon");
+    }
+    let mut low = network_alert("network:beacon", Severity::High);
+    if let EventPayload::AlertRaise(alert) = &mut low.alert.payload {
+        alert.confidence = Confidence::Low;
+    }
+    let mut unknown = network_alert("network:beacon", Severity::High);
+    unknown.state = None;
+    for item in [
+        cut,
+        low,
+        chain_alert("network:beacon"),
+        network_alert("network:beacon", Severity::Medium),
+        ack(network_alert("network:beacon", Severity::High)),
+        unknown,
+    ] {
+        session.change(&item).unwrap();
+        assert!(session.pending.is_empty());
+    }
+    assert!(session.incomplete);
+}
+
 #[test]
 fn fileless_notice_uses_only_the_pid_and_static_reason_once() {
     let mut session = Session::default();

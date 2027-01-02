@@ -5,9 +5,9 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hash, RandomState};
 use std::net::{IpAddr, SocketAddr};
 
-use syte_common::{ByteSource, Connection, DnsEvidence, MonoTime, Traffic};
+use syte_common::{ByteSource, Connection, Direction, DnsEvidence, MonoTime, Traffic};
 
-use super::{MINUTE, NetworkLosses, SECOND, Signal, bump};
+use super::{MINUTE, NetworkLosses, Pattern, SECOND, Signal, bump};
 
 /// FIFO by admission on the nondecreasing consumer clock. One index entry
 /// per key even for a long-running flow. No hot-path scans for a victim.
@@ -58,6 +58,7 @@ pub(super) struct Baseline {
     count: u32,
     services: Vec<(u16, bool)>,
     peers: Vec<IpAddr>,
+    first_contacts: Distinct<8>,
     limited: bool,
 }
 
@@ -71,6 +72,12 @@ pub(super) enum Novelty {
 }
 
 impl Baseline {
+    /// Called only on a first address with a directly observed destination.
+    pub fn fan_out(&mut self, at: u64) -> Option<Pattern> {
+        let start = self.first_contacts.add(at, at)?;
+        Some(Pattern::FanOut { start })
+    }
+
     /// Compare like operations only. Local-only observations can establish
     /// a baseline, but cannot raise a change or a first peer themselves.
     pub fn observe(
@@ -222,23 +229,34 @@ impl Counters {
 pub(super) struct Volumes([Volume; 2]);
 
 impl Volumes {
+    pub fn movement_reported(&mut self, index: usize) {
+        self.0[index].movement_reported = true;
+    }
+
     pub fn add(
         &mut self,
         at: u64,
         bytes: [Option<u64>; 2],
         source: ByteSource,
+        direction: Option<Direction>,
         losses: &mut NetworkLosses,
-    ) -> [Option<Signal>; 2] {
-        std::array::from_fn(|i| self.0[i].add(at, bytes[i]?, source, i == 0, losses))
+    ) -> [(Option<Signal>, Option<Pattern>); 2] {
+        std::array::from_fn(|i| {
+            bytes[i].map_or((None, None), |n| {
+                self.0[i].add(at, n, source, direction, i == 0, losses)
+            })
+        })
     }
 }
 
 #[derive(Default)]
 struct Volume {
     start: u64,
+    first: u64,
     last: u64,
     bytes: u64,
     prior: [u64; 4],
+    movement_reported: bool,
     reported: bool,
 }
 
@@ -250,55 +268,79 @@ impl Volume {
         at: u64,
         bytes: u64,
         source: ByteSource,
+        direction: Option<Direction>,
         upload: bool,
         losses: &mut NetworkLosses,
-    ) -> Option<Signal> {
+    ) -> (Option<Signal>, Option<Pattern>) {
+        const FLOOR: u64 = 64 * 1024 * 1024;
         if at < self.last || bytes == 0 {
-            return None;
+            return (None, None);
         }
         self.last = at;
         if self.start == 0 || at - self.start >= 2 * MINUTE {
             self.prior = [0; 4];
             self.start = at;
+            self.movement_reported = false;
             self.bytes = 0;
             self.reported = false;
         } else if at - self.start >= MINUTE {
             self.prior.rotate_left(1);
             self.prior[3] = self.bytes;
             self.start += MINUTE;
+            self.movement_reported = false;
             self.bytes = 0;
             self.reported = false;
         }
         let Some(total) = self.bytes.checked_add(bytes) else {
             bump(&mut losses.accounting);
             *self = Self::default();
-            return None;
+            return (None, None);
         };
+        if self.bytes == 0 {
+            self.first = at;
+        }
+        let movement = (source == ByteSource::Syscall
+            && direction.is_some()
+            && !self.movement_reported
+            && total >= FLOOR)
+            .then(|| Pattern::Movement {
+                start: MonoTime::from_nanos(self.first),
+                upload,
+                bytes: total,
+            });
         self.bytes = total;
-        let peak = self.prior.iter().copied().max()?;
-        if self.reported || self.prior.contains(&0) || total < 64 * 1024 * 1024 || total / 8 < peak
-        {
-            return None;
+        let peak = self.prior.iter().copied().max().unwrap_or_default();
+        if self.reported || self.prior.contains(&0) || total < FLOOR || total / 8 < peak {
+            return (None, movement);
         }
         self.reported = true;
-        Some(Signal::Transfer {
-            start: MonoTime::from_nanos(self.start),
-            source,
-            upload,
-            bytes: total,
-            peak,
-        })
+        (
+            Some(Signal::Transfer {
+                start: MonoTime::from_nanos(self.start),
+                source,
+                upload,
+                bytes: total,
+                peak,
+            }),
+            movement,
+        )
     }
 }
 
 /// Return only ephemeral fingerprints. Exclude reverse lookups, local
 /// discovery, IDNs and simple counters. A single unusual name is not a hit.
-pub(super) fn unusual_label(dns: &DnsEvidence, hash: &RandomState) -> Option<(u64, u64)> {
+pub(super) fn unusual_label(dns: &DnsEvidence, hash: &RandomState) -> Option<(u64, u64, bool)> {
     let (label, parent) = dns.question.as_str()?.split_once('.')?;
-    if label.len() < 32
-        || !parent.contains('.')
-        || parent.ends_with(".arpa")
-        || parent.ends_with(".local")
+    let direct = !parent.contains('.');
+    if label.len() < (if direct { 16 } else { 32 })
+        || (direct
+            && (!matches!(dns.qtype, 1 | 28)
+                || parent.len() < 2
+                || !parent.bytes().all(|b| b.is_ascii_alphabetic())))
+        || matches!(
+            parent.rsplit('.').next(),
+            Some("arpa" | "local" | "localhost")
+        )
     {
         return None;
     }
@@ -316,5 +358,11 @@ pub(super) fn unusual_label(dns: &DnsEvidence, hash: &RandomState) -> Option<(u6
     if digits < 4 || label.len() - digits < 4 || symbols.count_ones() < 12 {
         return None;
     }
-    Some((hash.hash_one(label), hash.hash_one(parent)))
+    // Count distinct prefixes for direct names, not just changing suffix counters.
+    let value = if direct {
+        &label.as_bytes()[..12]
+    } else {
+        label.as_bytes()
+    };
+    Some((hash.hash_one(value), hash.hash_one(parent), direct))
 }

@@ -63,9 +63,11 @@ is partly implemented, only the working part is described here.
   require root in host namespaces and a restart to enable.
   `udp_monitor` reports local unicast endpoints and lengths in `observations`.
   `dns_queries` requires it and adds selected outbound UDP/53 questions.
-  This packet view shows no caller, answer or delivery. Forwarding, ambiguous
-  addresses, bridges or an unsupported link such as TUN or WireGuard can
-  suspend host-wide packet monitoring without stopping socket operations.
+  This packet view shows no caller, answer or delivery. Verified local
+  point-to-point links can participate. Excluded addresses (for example,
+  on forwarding or bridged interfaces) can leave `network.udp.partial`
+  coverage. Failed topology checks can pause capture independently of
+  socket operations.
 - The two home options use inotify on at most 32 eligible local accounts
   (`/home/<user>`, UIDs 1000–59999). They report writable closes and moves
   into watched directories, not existing contents, nested trees or writers.
@@ -201,6 +203,12 @@ See [guest evidence](#network-guest-evidence) and [open gates](REMAINING.md#wave
   A TCP close can flag an unmeasured direction in `gaps.traffic` and mark
   participating totals `incomplete` without identifying a missing caller.
   An unflagged group can still miss calls. Neither view measures wire bytes.
+- **Host packets.** `agent.network_packets` adds a transient window of up
+  to 64 peer, interface, direction and protocol groups to Applications and
+  the CLI. UDP requires `udp_monitor`. These are observed copies, not wire
+  totals, payloads or process evidence. The same opt-in gates separate
+  events for successful raw/packet socket opens and device promiscuity
+  transitions. A device transition does not identify a responsible process.
 - **DNS.** With both `udp_monitor` and `dns_queries`, the socket page can
   show [questions and matched answers](../architecture/LINUX-SENSORS.md#dns-evidence)
   with TTL. Only verified sends identifying one caller can add a requester,
@@ -239,15 +247,19 @@ See [guest evidence](#network-guest-evidence) and [open gates](REMAINING.md#wave
   by restart. With the monitor running, reload a valid file to narrow scope
   or retention even if the rules are refused. Disable dependent keys too.
   Accounting can be disabled alone. DNS can still measure send lengths
-  for attribution. Packet settings can outlive socket monitoring.
+  for attribution. `agent.udp_monitor` can keep measuring UDP packets after
+  socket monitoring stops. `agent.network_packets` requires
+  `agent.network_monitor` and is revoked with it.
   Revocation invalidates affected queues and cached results, not bytes
   already sent or stored alerts. Refresh to check access. Desktop clears
   the network page on failed reads, reported scope loss, hiding or expiry.
 
-**Offline dashboard verification.** An independent run of the [synthetic
-Network fixture](../../tests/desktop-ui/observations/README.md#traffic--history)
-passed at 1280×800, 900×600 and 450×300. This checks the browser document,
-not native GTK/WebKitGTK, an installed service, live sensors or notifications.
+**Offline checks.** Focused Rust tests and the three network evidence
+verifiers passed. Synthetic Chrome checks at 1280×800, 900×600 and 450×300
+covered the [grouped dashboard and evidence](../../tests/desktop-ui/observations/README.md#traffic--history),
+packet display, totals and [alert links](../../tests/desktop-ui/alerts/README.md#network-findings)
+to History and DNS. These checks do not establish native GTK/WebKitGTK,
+installed service, live sensor or notification behavior.
 
 ### Network guest evidence
 
@@ -379,6 +391,17 @@ acceptance. They do not explain losses on earlier builds.
   file read, causation or automatic action. **Network → Activity** shows
   first peers in detector memory and similar intervals for up to 30 minutes,
   not alerts, notifications or a persistent baseline.
+- Corroborated patterns can raise review alerts for beaconing, fan-out,
+  unexpected services, unusual uploads or downloads and suspect DNS
+  patterns. The [signed offline import](../../crates/agent/NETWORK-SOURCES.md#signed-offline-indicator-import)
+  accepts approved first-party indicators, not an automatic feed.
+  `syte-network-import` is a source-build example only
+  (`cargo build --example syte-network-import`), not part of the portable bundle.
+- `agent.network_baselines` requires detection and positive history retention.
+  [Bounded per-image profiles](../../crates/store/README.md#network-baselines)
+  compare peers, service ports and measured minute peaks against prior
+  observations. A familiar profile does not suppress a finding. A valid
+  baseline-only opt-out applies even if replacement rules are refused.
 - `agent.network_auth` additionally requires `network_detection`. Selected
   [local PAM reports](../architecture/LINUX-SENSORS.md#auth-sensor) can
   supply `auth.login`, `auth.su` and `auth.sudo` events. A later network
@@ -680,6 +703,8 @@ and restore, kills and firewall actions [remain unverified live](REMAINING.md#3-
   known serving boot. Requests coalesce. Only the separate poll can confirm
   health, not the stream.
 - Alert notifications are best effort for open high or critical alerts.
+  For `network:` IDs the helper further requires a recognized corroborated
+  anomaly with at least medium confidence, not a list hit or novelty alone.
   Login reads up to 32 open alerts, then tails remaining changes. Batches
   hold up to 256 alerts with at least ten seconds between attempts. The
   helper holds its checkpoint on failed delivery or unknown alert state

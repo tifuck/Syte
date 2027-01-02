@@ -874,6 +874,105 @@ pub struct NetworkGaps {
     pub activity: Option<u64>,
 }
 
+/// One host packet group. No socket, process, port or delivery inference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PacketPeer {
+    /// Remote unicast IP, relative to the host interface.
+    pub peer: IpAddr,
+    /// Host interface index, including the zone for link-local addresses.
+    pub ifindex: u32,
+    /// Observed direction, not connection initiation.
+    pub direction: Direction,
+    /// IPv4 protocol or IPv6 next header, not an application protocol.
+    pub protocol: u8,
+    /// ICMP type and code, only for ICMP or ICMPv6.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icmp: Option<[u8; 2]>,
+    /// Observed host packets, not a wire count (offload can change it).
+    #[serde(with = "wire::decimal_u64")]
+    pub count: u64,
+}
+
+impl PacketPeer {
+    /// Only fixed IP headers. No IPv6 extension-chain or fragment inference.
+    pub fn valid(&self, udp: bool) -> bool {
+        let v4 = self.peer.is_ipv4();
+        self.count != 0
+            && (1..=i32::MAX.unsigned_abs()).contains(&self.ifindex)
+            && self.peer.to_canonical() == self.peer
+            && unicast(self.peer)
+            && !matches!(self.peer, IpAddr::V4(ip) if !(1..224).contains(&ip.octets()[0]))
+            && (!self.peer.is_loopback() || self.direction == Direction::Outbound)
+            && match self.protocol {
+                1 => v4 && self.icmp.is_some(),
+                58 => !v4 && self.icmp.is_some(),
+                17 => udp && self.icmp.is_none(),
+                0 | 43 | 44 | 59 | 60 | 135 | 139 | 140 | 255 => false,
+                _ => self.icmp.is_none(),
+            }
+    }
+
+    /// Group identity excludes the measurement.
+    pub fn same_group(&self, other: &Self) -> bool {
+        *self
+            == Self {
+                count: self.count,
+                ..*other
+            }
+    }
+}
+
+/// Nonpersistent host packet counters in one fixed, verified window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PacketWindow {
+    /// Start of this collection interval, on the boot clock.
+    pub since: MonoTime,
+    /// Most recent completed drain and locality check, not packet time.
+    pub checked: MonoTime,
+    /// At least one local endpoint could not be verified and was excluded.
+    pub partial: bool,
+    /// Kernel packet-socket drops reported in this window.
+    #[serde(with = "wire::decimal_u64")]
+    pub kernel_dropped: u64,
+    /// Received but rejected during validation.
+    #[serde(with = "wire::decimal_u64")]
+    pub rejected: u64,
+    /// Valid packets omitted because the group or count limit was reached.
+    #[serde(with = "wire::decimal_u64")]
+    pub omitted: u64,
+    /// One row per interface, peer, direction, protocol and ICMP type/code.
+    pub peers: List<PacketPeer, NETWORK_PAGE_SIZE>,
+}
+
+impl PacketWindow {
+    /// Exclusive end of both the measurement and its freshness proof.
+    pub fn expires(&self) -> u64 {
+        self.since
+            .as_nanos()
+            .saturating_add(60_000_000_000)
+            .min(self.checked.as_nanos().saturating_add(5_000_000_000))
+    }
+
+    /// Measured losses only; this is never proof of wire completeness.
+    pub fn loss(&self) -> bool {
+        self.kernel_dropped != 0 || self.rejected != 0 || self.omitted != 0
+    }
+
+    fn valid_at(&self, now: MonoTime, udp: bool) -> bool {
+        let peers = self.peers.items();
+        self.since.as_nanos() != 0
+            && self.since <= self.checked
+            && self.checked <= now
+            && now.as_nanos() < self.expires()
+            && !self.peers.is_truncated()
+            && peers.iter().enumerate().all(|(i, peer)| {
+                peer.valid(udp) && !peers[..i].iter().any(|other| peer.same_group(other))
+            })
+    }
+}
+
 /// One immutable network snapshot. Never feed these lists back into detection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkPage {
@@ -910,6 +1009,9 @@ pub struct NetworkPage {
     /// Only with detection on: absent means not available, empty nothing seen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<List<NetworkActivity, NETWORK_PAGE_SIZE>>,
+    /// Current host packet metadata, only with a current packet coverage check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packets: Option<PacketWindow>,
     /// Policy and source evidence.
     pub coverage: NetworkCoverage,
     /// Measured losses, not a guarantee of completeness.
@@ -917,6 +1019,34 @@ pub struct NetworkPage {
 }
 
 impl NetworkPage {
+    fn packets_valid(&self) -> bool {
+        let scope = &self.coverage;
+        let mut checks = scope
+            .checks
+            .items()
+            .iter()
+            .filter(|c| c.name.as_str() == "network_packets");
+        let first = checks.next();
+        if checks.next().is_some() {
+            return false;
+        }
+        let state = first.map(|c| c.state.as_str());
+        match &self.packets {
+            None => !matches!(state, Some("live" | "degraded")),
+            Some(window) => {
+                scope.enabled
+                    && !scope.paused
+                    && state
+                        == Some(if window.loss() || window.partial {
+                            "degraded"
+                        } else {
+                            "live"
+                        })
+                    && window.valid_at(self.at, scope.udp)
+            }
+        }
+    }
+
     /// Validate scope, timestamps, lists and record order before display.
     pub fn valid(&self) -> bool {
         let scope = &self.coverage;
@@ -926,6 +1056,7 @@ impl NetworkPage {
             || self.traffic.is_truncated()
             || self.dns.is_truncated()
             || scope.checks.is_truncated()
+            || !self.packets_valid()
             || scope.history_ms > NetworkHistoryMs::MAX
             || (scope.dns && !scope.udp)
             || (!scope.enabled

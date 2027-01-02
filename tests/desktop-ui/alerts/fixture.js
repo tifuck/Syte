@@ -232,6 +232,90 @@ document.addEventListener('DOMContentLoaded', () => {
   };
 });
 
+document.addEventListener('DOMContentLoaded', () => {
+  const scenario = new URLSearchParams(location.search).get('case');
+  const gaps = scenario === 'network-gaps';
+  if (!gaps && scenario !== 'network-findings') return;
+  const deliver = window.agentReply;
+  const ts_wall = String(BigInt(Date.now() - 60000) * 1000000n);
+  const key = { pid: 501, start_ns: '9007199254740993' };
+  const peer = '203.0.113.24:443';
+  const resolver = '[2001:db8::53]:53';
+  const list = 'Local:local-example:7';
+  const bridge = window.webkit.messageHandlers.agent;
+  const send = bridge.postMessage;
+  window.networkReads = 0;
+  bridge.postMessage = message => {
+    const { op, id } = JSON.parse(message);
+    if (op !== 'network.list') return send(message);
+    window.networkReads++;
+    window.agentReply({ id, ok: true, data: [{
+      boot_id: '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0', generation: '1', at: '9007200254740993', wall: ts_wall,
+      records: [], traffic: [], dns: [], gaps: { cursor_lost: false },
+      coverage: { enabled: true, paused: false, udp: true, dns: true, detection: true, accounting: false, history_ms: 0, checks: [] }
+    }] });
+  };
+  window.agentReply = reply => {
+    const rows = reply.data.filter(line => line.type === 'alert');
+    for (const { body } of rows) {
+      const evt = body.alert;
+      const { host_id, boot_id, event_id: id } = evt;
+      const proc = { key };
+      const caller = id === '2' || id === '5' ? null : proc;
+      Object.assign(evt, { ts_wall, ts_mono_ns: '9007200254740993', proc: caller });
+      body.state = { history: [] };
+      const object = [{ field: 'net.netns', value: '7' }];
+      const evidence = { events: [], processes: caller ? [caller] : [], connections: [], files: [], dedupe: { object } };
+      const add = (name, value) => object.push({ field: `net.${name}`, value });
+      function finding(rule, title, severity = 'high') {
+        Object.assign(evt.payload, { rule_id: `network:${rule}`, title, severity, category: 'anomaly', confidence: 'medium', evidence });
+      }
+      if (id === '5') {
+        finding('listed-domain', 'DNS question matched an indicator', 'medium');
+        add('resolver', gaps ? { str: resolver, truncated: true } : resolver);
+        add('qtype', '28');
+        add('list', list);
+      } else if (id === '4') {
+        finding('listed-peer', gaps ? 'UDP receive matched an indicator' : 'UDP send matched an indicator', 'medium');
+        evidence.connections.push({ protocol: 'udp', direction: gaps ? 'inbound' : 'outbound', remote: peer });
+        add('phase', gaps ? 'udp_receive' : 'udp_send');
+        add('endpoint', `udp:${peer}${gaps ? '' : ' connected_socket'}`);
+        add('list', `${list} 203.0.113.0/24`);
+      } else if (id === '3') {
+        finding('exfiltration', '67108864 syscall bytes sent in under 60s; sensitive open, memfd');
+        evidence.connections.push({ protocol: 'tcp', direction: 'outbound', remote: peer });
+        add('phase', 'transfer');
+        add('endpoint', `tcp:${peer}`);
+        add('support', 'sensitive open, memfd');
+        const exec = { host_id, boot_id, event_id: '10', ts_wall, ts_mono_ns: '9007199254740994',
+          kind: 'process.exec', proc: { key, snapshot: { exe: '/tmp/<worker>', exe_id: '12:34' } }, payload: { fileless: 'memfd' } };
+        const file = { host_id, boot_id, event_id: '11', ts_wall, ts_mono_ns: '9007199254740995',
+          kind: 'file.sensitive_read', proc, payload: { path: '/tmp/report', id: '12:35' } };
+        evidence.events = [exec, file].map(({ boot_id, event_id }) => ({ boot_id, event_id }));
+        if (gaps) exec.host_id = '11234567-89ab-cdef-0123-456789abcdef';
+        if (rows.length === 1) for (const body of [file, exec]) reply.data.push({ v: 1, id: '1', type: 'event', body });
+      } else if (id === '2') {
+        finding('download', '67108864 observed bytes received; peak of four previous observation minutes: 100', 'low');
+        if (!gaps) evidence.connections.push({ protocol: 'tcp', direction: 'outbound', remote: peer });
+        add('phase', 'closed');
+        add('endpoint', `tcp:${peer}`);
+        add('byte_source', 'socket_counter');
+      } else if (gaps) {
+        finding('dns-tunnel', '10 long mixed DNS labels under one parent in under 60s; listed');
+        add('resolver', resolver);
+        add('qtype', '1');
+        add('support', `listed: ${list}`);
+      } else {
+        finding('fan-out', '8 new outbound IPs in under 60s; listed');
+        evidence.connections.push({ protocol: 'tcp', direction: 'outbound', remote: peer });
+        add('phase', 'attempt');
+        add('support', `listed: ${list} 203.0.113.0/24`);
+      }
+    }
+    deliver(reply);
+  };
+});
+
 // Run once from a fresh Overview with an activity or sequence case.
 window.checkActivity = async () => {
   'use strict';
@@ -255,6 +339,52 @@ window.checkActivity = async () => {
       `Unexpected alerts.list reads: ${JSON.stringify(log)}`);
   }
   if (scenario === 'alert-delivery') return checkAlertDelivery({ get, all, assert, waitFor });
+  if (scenario === 'network-findings' || scenario === 'network-gaps') {
+    const gaps = scenario === 'network-gaps';
+    const { allAlerts } = await Agent.alerts();
+    assert(allAlerts.length === 5 && allAlerts.every(row => !row.activity), 'Network findings lost to Activity');
+    Desktop.go('alerts');
+    const resolver = '[2001:db8::53]:53';
+    const peer = '203.0.113.24:443';
+    const targets = all('.alert-row').map(node => node.querySelector('.alert-target')?.textContent);
+    assert(targets[0] === (gaps ? undefined : `DNS resolver: ${resolver}`) && targets[1] === (gaps ? peer : `Connected socket peer: ${peer}`) &&
+      targets[3] === (gaps ? undefined : peer),
+      'Queue confused resolver, match key, prefix or observed peer');
+    for (const row of allAlerts) {
+      Desktop.go('alerts', row.id);
+      await waitFor('#alert-content');
+      const content = get('#alert-content').textContent;
+      const target = get('.alert-object')?.textContent;
+      const review = get('.alert-guidance').textContent;
+      assert(get('.alert-network button') && !window.networkReads, 'Missing link or implicit network read');
+      if (row.rule === 'network:listed-domain') {
+        assert(gaps ? !target && content.includes('DNS resolver unavailable') : target === `DNS resolver: ${resolver}`,
+          'Assumed an incomplete resolver or labeled it as a listed host');
+        assert(content.includes('Local:local-example:7') && content.includes('does not prove an answer or a visit') &&
+          content.includes('RequesterUnavailable') && review.includes('not the resolver'), 'Missing DNS uncertainty');
+      } else if (row.rule === 'network:listed-peer') {
+        assert(target === `${gaps ? 'Observed' : 'Connected socket'} peer: ${peer}` &&
+          content.includes(gaps ? 'udp receive' : 'udp send') && content.includes('not the message') !== gaps &&
+          content.includes('does not confirm delivery') !== gaps, 'Wrong UDP source or operation');
+      } else if (row.rule === 'network:exfiltration') {
+        assert(content.includes('lower bound') && review.includes('prove data theft') && content.includes('sensitive open, memfd') &&
+          content.includes('PID 501, start 9007199254740993 ns'), 'Missing transfer evidence or caveat');
+        const steps = all('#alert-content li');
+        assert(steps[0].textContent.includes('/10') && steps[1].textContent.includes('/11') && steps[1].textContent.includes('Sensitive file opened') &&
+          steps[0].textContent.includes('Cited event unavailable') === gaps && content.includes('/tmp/<worker>') !== gaps && !get('worker'),
+          'Wrong citation order, wrong host or injected markup');
+      } else if (row.rule === 'network:download') {
+        assert(content.includes('not attributed to a program') && content.includes('CallerUnavailable') &&
+          (gaps ? !target && content.includes('No single endpoint confirmed') : target === `Observed peer: ${peer}`), 'Invented caller or peer');
+      } else if (gaps) assert(content.includes('does not prove tunneling') && content.includes('may have expired'), 'Inferred DNS tunnel');
+      else assert(target === `Observed peer: ${peer}` && content.includes('does not prove contact') && review.includes('not the whole group'), 'Inferred contact or whole group');
+    }
+    get('.alert-network button').click();
+    await waitFor('.net-tabs button[aria-pressed="true"]');
+    assert(get('#screen-title').textContent === 'Network' && window.networkReads === 1 &&
+      get('.net-tabs button[aria-pressed="true"]').textContent === (gaps ? 'DNS' : 'History'), 'Did not open the right Network tab');
+    return;
+  }
   const retained = new Map([
     ['activity-backlog', 199], ['activity-cap', 199], ['activity-error', 100], ['activity-cycle', 199],
     ['activity-refresh', 2], ['indicator-outbound', 0], ['indicator-mismatch', 0]

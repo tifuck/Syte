@@ -198,6 +198,10 @@ fn retained(scope: &Scope, fact: &NetworkFact, (at, wall): (MonoTime, WallTime))
 }
 
 impl Journal {
+    pub(super) fn upstream_losses(&self) -> u64 {
+        super::upstream_losses(self.gaps)
+    }
+
     pub(super) fn store_loss(&self) -> Option<u64> {
         self.gaps.store
     }
@@ -437,6 +441,7 @@ impl Journal {
             dns,
             context: None,
             activity: None,
+            packets: None,
             coverage: scope.coverage(&shared.hooks),
             gaps,
         };

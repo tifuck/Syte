@@ -1,6 +1,6 @@
 //! Host UDP/53 only. A packet is not a socket operation, a question is not
 //! a visit and the process sending to a resolver need not be its client.
-//! No encrypted DNS, aliases, authority data or resolver-chain inference.
+//! No encrypted DNS, authority data or resolver-chain inference.
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -42,6 +42,7 @@ struct Question {
 struct Address {
     ip: IpAddr,
     ttl: u32,
+    link_ttl: u32,
 }
 
 #[cfg_attr(test, derive(Clone))]
@@ -53,7 +54,7 @@ pub(super) struct Message {
 impl Address {
     fn deadline(&self, at: MonoTime) -> u64 {
         at.as_nanos()
-            .saturating_add(u64::from(self.ttl) * 1_000_000_000)
+            .saturating_add(u64::from(self.link_ttl) * 1_000_000_000)
     }
 }
 
@@ -65,14 +66,32 @@ impl Message {
     }
 }
 
-// Only the single pointer to the start of the question is recognized for
-// answer owners. No pointer following or expansion of attacker-sized data.
-fn name(mut rest: &[u8]) -> Option<(NameText, &[u8])> {
+// Only backward pointers to label boundaries in previously checked names.
+// The question therefore cannot use compression. Every pointer lowers the
+// offset limit; the whole message and expanded name have independent caps.
+fn name<'a>(
+    dns: &'a [u8],
+    mut rest: &'a [u8],
+    starts: &mut [bool; REPLY_MAX],
+) -> Option<(NameText, &'a [u8])> {
     let mut name = Vec::new();
+    let mut limit = dns.len().checked_sub(rest.len())?;
+    let mut tail = None;
     loop {
         let (&len, body) = rest.split_first()?;
         if len == 0 {
-            return (!name.is_empty()).then(|| (NameText::from_bytes(&name), body));
+            return (!name.is_empty()).then(|| (NameText::from_bytes(&name), tail.unwrap_or(body)));
+        }
+        *starts.get_mut(dns.len().checked_sub(rest.len())?)? = true;
+        if len & 0xc0 == 0xc0 {
+            let target = usize::from(word(rest, 0)? & 0x3fff);
+            if target >= limit || !*starts.get(target)? {
+                return None;
+            }
+            limit = target;
+            tail.get_or_insert(rest.get(2..)?);
+            rest = dns.get(target..)?;
+            continue;
         }
         let (label, next) = body.split_at_checked(usize::from(len))?;
         if len > 63
@@ -110,43 +129,64 @@ pub(super) fn parse(dns: &[u8], reply: bool) -> Option<Message> {
     } else if dns.len() > QUERY_MAX || flags & QUERY_FORBIDDEN != 0 || count != 0 {
         return None;
     }
-    let (qname, fields) = name(dns.get(12..)?)?;
+    let mut starts = [false; REPLY_MAX];
+    let (qname, fields) = name(dns, dns.get(12..)?, &mut starts)?;
     let qtype = word(fields, 0)?;
     if matches!(qtype, 0 | 41 | 249..=254 | 65535) || word(fields, 2)? != 1 {
         return None;
     }
     let mut rest = fields.get(4..)?;
     let mut addresses = Vec::with_capacity(count.into());
+    // Only one linear, in-packet CNAME chain, in order, ending in the
+    // requested address type. Never publish aliases as additional queries.
+    let mut aliases = Vec::new();
+    let mut chain_ttl = u32::MAX;
     for _ in 0..count {
-        if let Some(body) = rest.strip_prefix(&[0xc0, 12]) {
-            rest = body;
-        } else {
-            let (owner, body) = name(rest)?;
-            if owner != qname {
-                return None;
-            }
-            rest = body;
-        }
-        if word(rest, 0)? != qtype || word(rest, 2)? != 1 {
+        let (owner, fields) = name(dns, rest, &mut starts)?;
+        let kind = word(fields, 0)?;
+        let ttl = u32::from_be_bytes(fields.get(4..8)?.try_into().ok()?);
+        if &owner != aliases.last().unwrap_or(&qname)
+            || word(fields, 2)? != 1
+            || ttl == 0
+            || ttl > i32::MAX as u32
+        {
             return None;
         }
-        let ttl = u32::from_be_bytes(rest.get(4..8)?.try_into().ok()?);
-        let len = word(rest, 8)?;
-        let (data, next) = rest.get(10..)?.split_at_checked(len.into())?;
+        let body = fields.get(10..)?;
+        let (data, next) = body.split_at_checked(word(fields, 8)?.into())?;
+        rest = next;
+        if kind == 5 {
+            let (target, after) = name(dns, body, &mut starts)?;
+            if !addresses.is_empty()
+                || after.len() != next.len()
+                || target == qname
+                || aliases.contains(&target)
+            {
+                return None;
+            }
+            aliases.push(target);
+            chain_ttl = chain_ttl.min(ttl);
+            continue;
+        }
+        if kind != qtype {
+            return None;
+        }
         let ip = match qtype {
             1 => IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(data).ok()?)),
             28 => IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(data).ok()?)),
             _ => return None,
         };
-        if ttl == 0
-            || ttl > i32::MAX as u32
-            || !unicast(ip)
-            || addresses.iter().any(|a: &Address| a.ip == ip)
-        {
+        if !unicast(ip) || addresses.iter().any(|a: &Address| a.ip == ip) {
             return None;
         }
-        addresses.push(Address { ip, ttl });
-        rest = next;
+        addresses.push(Address {
+            ip,
+            ttl,
+            link_ttl: ttl.min(chain_ttl),
+        });
+    }
+    if reply && addresses.is_empty() {
+        return None;
     }
     match word(dns, 10)? {
         0 if rest.is_empty() => {}
@@ -205,6 +245,8 @@ impl DnsSend {
 pub(crate) struct DnsEvidence {
     pub at: MonoTime,
     pub query_at: MonoTime,
+    /// Other question if this caller proof depends on two operations.
+    pub paired_at: Option<MonoTime>,
     pub netns: u64,
     pub local: SocketAddr,
     pub remote: SocketAddr,
@@ -225,7 +267,11 @@ pub(crate) struct DnsEvidence {
 enum Overlap {
     Single,
     Twin(MonoTime),
-    Confirmed(ProcessKey, u64),
+    Confirmed {
+        caller: (ProcessKey, u64),
+        paired_at: MonoTime,
+        until: u64,
+    },
     Conflict,
 }
 
@@ -235,13 +281,12 @@ struct Reply {
     addresses: Vec<Address>,
 }
 
-// Independent successful receive, only when accounting measured the length
-// and the message itself supplied the resolver endpoint.
+// A partial receive can contest another read but never corroborate a send.
 struct Receipt {
     at: MonoTime,
     local: SocketAddr,
-    remote: SocketAddr,
-    bytes: u64,
+    remote: Option<SocketAddr>,
+    bytes: Option<u64>,
     caller: Option<(ProcessKey, u64)>,
 }
 
@@ -254,7 +299,7 @@ struct Pending {
     overlap: Overlap,
     ambiguous: bool,
     refused_reply: bool,
-    isolated: bool,
+    other_packets: u8,
     reply: Option<Reply>,
 }
 
@@ -277,30 +322,34 @@ impl Pending {
     // reverse the ordering based on proximity alone. Require the return
     // between the matched packets and a unique measured read of that answer
     // by the same caller on the same socket, all inside the drained window.
-    fn corroborated(&self, send: &DnsSend, receipts: &[Receipt], now: u64) -> bool {
-        let Some(reply) = &self.reply else {
-            return false;
-        };
+    fn corroborated_until(
+        &self,
+        send: &DnsSend,
+        receipts: &[Receipt],
+        paired: bool,
+    ) -> Option<u64> {
+        let reply = self.reply.as_ref()?;
         let end = self.at.as_nanos().saturating_add(SEND_SKEW);
-        if !self.isolated
+        if self.other_packets != (if paired { 2 } else { 0 })
             || !send.message_peer
             || send.at > reply.at
             || reply.at.as_nanos() > end
-            || !reply.addresses.iter().any(|a| a.deadline(reply.at) > now)
         {
-            return false;
+            return None;
         }
         let mut matching = receipts.iter().filter(|r| {
-            r.local == self.local
-                && r.remote == self.remote
-                && r.bytes == u64::from(reply.bytes)
+            r.local.port() == self.local.port()
+                && (r.local == self.local || r.local.ip().is_unspecified())
+                && r.remote.is_none_or(|peer| peer == self.remote)
+                && r.bytes.is_none_or(|bytes| bytes == u64::from(reply.bytes))
                 && r.at >= self.at
                 && r.at.as_nanos() <= end
         });
-        matching
-            .next()
-            .is_some_and(|r| r.at >= send.at && r.caller == send.caller())
-            && matching.next().is_none()
+        let read = matching.next()?;
+        if read.at < send.at || read.caller? != send.caller()? || matching.next().is_some() {
+            return None;
+        }
+        reply.addresses.iter().map(|a| a.deadline(reply.at)).max()
     }
 
     fn caller(
@@ -314,15 +363,15 @@ impl Pending {
         if self.ambiguous || self.overlap == Overlap::Conflict {
             return None;
         }
-        if let Overlap::Confirmed(key, lifetime) = self.overlap {
-            return complete.then_some((key, lifetime));
+        if let Overlap::Confirmed { caller, until, .. } = self.overlap {
+            return (complete && now < until).then_some(caller);
         }
         // Count every competing return, including unknown callers and
         // sends too late to corroborate. Never pick the closest timestamp.
         let end = self.last().as_nanos().saturating_add(SEND_SKEW);
         let mut candidates = sends.iter().filter(|s| {
             self.local == s.local
-                && self.remote == s.remote
+                && (self.remote == s.remote || !s.message_peer)
                 && u64::from(self.bytes) == s.bytes
                 && s.at.as_nanos().saturating_add(SEND_SKEW) >= self.at.as_nanos()
                 && s.at.as_nanos() <= end
@@ -332,27 +381,35 @@ impl Pending {
             return first.caller().filter(|(key, _)| {
                 complete
                     && self.overlap == Overlap::Single
+                    && first.remote == self.remote
                     && key.start_ns() <= self.at.as_nanos()
-                    && (first.at <= self.at || self.corroborated(first, receipts, now))
+                    && (first.at <= self.at
+                        || self
+                            .corroborated_until(first, receipts, false)
+                            .is_some_and(|until| now < until))
             });
         };
         let Overlap::Twin(at) = self.overlap else {
             self.overlap = Overlap::Conflict;
             return None;
         };
-        // Only an isolated A/AAAA pair can share proof. Either assignment
-        // must name the same caller and socket, with two distinct sends and
-        // a feasible one-to-one timing. Never split one send across packets.
+        // A/AAAA pairs and fresh-ID retries can share proof only when either
+        // assignment names the same caller and socket, with two distinct
+        // sends and a feasible one-to-one timing.
         let caller = first.caller()?;
-        let early = first.at.min(second.at);
-        let late = first.at.max(second.at);
+        let (early, late) = if first.at < second.at {
+            (first, second)
+        } else {
+            (second, first)
+        };
         if !complete
             || candidates.next().is_some()
             || second.caller()? != caller
-            || early == late
-            || early > self.at
-            || late > at
-            || late.as_nanos().saturating_add(SEND_SKEW) < at.as_nanos()
+            || first.remote != self.remote
+            || second.remote != self.remote
+            || early.at == late.at
+            || caller.0.start_ns() > self.at.as_nanos()
+            || late.at.as_nanos().saturating_add(SEND_SKEW) < at.as_nanos()
         {
             return None;
         }
@@ -364,8 +421,36 @@ impl Pending {
                 && q.remote == self.remote
                 && q.bytes == self.bytes
         })?;
-        self.overlap = Overlap::Confirmed(caller.0, caller.1);
-        twin.overlap = self.overlap;
+        let until = if early.at <= self.at && late.at <= at {
+            u64::MAX
+        } else {
+            // Both questions must precede both replies. Distinct lengths
+            // require two independent reads, neither reusable for its twin.
+            let a = self.reply.as_ref()?;
+            let b = twin.reply.as_ref()?;
+            if !early.message_peer
+                || a.bytes == b.bytes
+                || a.at < at
+                || b.at.as_nanos() > self.at.as_nanos().saturating_add(SEND_SKEW)
+            {
+                return None;
+            }
+            self.corroborated_until(late, receipts, true)?
+                .min(twin.corroborated_until(late, receipts, true)?)
+        };
+        if now >= until {
+            return None;
+        }
+        self.overlap = Overlap::Confirmed {
+            caller,
+            paired_at: at,
+            until,
+        };
+        twin.overlap = Overlap::Confirmed {
+            caller,
+            paired_at: self.at,
+            until,
+        };
         Some(caller)
     }
 }
@@ -393,7 +478,7 @@ pub(super) struct Tracker {
     pending: VecDeque<Pending>,
     // A retry can arrive after the first question was drained. Keep only
     // the tuple and ID, not a second copy of the name or reply.
-    recent_ids: VecDeque<(u64, SocketAddr, SocketAddr, u16)>,
+    recent_ids: VecDeque<(u64, SocketAddr, SocketAddr, Option<u16>)>,
     sends: Vec<DnsSend>,
     receipts: Vec<Receipt>,
     pub counts: Counts,
@@ -449,21 +534,16 @@ impl Tracker {
     }
 
     pub(super) fn receive(&mut self, fact: &NetworkFact) {
-        let (Some(socket), Some(local), Some(remote), Some(bytes)) = (
-            fact.socket,
-            fact.connection.local,
-            fact.peer_evidence(),
-            fact.traffic.and_then(|t| t.received),
-        ) else {
+        let (Some(socket), Some(local)) = (fact.socket, fact.connection.local) else {
             return;
         };
+        let remote = fact.peer_evidence();
+        let bytes = fact.traffic.and_then(|t| t.received);
         if self.netns != Some(socket.netns)
             || fact.at.as_nanos() < self.since
             || fact.phase != NetPhase::UdpReceive
-            || remote.port() != 53
-            || bytes > REPLY_MAX as u64
-            || local.ip().is_unspecified()
-            || !fact.valid()
+            || remote.is_some_and(|peer| peer.port() != 53)
+            || bytes.is_some_and(|n| n > REPLY_MAX as u64)
         {
             return;
         }
@@ -476,8 +556,52 @@ impl Tracker {
             local,
             remote,
             bytes,
-            caller: fact.process.map(|key| (key, socket.lifetime)),
+            caller: fact
+                .process
+                .filter(|_| {
+                    remote.is_some()
+                        && bytes.is_some()
+                        && !local.ip().is_unspecified()
+                        && fact.valid()
+                })
+                .map(|key| (key, socket.lifetime)),
         });
+    }
+
+    fn refuse_reply(&mut self, local: SocketAddr, remote: SocketAddr, at: MonoTime) {
+        for q in &mut self.pending {
+            if q.matches(local, remote, at) {
+                if q.reply.take().is_some() {
+                    self.counts.ambiguous = self.counts.ambiguous.saturating_add(1);
+                }
+                q.refused_reply = true;
+            }
+        }
+    }
+
+    pub(super) fn invalidate(&mut self, frame: super::packet::Invalid) {
+        let now = frame.at.as_nanos();
+        if self.netns.is_none() || now < self.since {
+            return;
+        }
+        if !frame.question {
+            self.refuse_reply(frame.client, frame.server, frame.at);
+            return;
+        }
+        let before = self.pending.len();
+        self.pending
+            .retain(|q| !q.matches(frame.client, frame.server, frame.at));
+        self.counts.dropped = self
+            .counts
+            .dropped
+            .saturating_add((before - self.pending.len()) as u64);
+        // A rejected question can conceal a retry with any transaction ID.
+        if self.recent_ids.len() == 4 * PENDING {
+            self.gap(now);
+            return;
+        }
+        self.recent_ids
+            .push_back((now, frame.client, frame.server, None));
     }
 
     pub(super) fn record(&mut self, packet: &UdpObservation, message: Option<Message>) {
@@ -503,24 +627,25 @@ impl Tracker {
             self.counts.dropped = self.counts.dropped.saturating_add(1);
             return;
         }
+        if packet.outbound && !reply && self.recent_ids.len() == 4 * PENDING {
+            self.counts.dropped = self.counts.dropped.saturating_add(1);
+            self.gap(at.as_nanos());
+            return;
+        }
         let Some(message) = message else {
             self.counts.unsupported = self.counts.unsupported.saturating_add(1);
-            if packet.outbound && !reply {
-                self.counts.refused_questions = self.counts.refused_questions.saturating_add(1);
+            // A refused reply rules out address links, not the outbound send.
+            if !packet.outbound || reply {
+                self.refuse_reply(local, remote, at);
+                return;
             }
-            // Header-only candidates may lack even an ID. A refused reply
-            // rules out address links on this tuple, not the outbound send.
-            // A malformed outbound question may instead hide a retry.
+            self.counts.refused_questions = self.counts.refused_questions.saturating_add(1);
+            // Even a future query on this tuple may reuse the hidden ID.
+            self.recent_ids
+                .push_back((at.as_nanos(), local, remote, None));
             for q in &mut self.pending {
                 if q.matches(local, remote, at) {
-                    if !packet.outbound || reply {
-                        if q.reply.is_some() {
-                            self.counts.ambiguous = self.counts.ambiguous.saturating_add(1);
-                        }
-                        q.refused_reply = true;
-                    } else {
-                        q.ambiguous = true;
-                    }
+                    q.ambiguous = true;
                     q.reply = None;
                 }
             }
@@ -534,7 +659,7 @@ impl Tracker {
                     && q.question.id != message.question.id
                     && at.as_nanos() - q.at.as_nanos() <= SEND_SKEW
                 {
-                    q.isolated = false;
+                    q.other_packets = q.other_packets.saturating_add(1);
                 }
             }
             let Some(q) = self
@@ -559,7 +684,7 @@ impl Tracker {
             }
             return;
         }
-        if self.pending.len() == PENDING || self.recent_ids.len() == 4 * PENDING {
+        if self.pending.len() == PENDING {
             self.counts.dropped = self.counts.dropped.saturating_add(1);
             self.gap(at.as_nanos());
             return;
@@ -569,11 +694,12 @@ impl Tracker {
             .recent_ids
             .iter()
             .any(|&(time, client, server, transaction)| {
-                (local, remote, id) == (client, server, transaction)
+                (local, remote) == (client, server)
+                    && transaction.is_none_or(|previous| previous == id)
                     && at.as_nanos().saturating_sub(time) < RETRY_GUARD
             });
         self.recent_ids
-            .push_back((at.as_nanos(), local, remote, id));
+            .push_back((at.as_nanos(), local, remote, Some(id)));
         let mut next = Pending {
             at,
             local,
@@ -583,7 +709,7 @@ impl Tracker {
             overlap: Overlap::Single,
             ambiguous: retry,
             refused_reply: false,
-            isolated: true,
+            other_packets: 0,
             reply: None,
         };
         for q in &mut self.pending {
@@ -601,15 +727,17 @@ impl Tracker {
             // for the other. Check the intersection of both candidate windows.
             let distance = at.as_nanos() - q.at.as_nanos();
             if distance <= SEND_SKEW {
-                q.isolated = false;
-                next.isolated = false;
+                q.other_packets = q.other_packets.saturating_add(1);
+                next.other_packets = next.other_packets.saturating_add(1);
             }
             if q.bytes == next.bytes && distance <= 2 * SEND_SKEW {
                 if distance <= SEND_SKEW
                     && q.overlap == Overlap::Single
                     && next.overlap == Overlap::Single
                     && q.question.name == next.question.name
-                    && matches!((q.question.qtype, next.question.qtype), (1, 28) | (28, 1))
+                    && q.question.id != next.question.id
+                    && matches!(q.question.qtype, 1 | 28)
+                    && matches!(next.question.qtype, 1 | 28)
                 {
                     q.overlap = Overlap::Twin(at);
                     next.overlap = Overlap::Twin(q.at);
@@ -695,6 +823,10 @@ impl Tracker {
             let query = DnsEvidence {
                 at: q.at,
                 query_at: q.at,
+                paired_at: match q.overlap {
+                    Overlap::Confirmed { paired_at, .. } => Some(paired_at),
+                    _ => None,
+                },
                 netns,
                 local: q.local,
                 remote: q.remote,

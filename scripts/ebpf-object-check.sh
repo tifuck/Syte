@@ -3,8 +3,8 @@
 # crates/sensor-linux/src/exec/sensor.rs needs, without loading it: a
 # 64-bit little-endian relocatable BPF ELF; the programs sched_process_exec,
 # sched_process_fork, sched_process_exit, inet_sock_set_state and optional
-# TCP/UDP programs in their sections; the maps EXEC_RECORDS, EXEC_RECORD_DROPS,
-# LIFECYCLE_COUNTS, CONNECT_COUNTS, FLOW_*, TCP_*, UDP_* and EXEC_SCRATCH with
+# TCP/UDP and raw network programs in their sections; the maps EXEC_RECORDS, EXEC_RECORD_DROPS,
+# LIFECYCLE_COUNTS, CONNECT_COUNTS, FLOW_*, TCP_*, UDP_*, RAW_* and EXEC_SCRATCH with
 # their types; the license; BTF; and CO-RE relocation records in .BTF.ext.
 # Which fields each program relocates is ebpf-build.sh's listing check.
 #
@@ -30,6 +30,8 @@ tcp_listen_ok:fexit/inet_listen
 tcp_accept_ok:fexit/inet_accept
 tcp_sent:fexit/tcp_sendmsg
 tcp_received:fexit/tcp_recvmsg
+raw_open:fexit/__sys_socket
+raw_promisc:fexit/__dev_set_promiscuity
 udp4_open:fexit/inet_create
 udp4_bind:fexit/inet_bind
 udp4_send:fexit/inet_sendmsg
@@ -62,6 +64,9 @@ TCP_COUNTS:6:4:8
 UDP_POLICY:2:4:4
 UDP_EVENTS:27:0:0
 UDP_COUNTS:6:4:8
+RAW_POLICY:2:4:4
+RAW_EVENTS:27:0:0
+RAW_COUNTS:6:4:8
 EXEC_SCRATCH:6:4:-"
 LICENSE='Dual MIT/GPL'
 
@@ -158,6 +163,8 @@ for map in $MAPS; do
 	TCP_POLICY | TCP_SERIAL | TCP_BUDGET | UDP_POLICY) max=1 flags=0 ;;
 	UDP_EVENTS) max=262144 flags=0 ;;
 	UDP_COUNTS) max=4 flags=0 ;;
+	RAW_POLICY | RAW_COUNTS) max=2 flags=0 ;;
+	RAW_EVENTS) max=65536 flags=0 ;;
 	TCP_SAMPLE) max=256 flags=0 ;;
 	TCP_COUNTS) max=9 flags=0 ;;
 	TCP_STATE) max=16384 flags=16 ;; # WRONLY, preallocated
