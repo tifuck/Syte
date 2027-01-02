@@ -99,8 +99,17 @@ losses since startup; recovery cannot account for earlier gaps.
 **Last manual scan** reports matches and gaps, not file names. A complete
 scan can include matches. Queued findings do not confirm stored alerts.
 
-In **Network**, expand the sample details or limits next to **Filters**
-for **IP checks** and **Recent activity**. Choose **TCP outcomes** or
+**Network** highlights open and reopened `LNX-C2-*`, `network:*` and
+`LNX-EXEC-0001` alerts from this host's loaded records, regardless of the
+Overview time range. Open the leading alert or choose **Open network alerts**
+for the list. Links use alert IDs, not similarities to socket holders. Unknown
+states are excluded. Missing alerts do not imply safety.
+
+Select the monitoring strip for source checks, reasons and agent health.
+Detection, UDP, DNS and approved network indicators are separate from socket
+sampling. Check sample age at read and the leading gap; expand sample details
+next to **Filters** for all counters. Use **IP checks** for ordinary IP lists.
+In **Recent activity**, choose **TCP outcomes** or
 **UDP / DNS**. When reported, **Drop sources** and **Failed stats reads**
 show [gaps since startup](../../docs/architecture/LINUX-SENSORS.md#udp-gaps),
 not counts for the displayed packets. The **UDP** filter in the main list
@@ -130,9 +139,13 @@ reuse a cached sample. Check its age and coverage separately from status.
 it cannot list vault contents. **Allowlist** shows stored entries, not
 necessarily effective policy.
 
-Network shows sampled holders by executable name when available, falling
-back to the reported service or an unnamed application. Select a row for
-full addresses, process identity and other details. **Established** and **Pending (SYN)**
+Network groups the filtered sample by executable file ID or, without one,
+exact PID and start time. Expand an application for individual holders.
+Distinct sockets use inode, protocol and endpoints; peers are reported remote
+endpoints, not unique hosts. Shared sockets can appear under several apps;
+do not sum groups. The pager includes expanded rows. **All holders** switches
+to the raw list with sort and service controls. Select a holder for full
+addresses, process identity and other details. **Established** and **Pending (SYN)**
 filter TCP states, not event outcomes. UDP has no TCP state. A peer does
 not establish direction, data transfer or history. Samples trigger no
 alerts or actions. Holders are not joined to `net.connect` attempts.
@@ -147,7 +160,10 @@ not establish whether monitoring is active.
 
 ### Network → Traffic & history
 
-This is a separate, read-only `network.list` snapshot. **Network sample**
+**Rates**, **Activity**, **History** and **DNS** open a separate, read-only
+`network.list` snapshot directly on the relevant tab. Refresh keeps the
+selected tab until you leave Traffic & history. Network does not
+request this snapshot on the initial holder view. **Network sample**
 returns to the sampled connections and listeners even when an older agent
 or CLI cannot serve this request. No holder or legacy packet count is
 used to fill in missing evidence. **Settings → Monitoring → Network monitoring → Check network scope** shows
@@ -167,12 +183,20 @@ a restart. Opt-ins do not prove a working sensor.
   have no connection or operation direction. The traffic window does
   not affect them. Never add these numbers across pages, sources or
   intervals. **History for caller** filters by the exact process lifetime.
+- **Applications → Host packets** requires `agent.network_packets` and
+  `agent.network_monitor`. The window expires 5 s after its last check or
+  60 s after its start, whichever comes first. UDP packets require
+  `agent.udp_monitor`. Counts describe observed host copies by peer,
+  interface, direction and protocol, not callers or wire totals.
+  Application and socket filters do not apply.
 - **Recent traffic** groups the measured deltas by verified caller image ID, or
   exact PID@start when the image is unknown. Unattributed deltas stay
   separate. Socket counters are never assigned to the original connector.
   Sent and received here are window subtotals for whole reported intervals
   matching the filters (up to 64 entries ending in the last 60 seconds).
-  Rates use the actual duration; each group has its own bar scale. No
+  The application summary shows rates for a latest-ending measured interval,
+  not instantaneous throughput. Rates use the actual duration; each group has
+  its own bar scale. No
   interpolation, wire totals or zero for missing observations. A sampled
   executable name requires the same run, PID@start and file ID, not just
   the same PID. It is a path label, not proof of a program's origin.

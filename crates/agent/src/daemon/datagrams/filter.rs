@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use libc::sock_filter;
 
 use super::dns::{QUERY_FORBIDDEN, QUERY_MAX, REPLY_MASK, REPLY_MAX, RR_MAX, Scope};
-use super::host::Local;
+use super::host::{LOOPBACK, Local};
 use super::packet::{IPV4, IPV6};
 
 /// Only the transaction matcher needs an independent completeness check.
@@ -84,33 +84,75 @@ fn locality(
     locals: &[Local],
     v4: bool,
     outbound: bool,
+    queue: Queue,
 ) -> io::Result<()> {
     let mut matches = Vec::new();
     for local in locals {
-        if local.ip.is_ipv4() != v4 || (!outbound && local.ip.is_loopback()) {
+        if local.excluded.is_some()
+            || local.ip.is_ipv4() != v4
+            || (!outbound && local.ip.is_loopback())
+        {
             continue;
         }
         let index = u32::try_from(local.index).map_err(|_| io::ErrorKind::InvalidData)?;
-        let kind = if local.ip.is_loopback() { 772 } else { 1 };
-        let start = code.len();
-        code.extend([
+        let device = [
             op(LD_W, IFINDEX),
             op(JEQ, index),
             op(LD_W, HATYPE),
-            op(JEQ, kind),
-        ]);
+            op(JEQ, local.kind.into()),
+        ];
+        // A loopback stub can reply from an unnumbered 127/8 address.
+        // Pin the reverse direction to an assigned client on the same lo.
+        if queue == Queue::Dns
+            && local.kind == LOOPBACK
+            && let IpAddr::V4(addr) = local.ip
+        {
+            let start = code.len();
+            code.extend(device);
+            code.extend([
+                op(LD_B, 12),
+                op(JEQ, 127),
+                op(LD_W, 16),
+                op(JEQ, addr.to_bits()),
+                op(LD_H, 20),
+                op(JEQ, 53),
+                op(LD_H, 22),
+                sock_filter {
+                    jt: 1,
+                    ..op(JEQ, 53)
+                },
+            ]);
+            // All comparisons but the final (client port != 53) are positive.
+            for i in (start + 1..code.len() - 1).step_by(2) {
+                code[i].jf =
+                    u8::try_from(code.len() - i).map_err(|_| io::ErrorKind::InvalidData)?;
+            }
+            matches.push(code.len());
+            code.push(op(JA, 0));
+        }
+        let start = code.len();
+        code.extend(device);
         match local.ip {
             IpAddr::V4(addr) => {
                 code.extend([
                     op(LD_W, if outbound { 12 } else { 16 }),
                     op(JEQ, addr.to_bits()),
                 ]);
+                if local.kind == LOOPBACK {
+                    code.extend([op(LD_B, 16), op(JEQ, 127)]);
+                }
             }
             IpAddr::V6(addr) => {
                 let mut offset = if outbound { 8 } else { 24 };
                 for bytes in addr.octets().as_chunks::<4>().0 {
                     code.extend([op(LD_W, offset), op(JEQ, u32::from_be_bytes(*bytes))]);
                     offset += 4;
+                }
+                if local.kind == LOOPBACK {
+                    for bytes in addr.octets().as_chunks::<4>().0 {
+                        code.extend([op(LD_W, offset), op(JEQ, u32::from_be_bytes(*bytes))]);
+                        offset += 4;
+                    }
                 }
             }
         }
@@ -207,6 +249,14 @@ fn family(code: &mut Vec<sock_filter>, locals: &[Local], v4: bool, queue: Queue)
     code.extend(require(JGE, header, 0));
     code.extend([op(SUB, ip), op(TAX, 0), op(LD_H, ip + 4)]);
     code.extend(require(JEQ_X, 0, 0));
+    for offset in [ip, ip + 2] {
+        code.push(op(LD_H, offset));
+        code.extend(require(JGT, 0, 0));
+    }
+    if !v4 {
+        code.push(op(LD_H, ip + 6));
+        code.extend(require(JGT, 0, 0));
+    }
     // Outbound multicast can carry PACKET_OUTGOING rather than PACKET_MULTICAST.
     for offset in if v4 { [12, 16] } else { [8, 24] } {
         code.push(op(LD_B, offset));
@@ -226,7 +276,7 @@ fn family(code: &mut Vec<sock_filter>, locals: &[Local], v4: bool, queue: Queue)
     }); // PACKET_HOST
     let outgoing = code.len();
     code.push(op(JA, 0));
-    locality(code, locals, v4, false)?;
+    locality(code, locals, v4, false, queue)?;
     let split = matches!(queue, Queue::Ordinary | Queue::Dns);
     if split {
         candidate(code, ip, true, queue)?;
@@ -235,7 +285,7 @@ fn family(code: &mut Vec<sock_filter>, locals: &[Local], v4: bool, queue: Queue)
     }
     skip_to_end(code, outgoing)?;
     code.extend(require(JEQ, 4, 0)); // PACKET_OUTGOING
-    locality(code, locals, v4, true)?;
+    locality(code, locals, v4, true, queue)?;
     if queue == Queue::Headers {
         code.push(op(RET, header));
         return Ok(());
@@ -252,7 +302,7 @@ fn family(code: &mut Vec<sock_filter>, locals: &[Local], v4: bool, queue: Queue)
         code.extend([op(JA, 0), op(LD_W, HATYPE)]);
         code.extend(require(
             JEQ,
-            772,
+            LOOPBACK.into(),
             if queue == Queue::Dns { 0 } else { header },
         ));
         candidate(code, ip, true, queue)?;

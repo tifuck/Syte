@@ -19,7 +19,7 @@ use syte_common::{
 
 use crate::alert::object::{file_object, key_part, object_of};
 use crate::ioc::HashMatch;
-use crate::network::{NetworkFinding, Signal};
+use crate::network::{Corroboration, ListEvidence, NetworkFinding, Pattern, Signal};
 use crate::rules::Rule;
 use crate::yara::RuleHit;
 
@@ -479,6 +479,78 @@ pub fn build_known_bad_alert(m: &KnownBad<'_>) -> SensorEvent {
     content_alert(head, file, key, m.trigger, &m.context)
 }
 
+fn network_list_id(list: &ListEvidence) -> String {
+    let prefix = list
+        .prefix
+        .map(|n| format!(" {}/{}", n.addr(), n.prefix()))
+        .unwrap_or_default();
+    format!(
+        "{:?}:{}:{}{prefix}",
+        list.source, list.list, list.generation
+    )
+}
+
+// Keep the basis in the dedupe object: stronger evidence must not merge into
+// a weaker alert. Counts, exact measurements and times are not identity.
+fn correlation(pattern: Pattern, support: &Corroboration) -> (String, String) {
+    let mut title = match pattern {
+        Pattern::Beacon {
+            interval_ns,
+            samples,
+            ..
+        } => {
+            format!(
+                "{samples} outbound operations ~{} ms apart",
+                interval_ns / 1_000_000
+            )
+        }
+        Pattern::FanOut { .. } => "8 new outbound IPs in under 60s".to_owned(),
+        Pattern::UnexpectedService { count, .. } => {
+            format!("New outbound service after {count} observations")
+        }
+        Pattern::Movement { upload, bytes, .. } => {
+            let direction = if upload { "sent" } else { "received" };
+            format!("{bytes} syscall bytes {direction} in under 60s")
+        }
+        Pattern::DnsTunnel { .. } => {
+            "10 long mixed DNS labels under one parent in under 60s".to_owned()
+        }
+        Pattern::GeneratedDomains { .. } => {
+            "10 mixed DNS prefixes under one suffix in under 60s".to_owned()
+        }
+    };
+    let mut reasons = Vec::new();
+    if support.listed.is_some() {
+        reasons.push("listed");
+    }
+    if support.sensitive {
+        reasons.push("sensitive open");
+    }
+    if let Some(image) = support.fileless {
+        reasons.push(image.as_str());
+    }
+    if support.new_peer {
+        reasons.push("new peer");
+    }
+    if support.new_service {
+        reasons.push("new service");
+    }
+    if support.peak.is_some() {
+        reasons.push(">=8x peak");
+    }
+    let mut basis = reasons.join(", ");
+    title.push_str("; ");
+    title.push_str(&basis);
+    if support.samples != 0 {
+        title.push_str(&format!(" (profile n={})", support.samples));
+    }
+    if let Some(list) = &support.listed {
+        basis.push_str(": ");
+        basis.push_str(&network_list_id(list));
+    }
+    (title, basis)
+}
+
 /// Persist only original event keys and measured operation data. A linked
 /// originator is not the acting process and must not become a response target.
 pub(super) fn network_alert(m: &NetworkFinding) -> Option<(NameText, DedupeKey, SensorEvent)> {
@@ -507,7 +579,16 @@ pub(super) fn network_alert(m: &NetworkFinding) -> Option<(NameText, DedupeKey, 
             _ => "",
         };
         let key = format!("{}:{endpoint}{source}", connection.protocol.as_str());
-        parts.push(key_part("net.endpoint", key.as_bytes())?);
+        // Fan-out is a group of addresses, not a property of the last one.
+        if !matches!(
+            m.signal(),
+            Signal::Correlated {
+                pattern: Pattern::FanOut { .. },
+                ..
+            }
+        ) {
+            parts.push(key_part("net.endpoint", key.as_bytes())?);
+        }
     } else if let Some((resolver, qtype)) = ev.question {
         parts.push(key_part("net.resolver", resolver.to_string().as_bytes())?);
         parts.push(key_part("net.qtype", qtype.to_string().as_bytes())?);
@@ -515,15 +596,13 @@ pub(super) fn network_alert(m: &NetworkFinding) -> Option<(NameText, DedupeKey, 
     let mut title = match m.signal() {
         // For `ActivityLog`. A browser's peers would flood the alert store.
         Signal::FirstPeer | Signal::PeerLimit | Signal::Periodic { .. } => return None,
+        Signal::Correlated { pattern, support } => {
+            let (title, basis) = correlation(*pattern, support);
+            parts.push(key_part("net.support", basis.as_bytes())?);
+            title
+        }
         Signal::ListedPeer(list) | Signal::ListedDomain(list) => {
-            let prefix = list
-                .prefix
-                .map(|n| format!(" {}/{}", n.addr(), n.prefix()))
-                .unwrap_or_default();
-            let id = format!(
-                "{:?}:{}:{}{prefix}",
-                list.source, list.list, list.generation
-            );
+            let id = network_list_id(list);
             parts.push(key_part("net.list", id.as_bytes())?);
             let operation = match ev.phase {
                 Some(NetPhase::Attempt) => "Outbound TCP attempt",
@@ -599,11 +678,7 @@ pub(super) fn network_alert(m: &NetworkFinding) -> Option<(NameText, DedupeKey, 
         title: TitleText::from(title.as_str()),
         category: Category::Anomaly,
         severity: m.severity(),
-        confidence: if m.severity() == Severity::Medium {
-            Confidence::Medium
-        } else {
-            Confidence::Low
-        },
+        confidence: m.confidence(),
         attack: List::new(),
     };
     Some((rule_id, key, emit(head, ev.at, ev.wall, proc, evidence)))

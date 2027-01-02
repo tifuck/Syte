@@ -1,7 +1,7 @@
 # Configuration of the Syte agent: /etc/syte/agent.toml
 #
-# Every key is commented out and shows its default. To change one, remove
-# the "#" in front of the key and edit the value; an empty file is valid.
+# Commented keys show their defaults. To change one, remove the "#" in
+# front of the key and edit the value; an empty file is valid.
 # Unknown keys, wrong types and values out of range are errors: the agent
 # refuses the file and names the key and the line.
 #
@@ -35,7 +35,7 @@
 # can see peers, times and available process identities. Missing outcomes
 # and owners stay unknown. No payload storage. Restart to opt in. While it
 # runs, a reload opts out at once: of this key, udp_monitor, dns_queries,
-# the three network_ keys below and a shorter store.network_history_ms.
+# the network_ keys below and a shorter store.network_history_ms.
 #network_monitor = false
 # Measure socket traffic by peer and, when verified, application. Counts
 # can reveal usage patterns and are not wire totals. Requires
@@ -52,6 +52,16 @@
 # outcome and process key may appear in events and retained alerts. No
 # account names or messages. Restart to opt in, reload to opt out.
 #network_auth = false
+# Count host packet headers by peer and observe raw socket events. A
+# packet alone does not identify a process. No payload storage. Requires
+# network_monitor = true. UDP counts also require udp_monitor = true.
+# Restart to opt in, reload to opt out.
+#network_packets = false
+# Store separate local summaries of verified caller images, peers, service
+# ports and enabled traffic counts for comparison. Requires
+# network_detection = true and store.network_history_ms > 0. Uses that
+# age limit, never extends it. Restart to opt in, reload to opt out.
+#network_baselines = false
 # Read eligible files directly in watched Downloads directories after a
 # write closes or a file moves in. Contents may be private. Restart.
 #scan_downloads = false
@@ -79,6 +89,7 @@
 # Records can include peers, process identities and enabled traffic counts,
 # not DNS names or payloads. Capacity limits can shorten history. Reload
 # to shorten or disable it and remove older records, restart to extend it.
+# Disable network_baselines too when setting this to zero.
 #network_history_ms = 0
 
 [pipeline]

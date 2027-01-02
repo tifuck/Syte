@@ -191,6 +191,21 @@ pub(super) fn overlay(
         .iter()
         .any(|c| c.name.as_str() == "network_detection" && c.state.as_str() == "unavailable");
     rows.extend(auth_check(policy.auth, auth, page.paused, no_detector, now));
+    if policy.packets
+        && !rows
+            .iter()
+            .any(|row| row.name.as_str() == "network_packets")
+    {
+        rows.extend(build(&Health {
+            name: "network_packets",
+            state: if page.paused {
+                ("paused", "collection_paused")
+            } else {
+                ("restart_required", "still_off")
+            },
+            source: None,
+        }));
+    }
     List::from_items(rows)
 }
 
@@ -244,6 +259,7 @@ impl Network {
             dns: List::new(),
             context: None,
             activity: None,
+            packets: None,
             coverage,
             gaps: NetworkGaps {
                 cursor_lost: params.before.is_some(),
@@ -266,13 +282,56 @@ impl Network {
             lock(&self.0.inbox).history_error = Some(reason);
         }
     }
+}
 
+impl super::Headers {
+    pub(super) fn packet_health(
+        self,
+        scope: &Scope,
+        health: &mut Vec<Health>,
+        now: u64,
+        reply: Option<(&mut NetworkPage, &mut super::Permit)>,
+    ) {
+        if !scope.active() || !scope.packets {
+            return;
+        }
+        let state = match self.window {
+            None => ("unavailable", "capture_unverified"),
+            Some(w) if now >= w.expires() || w.checked.as_nanos() > now => {
+                ("stale", "capture_expired")
+            }
+            Some(w) => {
+                let state = if w.loss() {
+                    ("degraded", "packet_loss")
+                } else if w.partial {
+                    ("degraded", "partial_topology")
+                } else {
+                    ("live", "fixed_headers")
+                };
+                if let Some((page, permit)) = reply {
+                    permit.packet_epoch = Some(self.epoch);
+                    permit.expires = permit.expires.min(w.expires());
+                    page.packets = Some(w);
+                }
+                state
+            }
+        };
+        health.push(Health {
+            name: "network_packets",
+            state,
+            source: None,
+        });
+    }
+}
+
+impl Network {
     /// Diagnostics also reach `status` when a failed durable read prevents
     /// `network.list` from returning a page. Never fetch records here.
     pub(crate) fn output_checks(&self) -> Vec<CoverageCheck> {
         let Ok(scope) = self.0.scope.read() else {
             return Vec::new();
         };
+        let headers = lock(&self.0.headers).clone();
         let now = health_clock().0.as_nanos();
         let coverage = scope.coverage(&self.0.hooks);
         let mut health = Vec::new();
@@ -283,6 +342,7 @@ impl Network {
             let store_loss = lock(&self.0.journal).store_loss();
             self.consumers(&scope, &mut health, now, store_loss);
         }
+        headers.packet_health(&scope, &mut health, now, None);
         let seen = lock(&self.0.inbox).seen;
         overlay(
             &coverage,
@@ -301,6 +361,7 @@ impl Network {
                     | "network_detection"
                     | "network_indicators"
                     | "network_auth"
+                    | "network_packets"
                     | "network_history"
             )
         })
@@ -503,6 +564,7 @@ pub(super) struct Sample {
     pub dns: bool,
     /// The packet worker currently has a verified socket.
     pub capture: bool,
+    pub capture_partial: bool,
     pub dns_lost: bool,
     pub sends_complete: bool,
     pub tcp: TcpStatus,
@@ -599,6 +661,7 @@ pub(super) fn checks(s: &Sample) -> Vec<Health> {
         let state = match (s.capture, s.dns_lost) {
             (false, _) => ("paused", "capture_suspended"),
             (true, true) => LOSS,
+            (true, false) if s.capture_partial => ("degraded", "partial_topology"),
             (true, false) => ("live", "capture_active"),
         };
         rows.push(row("dns_queries", state, Some(Source::Dns)));
@@ -699,6 +762,68 @@ mod tests {
                 .iter()
                 .all(|c| c.state.as_str() == "restart_required")
         );
+    }
+
+    #[test]
+    fn packet_scope_is_independent_bounded_and_revocable() {
+        use syte_common::{Direction, PacketPeer};
+        let on =
+            Config::from_toml_str("[agent]\nnetwork_monitor=true\nnetwork_packets=true").unwrap();
+        let off = Config::from_toml_str("agent.network_monitor=true").unwrap();
+        let net = Network::new(BOOT, &on, Hooks::default(), health_clock().0);
+        let state = || {
+            net.output_checks()
+                .into_iter()
+                .find(|c| c.name.as_str() == "network_packets")
+                .map(|c| c.state.to_string())
+        };
+        let snapshot = || net.snapshot(Default::default(), None).unwrap();
+        assert_eq!(state().as_deref(), Some("unavailable"));
+        let row = PacketPeer {
+            peer: "192.0.2.2".parse().unwrap(),
+            ifindex: 1,
+            direction: Direction::Inbound,
+            protocol: 1,
+            icmp: Some([0, 0]),
+            count: 1,
+        };
+        let generation = net.generation();
+        let mut samples = vec![
+            Some(row),
+            None,
+            Some(PacketPeer {
+                protocol: 17,
+                icmp: None,
+                ..row
+            }),
+        ];
+        samples.extend((1..=65).map(|ifindex| Some(PacketPeer { ifindex, ..row })));
+        assert!(net.record_packets(generation, health_clock().0, 3, true, &samples));
+        let (page, permit) = snapshot();
+        assert_eq!(state().as_deref(), Some("degraded"));
+        let w = page.packets.unwrap();
+        assert_eq!(w.peers.items().len(), 64);
+        assert_eq!(w.peers.items()[0].count, 2);
+        assert_eq!((w.kernel_dropped, w.rejected, w.omitted), (3, 2, 1));
+        net.packet_failed();
+        assert!(permit.while_current(|| ()).is_none());
+        assert!(snapshot().0.packets.is_none());
+        assert!(net.record_packets(generation, health_clock().0, 0, false, &[]));
+        assert_eq!(state().as_deref(), Some("live"));
+        let (_, permit) = snapshot();
+        assert!(net.pause(true));
+        assert!(!net.packets_enabled());
+        assert_eq!(state().as_deref(), Some("paused"));
+        assert!(permit.while_current(|| ()).is_none());
+        assert!(net.pause(false));
+        assert!(net.packets_enabled());
+        assert!(!net.record_packets(generation, health_clock().0, 0, false, &[Some(row)]));
+        assert!(net.record_packets(net.generation(), health_clock().0, 0, false, &[Some(row)]));
+        let (_, permit) = snapshot();
+        assert!(net.narrows(&off) && net.restrict(&off));
+        assert!(snapshot().0.packets.is_none() && permit.while_current(|| ()).is_none());
+        assert!(!net.restrict(&on) && !net.packets_enabled());
+        assert_eq!(state().as_deref(), Some("restart_required"));
     }
 
     #[test]

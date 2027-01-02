@@ -126,6 +126,8 @@ check_lifecycle_sensor() {
 	check_core "$1" fork "$FORK_FIELDS" || all=1
 	check_core "$1" exit "$EXIT_FIELDS" || all=1
 	check_core "$1" connect "$CONNECT_FIELDS" || all=1
+	check_core "$1" raw_open "$CALLER task_struct::nsproxy nsproxy::net_ns net::ns.inum" fexit/__sys_socket || all=1
+	check_core "$1" raw_promisc "net_device::nd_net.net net::ns.inum net_device::promiscuity net_device::flags net_device::name" fexit/__dev_set_promiscuity || all=1
 	check_core "$1" tcp_state "$TCP_FIELDS $CALLER $TCP_BYTES sock::sk_err" raw_tp || all=1
 	check_core "$1" tcp_listen_ok "$TCP_FIELDS $CALLER socket::sk" fexit/inet_listen || all=1
 	check_core "$1" tcp_accept_ok "$TCP_FIELDS $CALLER socket::sk" fexit/inet_accept || all=1

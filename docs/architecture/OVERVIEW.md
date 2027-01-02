@@ -31,7 +31,9 @@ the local store. This path never takes action, even in `protect` mode.
 The portable build requires a separate [manual request](RESPONSE.md) to
 reach an executor. Sampled holders and recent packet and flow histories
 never feed detection. The [network audit detector](DETECTION.md#network-audit)
-uses live socket and DNS evidence, not client pages.
+uses live socket and DNS evidence, not client pages. A separate baseline
+opt-in compares verified callers with earlier local observations; it never
+uses absent measurements as zero.
 
 **Target design.** The diagram includes proposed sources, enrichment and
 outputs. It is not a list of active sensors or delivery guarantees.
@@ -69,6 +71,8 @@ outputs. It is not a list of active sensors or delivery guarantees.
   1,024 event notes. The `network` worker accepts up to 256 queued inputs,
   keeps a journal and traffic windows, and offers live evidence to the
   consumer and retained records to `alerts` on separate bounded queues.
+  `network_packets` separately enables host packet header counts and raw
+  socket events. Packet observations alone do not identify a process.
   The optional context loader reads local files off the event path.
 - No async runtime (ADR-0020). One `control` thread serves the control
   socket with a `poll(2)` loop over the listening socket, the client
@@ -541,6 +545,14 @@ Linux-specific interfaces behind shared types.
     saturation or an [unmeasured TCP direction](LINUX-SENSORS.md#socket-monitor)
     can mark participating subtotals incomplete. Even without the flag,
     sampled caller bytes are lower bounds. Check `gaps.traffic` separately.
+  - Optional `packets` is one current host window, independent of the record
+    cursor and of socket-byte accounting. Up to 64 groups separate peer address,
+    interface, observed direction, IP protocol and ICMP type/code where
+    applicable. UDP requires the separate UDP opt-in. The window expires
+    at the earlier of 60 seconds from start and five seconds after its last
+    check. An absent or expired window is not a measured zero. Kernel drops,
+    rejected packets or omitted groups mark it degraded; even a live window
+    cannot prove wire totals or delivery.
   - `context` labels record peers at read time, not as of the event.
     [DNS](LINUX-SENSORS.md#dns-evidence) and [Activity](DETECTION.md#network-audit)
     are transient. The server rechecks scope, packet and context generations
@@ -880,9 +892,13 @@ paths, for example, can cause writes even when no alert is raised.
 - Planned `fim_baseline`: path, hash, size, mode, owner, group, xattrs,
   mtime, ctime, package owner, class. The current digest history lives
   only in the scanner's memory; integrity alerts use normal alert storage.
-- `first_seen`: executable paths (P3.6.1), bounded and never pruned;
-  parent-child pairs, process destinations, SSH origins and sudo users are
-  planned.
+- `first_seen`: executable paths (P3.6.1), bounded and never pruned.
+  Separate opt-in `process_dest` rows summarize verified caller images by
+  minute, peer addresses, service ports and available traffic measurements.
+  These [baselines](../../crates/store/src/baselines.rs) use the network
+  history age limit but not its record cursor or DNS names. Capacity or
+  partial observations can prevent a comparison. Parent-child pairs, SSH
+  origins and sudo users are planned.
 - `network_history` (migration 6): optional [socket records](../../crates/store/README.md#network-history)
   across agent runs with an independent cursor. Memory alone keeps up to
   1,024 records for at most five minutes. Disk keeps at most 1,024 records
@@ -1248,8 +1264,13 @@ sensors (P1.4.6).
 `Config` in `crates/common` (`config.rs`, P1.4.1) holds the types, the
 parser and the validation; it does no I/O. The packages install
 `packaging/agent.toml` with every key commented out at its default; a test
-keeps the file and the defaults equal. Portable upgrades preserve an
-existing file; older configurations can omit new optional keys.
+keeps the file and the defaults equal. The optional [recommended network
+profile](../../packaging/README.md#recommended-network-profile) changes
+only a fresh portable install's staged configuration. It enables socket,
+UDP, DNS and packet observations, accounting, detection and baselines with
+a 24-hour history limit, not authentication or enforcement. Portable
+upgrades preserve an existing file; older configurations can omit new
+optional keys.
 "Reload" says whether a change applies on reload or needs a restart (the
 `RELOAD` table in `config.rs`, kept in step with the keys by a test):
 
@@ -1263,6 +1284,8 @@ existing file; older configurations can omit new optional keys.
 | `agent.network_accounting` | `false` | boolean; requires `network_monitor` | measured socket traffic | restart to enable |
 | `agent.network_detection` | `false` | boolean; requires `network_monitor` | audit live network evidence | restart to enable |
 | `agent.network_auth` | `false` | boolean; requires `network_detection` | selected local journal PAM outcomes | restart to enable |
+| `agent.network_packets` | `false` | boolean; requires `network_monitor` | host packet header counts and raw socket events | restart to enable |
+| `agent.network_baselines` | `false` | boolean; requires `network_detection` and positive `store.network_history_ms` | local per-image network learning | restart to enable |
 | `agent.scan_downloads` | `false` | boolean | live checks of direct Downloads entries | restart |
 | `agent.watch_user_persistence` | `false` | boolean | selected user startup and SSH authorization metadata | restart |
 | `store.retention_ms` | `7776000000` (90 days) | 1 to 3650 days | store retention (P5.3.3) | restart: the alerts thread takes the limits at start |
@@ -1320,15 +1343,18 @@ least one line of the longest size (1 MiB).
   values. Omit unsupported keys on older agents. `status` distinguishes
   requested and running packet and home settings from observed coverage.
 - **Network scope cuts.** While the socket monitor runs, a valid reload
-  can revoke the monitor, UDP, DNS, accounting, detection or authentication,
-  or shorten retention. Disable dependent keys too. Restrictions apply before
+  can revoke the monitor, UDP, DNS, accounting, detection, authentication,
+  packet collection or baselines, or shorten retention. Disable dependent
+  keys too: turn off baselines when disabling history, and both baselines
+  and authentication when disabling detection. No key silently enables
+  a prerequisite. Restrictions apply before
   rule loading and survive a refused rule replacement. Socket scope changes
   invalidate queues, windows and outstanding pages; sensor policy follows
   on the reader's next pass. An auth-only opt-out gates queued auth events
   and resets detector citations without clearing unrelated socket records.
   Restoring access requires restart. With the socket monitor off
-  at startup, standalone packet settings remain restart-only. Disabling
-  socket monitoring alone does not turn off separately enabled packet
+  at startup, standalone UDP and DNS settings remain restart-only. Disabling
+  socket monitoring alone does not turn off separately enabled UDP packet
   observations, legacy TCP tracking or the default attempt hook.
 - **Reload** (SIGHUP; `systemctl reload` sends it): the main thread reads
   the file again with the start-up checks and parser. A file that cannot

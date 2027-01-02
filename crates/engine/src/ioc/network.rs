@@ -8,6 +8,7 @@
 //! Labels are checked, not retained. Domains are exact ASCII hostnames;
 //! `*.example.com` explicitly includes descendants but not the apex.
 //! Ordinary pack and local IOC parsing does not opt into this profile.
+//! Independently authenticated imports use a narrower, exact-host profile.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -26,7 +27,26 @@ pub const MAX_LISTS: usize = u16::BITS as usize;
 pub const MAX_BYTES: usize = 2 << 20;
 /// Aggregate lines, including headers, comments and duplicates.
 pub const MAX_LINES: usize = 32_768;
-const MAX_LIFETIME_NS: u64 = 30 * 86_400 * 1_000_000_000;
+/// Imported evidence must be refreshed within one day of publication.
+pub const IMPORT_LIFETIME_NS: u64 = 86_400 * 1_000_000_000;
+const MAX_LIFETIME_NS: u64 = 30 * IMPORT_LIFETIME_NS;
+
+/// Metadata from the separately verified, operator-approved manifest. Not
+/// authorization by itself. This survives reload, unlike the generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Publication {
+    /// Strictly increasing edition of the whole snapshot.
+    pub edition: u64,
+    /// Digest of the exact signed manifest, not of an individual list.
+    pub manifest: Sha256,
+    /// Digest of the verifying minisign public key's base64 line.
+    pub signer: Sha256,
+}
+
+/// SHA-256 of the exact input, including any final newline.
+pub fn digest(bytes: &[u8]) -> Sha256 {
+    Sha256::from_bytes(sha2::Sha256::digest(bytes).into())
+}
 
 /// Approval from a trusted operator channel, separate from the file. The
 /// caller must check ownership, licence, authorization and revocation; a
@@ -87,6 +107,8 @@ pub struct Hit<'a, T> {
     pub license: &'static str,
     /// Digest, publication and expiry of the matched list.
     pub approval: Approval,
+    /// Imported edition and provenance. Absent for manually pinned lists.
+    pub publication: Option<Publication>,
     /// Process-local generation, not a persistent id.
     pub generation: u64,
     /// UTC clock used for this decision.
@@ -107,6 +129,7 @@ pub struct Lookup<'a, T> {
 /// reuse hits across calls or fall back to the ordinary set on a gap.
 pub struct NetworkIndicators {
     generation: u64,
+    publication: Option<Publication>,
     latest: AtomicU64,
     lists: Vec<(Box<str>, Approval)>,
     ip_lists: u16,
@@ -120,12 +143,36 @@ impl NetworkIndicators {
     /// lists. On error the caller may keep an earlier publication only
     /// while still authorized; its original expiry continues to apply.
     pub fn load(files: &[(&[u8], Approval)], now: Option<WallTime>) -> Result<Self, LoadError> {
+        Self::build(files, now, None)
+    }
+
+    /// For a complete, authenticated import only. The caller verifies the
+    /// signature, edition, sizes and operator consent before calling. Refuse
+    /// broad, special-use or overlapping claims rather than counting them as
+    /// independent reports. Manual pins retain their own prefix policy.
+    pub fn load_import(
+        files: &[(&[u8], Approval)],
+        now: Option<WallTime>,
+        publication: Publication,
+    ) -> Result<Self, LoadError> {
+        if publication.edition == 0 || files.is_empty() {
+            return Err(LoadError::Invalid);
+        }
+        Self::build(files, now, Some(publication))
+    }
+
+    fn build(
+        files: &[(&[u8], Approval)],
+        now: Option<WallTime>,
+        publication: Option<Publication>,
+    ) -> Result<Self, LoadError> {
         let now = now.ok_or(LoadError::Time)?;
         if files.len() > MAX_LISTS {
             return Err(LoadError::Limit);
         }
         let mut set = Self {
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+            publication,
             latest: AtomicU64::new(now.as_unix_nanos()),
             lists: Vec::new(),
             ip_lists: 0,
@@ -133,23 +180,30 @@ impl NetworkIndicators {
             networks: BTreeMap::new(),
             domains: BTreeMap::new(),
         };
+        let lifetime = if publication.is_some() {
+            IMPORT_LIFETIME_NS
+        } else {
+            MAX_LIFETIME_NS
+        };
         let (mut bytes_left, mut lines_left) = (MAX_BYTES, MAX_LINES);
         for &(bytes, approval) in files {
             bytes_left = bytes_left
                 .checked_sub(bytes.len())
                 .ok_or(LoadError::Limit)?;
-            let lines = bytes.split_inclusive(|&b| b == b'\n').count();
-            lines_left = lines_left.checked_sub(lines).ok_or(LoadError::Limit)?;
-            if approval.published > now
+            if approval.published.as_unix_nanos() == 0
+                || approval.published > now
                 || now >= approval.expires
-                || approval.expires.as_unix_nanos() - approval.published.as_unix_nanos()
-                    > MAX_LIFETIME_NS
+                || approval.expires.as_unix_nanos() - approval.published.as_unix_nanos() > lifetime
             {
                 return Err(LoadError::Time);
             }
-            if Sha256::from_bytes(sha2::Sha256::digest(bytes).into()) != approval.sha256 {
+            if digest(bytes) != approval.sha256 {
                 return Err(LoadError::Digest);
             }
+        }
+        for &(bytes, approval) in files {
+            let lines = bytes.split_inclusive(|&b| b == b'\n').count();
+            lines_left = lines_left.checked_sub(lines).ok_or(LoadError::Limit)?;
             let date = approval.published.to_string();
             let day = date.split_once('T').ok_or(LoadError::Time)?.0;
             let file = network_file(bytes, day).ok_or(LoadError::Invalid)?;
@@ -162,13 +216,24 @@ impl NetworkIndicators {
                 set.ip_lists |= bit;
                 for text in file.entries {
                     let net = parse_net(text).map_err(|_| LoadError::Invalid)?;
-                    *set.networks.entry(net).or_default() |= bit;
+                    let mask = set.networks.entry(net).or_default();
+                    if publication.is_some() && (*mask != 0 || !import_host(net)) {
+                        return Err(LoadError::Invalid);
+                    }
+                    *mask |= bit;
                 }
             } else {
                 set.domain_lists |= bit;
                 for text in file.entries {
                     let pattern = canonical(text, true).ok_or(LoadError::Invalid)?;
-                    *set.domains.entry(pattern.into()).or_default() |= bit;
+                    if publication.is_some() && !import_domain(&pattern) {
+                        return Err(LoadError::Invalid);
+                    }
+                    let mask = set.domains.entry(pattern.into()).or_default();
+                    if publication.is_some() && *mask != 0 {
+                        return Err(LoadError::Invalid);
+                    }
+                    *mask |= bit;
                 }
             }
         }
@@ -296,6 +361,7 @@ impl NetworkIndicators {
                 source: "in-house",
                 license: IN_HOUSE_LICENSE,
                 approval: *approval,
+                publication: self.publication,
                 generation: self.generation,
                 matched_at: now,
             };
@@ -306,6 +372,52 @@ impl NetworkIndicators {
         }
         Ok(Lookup { hit: None, expired })
     }
+}
+
+fn import_host(net: Net) -> bool {
+    match net {
+        Net::V4(bits, 32) => {
+            let ip = std::net::Ipv4Addr::from_bits(bits);
+            !ip.is_private()
+                && !ip.is_link_local()
+                && !ip.is_loopback()
+                && !ip.is_documentation()
+                && !matches!(
+                    ip.octets(),
+                    [0 | 224.., ..]
+                        | [100, 64..=127, ..]
+                        | [198, 18..=19, ..]
+                        | [192, 0, 0, _]
+                        | [192, 31, 196, _]
+                        | [192, 52, 193, _]
+                        | [192, 88, 99, _]
+                        | [192, 175, 48, _]
+                )
+        }
+        Net::V6(bits, 128) => {
+            bits >> 125 == 1
+                && !matches!(
+                    std::net::Ipv6Addr::from_bits(bits).segments(),
+                    [0x2001, 0..=0x1ff | 0xdb8, ..]
+                        | [0x2002, ..]
+                        | [0x2620, 0x4f, 0x8000, ..]
+                        | [0x3fff, 0..=0xfff, ..]
+                )
+        }
+        _ => false,
+    }
+}
+
+fn import_domain(name: &str) -> bool {
+    !name.starts_with("*.")
+        && name.rsplit_once('.').is_some_and(|(_, tld)| {
+            tld.len() >= 2
+                && tld.bytes().all(|b| b.is_ascii_alphabetic())
+                && !matches!(
+                    tld,
+                    "arpa" | "local" | "localhost" | "invalid" | "test" | "onion" | "example"
+                )
+        })
 }
 
 fn canonical(text: &str, pattern: bool) -> Option<String> {

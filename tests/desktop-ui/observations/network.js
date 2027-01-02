@@ -2,7 +2,7 @@
 document.addEventListener('DOMContentLoaded', () => {
   'use strict';
   const scenario = new URLSearchParams(location.search).get('case');
-  if (!['obs-network', 'obs-network-totals'].includes(scenario)) return;
+  if (!['obs-network', 'obs-network-totals', 'obs-dashboard'].includes(scenario)) return;
   const boot_id = '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0';
   const earlier = '01234567-89ab-cdef-0123-456789abcdef';
   const generation = '9007199254740993';
@@ -79,6 +79,19 @@ document.addEventListener('DOMContentLoaded', () => {
   window.agentReply = reply => {
     for (const row of reply.data ?? []) {
       if (row?.body?.alert?.event_id === '5') row.body.alert.payload.evidence.events = [{ boot_id, event_id: '99' }];
+      if (scenario === 'obs-dashboard' || scenario === 'obs-network') {
+        if (row.pipeline) {
+          const running = { udp_monitor: true, dns_queries: false, scan_downloads: false, watch_user_persistence: false };
+          const checks = [['network_monitor', 'degraded'], ['network_detection', 'live'], ['udp_monitor', 'paused'],
+            ['dns_queries', 'off'], ['network_indicators', 'unavailable'], ['network_packets', 'live'],
+            ['network_baselines', 'off']].map(([name, state]) => ({ name, state, reason: 'fixture', required: false }));
+          row.coverage = { generation, checks, running, requested: running };
+        }
+        const event = row.body?.alert;
+        if (event && (scenario === 'obs-dashboard' || ['3', '4'].includes(event.event_id))) {
+          event.payload.rule_id = ['', 'LNX-EXEC-0001', 'LNX-C2-0002', 'LNX-C2-0003', 'network:listed-peer', 'LNX-C2-0001'][event.event_id];
+        }
+      }
     }
     deliver(reply);
   };
@@ -123,6 +136,70 @@ document.addEventListener('DOMContentLoaded', () => {
     window.agentReply({ id, ok: !error, error, data: error ? [] : [data] });
   };
 
+  function checkMonitoring(q, assert) {
+    assert([...q('.net-monitors').querySelectorAll('strong')].map(s => s.textContent).join() === 'degraded,live,paused,off,unavailable,live,off,ok', 'Coverage inferred from sample');
+    q('.net-monitors').click();
+    assert(q('#overlay').innerText.includes('Packets: live') && q('#overlay').innerText.includes('Baselines: off'), 'Missing monitoring checks');
+    q('#close').click();
+    const compact = matchMedia('(max-width: 960px), (max-height: 499px)').matches;
+    assert(q('.net-findings').innerText.includes(compact ? 'Partial' : 'Unknown states excluded'), 'Alert scope hidden');
+  }
+
+  window.checkDashboard = async () => {
+    const q = selector => document.querySelector(selector);
+    const assert = (ok, why) => { if (!ok) throw new Error(why); };
+    const ready = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const action = name => [...document.querySelectorAll('.obs-reports button')].find(b => b.textContent === name);
+    const sample = q('.net-sample').innerText;
+    assert(sample.includes('41 sockets') && sample.includes('42 holder rows') && sample.includes('1.2 s') && sample.includes('matched'), 'Hidden or incorrect sample limits');
+    checkMonitoring(q, assert);
+    assert(q('.obs-recent').getClientRects().length && q('.obs-destination').getClientRects().length, 'Buried controls');
+    const app = q('.obs-app');
+    assert(app.title.includes('relay') && app.title.includes('6 sockets · 1 peer') && app.title.includes('4 listening') &&
+      app.title.includes('2 established') && app.title.includes('7 holder rows'), 'Shared socket, peer or state counted incorrectly');
+    assert(q('.obs-grouped').textContent.includes('UDP no peer') && !q('.obs-record:not([hidden])'), 'Ungrouped holders or lost UDP state');
+    await window.checkPagination();
+    app.click();
+    const holder = q('.obs-record:not([hidden])');
+    assert(app.getAttribute('aria-expanded') === 'true' && holder && holder.innerText.includes('501'), 'Holder expansion');
+    holder.click();
+    assert(q('.obs-detail h2') === document.activeElement && !q('.obs-detail').hidden, 'Detail focus');
+    const escape = () => document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    escape();
+    assert(document.activeElement === holder, 'Holder focus lost');
+    escape();
+    assert(document.activeElement === app && !q('.obs-record:not([hidden])'), 'Group focus lost');
+    q('.obs-mode').click();
+    assert(!q('.obs-app') && q('.obs-record:not([hidden])'), 'Raw list unavailable');
+    await window.checkPagination();
+    q('.obs-mode').click();
+    assert(requests === 0, 'Implicit traffic read');
+    for (const [name, tab] of [['Activity', 'Activity'], ['History', 'History'], ['DNS', 'DNS'], ['Rates', 'Applications']]) {
+      const before = requests;
+      action(name).click();
+      await ready();
+      assert(requests === before + 1 && q('.net-tabs [aria-pressed="true"]').textContent === tab, `Shortcut ${name}`);
+      if (name === 'Rates') assert(q('.net-rate').innerText.includes('Sent 2 KiB/s') && q('.net-rate').innerText.includes('Received 512 B/s'), 'Hidden interval rate');
+      q('.net-switch').click();
+      await ready();
+    }
+    q('.net-findings button').click();
+    const findings = [...document.querySelectorAll('.net-finding-list button')];
+    assert(findings.length === 3 && findings[0].title.includes('reopened · network:listed-peer') &&
+      findings.some(b => b.title.includes('LNX-EXEC-0001')) && findings.some(b => b.title.includes('LNX-C2-0001')), 'Incorrect open alert scope or priority');
+    findings[0].click();
+    await ready();
+    assert(opened.at(-1) === `${boot_id}/4`, 'Wrong investigation link');
+    Desktop.go('network');
+    await ready();
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    try {
+      document.dispatchEvent(new Event('visibilitychange'));
+      assert(!q('.net-findings') && !q('.obs-record') && q('.obs-network').textContent.includes('expired'), 'Hidden dashboard retained');
+    } finally { delete document.hidden; }
+    return true;
+  };
+
   // Start on the holder list. Every mutation must replace the old result.
   window.checkNetwork = async () => {
     const q = selector => document.querySelector(selector);
@@ -145,6 +222,7 @@ document.addEventListener('DOMContentLoaded', () => {
       for (const node of [q('#topbar'), q('#main'), q('.net-evidence')]) assert(node.scrollWidth <= node.clientWidth + 1, `Overflow ${node.id || node.className}`);
     };
     assert(q('.obs-record') && requests === 0, 'Evidence read on the legacy screen');
+    checkMonitoring(q, assert);
     click('Traffic & history');
     await ready();
     checkWidth();
@@ -610,6 +688,78 @@ document.addEventListener('DOMContentLoaded', () => {
       click('History');
       assert(clean() && has('Snapshot expired'), 'Stale view retained');
     } finally { Date.now = clock; }
+    change = null;
+    networkEvidence.open('DNS');
+    await ready();
+    for (const name of ['DNS', 'History']) {
+      if (name === 'History') click(name);
+      const previous = q('.net-evidence');
+      await Desktop.refresh();
+      await ready();
+      assert(!previous.isConnected && q('.net-tabs [aria-pressed="true"]').textContent === name, `Refresh lost ${name}`);
+    }
+    click('Network sample');
+    await ready();
+    click('Traffic & history');
+    await ready();
+    assert(q('.net-tabs [aria-pressed="true"]').textContent === 'Applications', 'Tab survived leaving evidence');
+    const packets = (p, state) => {
+      p.coverage.checks.push({ name: 'network_packets', state, reason: 'fixture', required: false });
+      if (state === 'degraded') p.packets = {
+        since: at(30), checked: at(1), kernel_dropped: '2', rejected: '3', omitted: '4', partial: true,
+        peers: [{ peer: '192.0.2.88', direction: 'inbound', protocol: 1, icmp: [8, 0], ifindex: 7, count: '12' }]
+      };
+    };
+    const withoutUdp = p => {
+      empty(p);
+      p.coverage.udp = p.coverage.dns = false;
+      packets(p, 'degraded');
+    };
+    for (const populated of [false, true]) {
+      change = p => { withoutUdp(p); if (!populated) p.packets.peers = []; };
+      Desktop.go('network', 'evidence');
+      await ready();
+      assert(has('UDP packets are not measured (agent.udp_monitor is off)') &&
+        has(populated ? '192.0.2.88' : 'No packet groups measured'), 'Missing packet UDP limit');
+    }
+    for (const mutate of [
+      w => w.peers.push({ ...w.peers[0] }),
+      w => { w.partial = false; w.kernel_dropped = w.rejected = w.omitted = '0'; },
+      w => { w.peers[0].protocol = 17; delete w.peers[0].icmp; },
+      w => { w.peers[0].protocol = 58; },
+      w => { w.since = at(60); },
+      w => { w.checked = at(5); }
+    ]) {
+      change = p => { withoutUdp(p); mutate(p.packets); };
+      assert(await Agent.network({}, { boot_id }).then(() => false, e => e.title === 'Invalid response'), `Accepted malformed packets: ${mutate}`);
+    }
+    for (const state of ['expired', 'off', 'paused', 'scope']) {
+      change = p => packets(p, 'degraded');
+      Desktop.go('network', 'evidence');
+      await ready();
+      click('Applications');
+      assert(has('Host packets') && has('192.0.2.88') && has('12 inbound · ICMP (1) · Type 8 · Code 0 · Interface 7') &&
+        has('Kernel drops 2 · Rejected 3 · Omitted 4') && has('Partial coverage.'), 'Missing packet window');
+      checkWidth();
+      if (state === 'expired') {
+        try {
+          Date.now = () => clock() + 4100;
+          click('History');
+          click('Applications');
+          assert(has('Packet window expired') && q('.net-app'), 'Packet expiry did not preserve application evidence');
+        } finally { Date.now = clock; }
+      } else {
+        change = p => {
+          if (state === 'scope') p.generation = '2';
+          else packets(p, state);
+        };
+        click('Newest');
+        await ready();
+        if (state === 'scope') assert(has('Network scope changed') && clean(), 'Packet scope change retained evidence');
+        else assert(q('.net-app') && (state === 'off' ? !has('Host packets') : has('Collection paused.')), `Packet state: ${state}`);
+      }
+      assert(!has('192.0.2.88') && !has('Kernel drops 2'), `Stale packet window: ${state}`);
+    }
     click('View sampled holders');
     await ready();
     assert(q('.obs-record') && !q('.net-evidence'), 'Lost legacy holders');

@@ -20,7 +20,7 @@ use self::packet::Packet;
 
 pub(crate) mod dns;
 mod filter;
-mod host;
+pub(super) mod host;
 mod packet;
 mod socket;
 
@@ -39,6 +39,7 @@ enum Failure {
 #[derive(Default)]
 pub(crate) struct Datagrams {
     active: AtomicU64,
+    partial: AtomicU64,
     sent: AtomicU64,
     received: AtomicU64,
     kernel_dropped: AtomicU64,
@@ -117,6 +118,7 @@ impl CounterSource for Datagrams {
         let dropped = kernel.saturating_add(recheck).saturating_add(other);
         for (name, value) in [
             ("network.udp.active", active),
+            ("network.udp.partial", load(&self.partial)),
             ("network.udp.sent", load(&self.sent)),
             ("network.udp.received", load(&self.received)),
             ("network.udp.dropped", dropped),
@@ -241,11 +243,14 @@ impl Datagrams {
     }
 
     fn record(&self, state: &mut State, observation: Option<Packet>) -> bool {
-        let Some(Packet {
+        let Some(Ok(packet::Parsed {
             observation: packet,
             dns,
-        }) = observation
+        })) = observation
         else {
+            if let Some(Err(frame)) = observation {
+                state.dns.invalidate(frame);
+            }
             self.invalid.fetch_add(1, Ordering::Relaxed);
             return false;
         };
@@ -323,6 +328,7 @@ impl Datagrams {
 
     fn pause_locked(&self, state: &mut State) {
         self.enabled.store(0, Ordering::Relaxed);
+        self.partial.store(0, Ordering::Relaxed);
         self.active.store(0, Ordering::Release);
         // A sampler may still hold a prior copy even if this queue is empty.
         state.revoke_legacy();
@@ -467,6 +473,10 @@ impl Datagrams {
         self.state().dns.gap(crate::alerts::boot_ns());
     }
 
+    pub(crate) fn partial(&self) -> bool {
+        self.partial.load(Ordering::Relaxed) != 0
+    }
+
     pub(crate) fn dns_epoch(&self) -> Option<u64> {
         self.state().dns.epoch()
     }
@@ -561,8 +571,15 @@ fn monitor(stats: &Datagrams) {
                 stats
                     .enabled
                     .store(u64::from(scope != Scope::Off), Ordering::Relaxed);
+                let gap = socket.partial();
+                stats
+                    .partial
+                    .store(u64::from(gap.is_some()), Ordering::Relaxed);
                 stats.active.store(1, Ordering::Release);
                 drop(state);
+                if let Some(reason) = gap {
+                    log::warn!("UDP capture limited to verified local endpoints: {reason}");
+                }
                 let Err((error, failure)) = collect(stats, &socket, scope, &mut pending) else {
                     match stats.account(socket.drops()) {
                         Ok(n) => add(&stats.kernel_dropped, n),
@@ -590,6 +607,7 @@ struct Batch {
     empty: bool,
     dns_empty: bool,
     dns_seen: bool,
+    dns_unreadable: bool,
 }
 
 impl Batch {
@@ -600,7 +618,7 @@ impl Batch {
         if self.dns_empty {
             *last_empty = start;
         }
-        !self.dns_empty || (self.dns_seen && stale)
+        self.dns_unreadable || !self.dns_empty || (self.dns_seen && stale)
     }
 }
 
@@ -625,6 +643,9 @@ fn read_batch(
         match receive(dns) {
             Ok(packet) => {
                 batch.dns_seen |= dns;
+                // Only a missing tuple can hide conflicts on arbitrary flows.
+                // Readable rejections are applied in order after revalidation.
+                batch.dns_unreadable |= dns && packet.is_none();
                 pending.push(packet);
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,

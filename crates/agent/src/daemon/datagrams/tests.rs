@@ -28,10 +28,14 @@ fn locals() -> [Local; 2] {
     [
         Local {
             index: 1,
+            kind: host::LOOPBACK,
+            excluded: None,
             ip: Ipv4Addr::LOCALHOST.into(),
         },
         Local {
             index: 2,
+            kind: 1,
+            excluded: None,
             ip: "2001:db8::1".parse().unwrap(),
         },
     ]
@@ -87,7 +91,16 @@ fn snapshot_with(data: &[u8], link: &libc::sockaddr_ll, scope: Scope) -> usize {
 }
 
 fn filtered(data: &[u8], link: &libc::sockaddr_ll, queue: filter::Queue) -> usize {
-    let code = filter::program(&locals(), queue).unwrap();
+    filtered_at(data, link, queue, &locals())
+}
+
+fn filtered_at(
+    data: &[u8],
+    link: &libc::sockaddr_ll,
+    queue: filter::Queue,
+    locals: &[Local],
+) -> usize {
+    let code = filter::program(locals, queue).unwrap();
     let (mut pc, mut a, mut x) = (0usize, 0u32, 0u32);
     while let Some(op) = code.get(pc) {
         pc += 1;
@@ -132,13 +145,14 @@ fn kernel_limits_plain_dns_to_local_outgoing_and_suppresses_loopback_duplicate()
     assert_eq!(snapshot(&frame, &addr, false), 28);
     assert_eq!(snapshot(&frame, &addr, true), frame.len());
     assert_eq!(snapshot(&frame[..frame.len() - 1], &addr, true), 0);
-    let seen = parse(&frame, &addr).unwrap().observation;
+    let seen = parse(&frame, &addr).unwrap().unwrap().observation;
     assert!(seen.outbound);
     assert_eq!(seen.local.port(), 0x1234);
     assert_eq!(seen.bytes, u32::try_from(QUERY.len()).unwrap());
     assert_eq!(seen.query, Some(NameText::from_bytes(b"example.com")));
     assert!(
         parse(&frame[..28], &addr)
+            .unwrap()
             .unwrap()
             .observation
             .query
@@ -172,7 +186,13 @@ fn kernel_limits_plain_dns_to_local_outgoing_and_suppresses_loopback_duplicate()
 #[test]
 fn only_single_complete_questions_with_optional_empty_opt() {
     let addr = link(packet::IPV4);
-    let question = |payload: &[u8]| parse(&loopback(payload), &addr).unwrap().observation.query;
+    let question = |payload: &[u8]| {
+        parse(&loopback(payload), &addr)
+            .unwrap()
+            .unwrap()
+            .observation
+            .query
+    };
     for (i, value) in [
         (2, 0x81),
         (2, 9),
@@ -224,7 +244,7 @@ fn ipv6_inbound_headers_only_no_transit_or_extension_headers() {
     data[47] = 1;
     data.extend_from_slice(QUERY);
     assert_eq!(snapshot(&data, &addr, true), 48);
-    let seen = parse(&data[..48], &addr).unwrap().observation;
+    let seen = parse(&data[..48], &addr).unwrap().unwrap().observation;
     assert!(!seen.outbound);
     assert_eq!(seen.local.port(), 53);
     assert!(seen.query.is_none());
@@ -240,7 +260,14 @@ fn ipv6_inbound_headers_only_no_transit_or_extension_headers() {
     data[23] = 1;
     data[39] = 2;
     assert_eq!(snapshot(&data, &addr, true), data.len());
-    assert!(parse(&data, &addr).unwrap().observation.query.is_some());
+    assert!(
+        parse(&data, &addr)
+            .unwrap()
+            .unwrap()
+            .observation
+            .query
+            .is_some()
+    );
     data[24] = 0xff;
     assert_eq!(snapshot(&data, &addr, true), 0);
     assert!(parse(&data, &addr).is_none());
@@ -393,7 +420,7 @@ fn reset_on_read_losses_are_additive_and_history_rotation_is_not_loss() {
     let mut row = parse(&loopback(QUERY), &link(packet::IPV4)).unwrap();
     stats.publish(
         (1..=66).map(|i| {
-            row.observation.at = MonoTime::from_nanos(i);
+            row.as_mut().unwrap().observation.at = MonoTime::from_nanos(i);
             Some(row.clone())
         }),
         3,
@@ -491,7 +518,7 @@ fn message(payload: &[u8], reply: bool, at: u64) -> Packet {
 }
 
 fn send() -> DnsSend {
-    let observed = message(QUERY, false, ASK).observation;
+    let observed = message(QUERY, false, ASK).unwrap().observation;
     DnsSend {
         at: MonoTime::from_nanos(ASK - 1),
         netns: NETNS,
@@ -511,6 +538,7 @@ fn tracker() -> Tracker {
 }
 
 fn feed(t: &mut Tracker, p: Packet) {
+    let p = p.unwrap();
     t.record(&p.observation, p.dns);
 }
 
@@ -584,7 +612,10 @@ fn loopback_uses_the_outgoing_reverse_copy_and_rejects_the_duplicate() {
             MonoTime::from_nanos(at),
         )
         .unwrap();
-        assert_eq!(seen.observation.query.is_some(), at == ASK);
+        assert_eq!(
+            seen.as_ref().unwrap().observation.query.is_some(),
+            at == ASK
+        );
         feed(&mut t, seen);
     }
     addr.sll_pkttype = 0;
@@ -593,6 +624,150 @@ fn loopback_uses_the_outgoing_reverse_copy_and_rejects_the_duplicate() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[1].answer, Some(Ipv4Addr::new(192, 0, 2, 1).into()));
     assert!(rows[1].requester.is_none());
+}
+
+#[test]
+fn tunnel_packets_require_the_verified_address_device_and_exact_link_kind() {
+    let at = MonoTime::from_nanos(ASK);
+    for inbound in [true, false] {
+        let payload = if inbound { response() } else { QUERY.to_vec() };
+        let (frame, mut link) = v6_frame(&payload, inbound);
+        for kind in [65534, 512, 768, 769, 776, 778, 823] {
+            let mut hosts = locals();
+            hosts[1].kind = kind;
+            link.sll_hatype = kind;
+            let accepted = |link: &libc::sockaddr_ll, hosts: &[Local]| {
+                let len = filtered_at(&frame, link, filter::Queue::Dns, hosts);
+                let packet = packet::parse(&frame, link, hosts, Scope::Answers, at);
+                let accepted = matches!(packet, Some(Ok(_)));
+                assert_eq!(len, if accepted { frame.len() } else { 0 });
+                accepted
+            };
+            assert!(accepted(&link, &hosts));
+            assert_eq!(
+                filtered_at(&frame, &link, filter::Queue::Headers, &hosts),
+                48
+            );
+            link.sll_hatype = 1;
+            assert!(!accepted(&link, &hosts));
+            link.sll_hatype = kind;
+            link.sll_ifindex = 1;
+            assert!(!accepted(&link, &hosts));
+            link.sll_ifindex = 2;
+            hosts[1].excluded = Some("IP forwarding enabled");
+            assert!(!accepted(&link, &hosts));
+            assert_eq!(
+                filtered_at(&frame, &link, filter::Queue::Headers, &hosts),
+                0
+            );
+            assert!(packet::parse(&frame[..48], &link, &hosts, Scope::Off, at).is_none());
+        }
+    }
+}
+
+#[test]
+fn unnumbered_loopback_stub_can_reply_only_to_the_assigned_client() {
+    let mut addr = link(packet::IPV4);
+    let query = loopback_to(QUERY, 53);
+    let mut reply = loopback_to(&response(), 53);
+    reply.swap(15, 19); // Address swap leaves the IPv4 checksum unchanged.
+    reply[20..24].copy_from_slice(&[0, 53, 0x12, 0x34]);
+    let mut t = tracker();
+    let direct = DnsSend {
+        local: "127.0.0.1:4660".parse().unwrap(),
+        remote: "127.0.0.53:53".parse().unwrap(),
+        ..send()
+    };
+    t.send(direct);
+    t.send(DnsSend {
+        requester: Some(ProcessKey::new(31, 1)),
+        ..send()
+    });
+    for (frame, at) in [(&query, ASK), (&reply, REPLY)] {
+        assert_eq!(snapshot_with(frame, &addr, Scope::Answers), frame.len());
+        let p = packet::parse(
+            frame,
+            &addr,
+            &locals(),
+            Scope::Answers,
+            MonoTime::from_nanos(at),
+        )
+        .unwrap();
+        feed(&mut t, p);
+    }
+    let rows = finish(&mut t, READY);
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|r| r.requester == direct.requester && r.remote == direct.remote)
+    );
+    assert!(rows[1].answer.is_some());
+    assert_eq!(snapshot(&reply, &addr, true), 0);
+    assert_eq!(snapshot(&reply, &addr, false), 0);
+    assert!(parse(&reply, &addr).is_none());
+    addr.sll_pkttype = 0;
+    assert_eq!(snapshot_with(&reply, &addr, Scope::Answers), 0);
+    addr.sll_pkttype = 4;
+    for (offset, value) in [(19, 2), (12, 126), (21, 54)] {
+        let mut invalid = reply.clone();
+        invalid[offset] = value;
+        assert_eq!(snapshot_with(&invalid, &addr, Scope::Answers), 0);
+    }
+}
+
+fn alias_response(ttl: u32) -> Vec<u8> {
+    let mut bytes = response()[..29].to_vec();
+    bytes[7] = 2;
+    bytes.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1]);
+    bytes.extend_from_slice(&ttl.to_be_bytes());
+    // edge.example.com, then the terminal A owner compressed to this RDATA.
+    bytes.extend_from_slice(b"\0\x07\x04edge\xc0\x0c\xc0\x29");
+    bytes.extend_from_slice(&response()[31..]);
+    bytes
+}
+
+#[test]
+fn only_a_linear_alias_chain_links_the_question_and_caps_the_address_deadline() {
+    let valid = alias_response(4);
+    let mut t = tracker();
+    t.send(send());
+    feed(&mut t, message(QUERY, false, ASK));
+    feed(&mut t, message(&valid, true, REPLY));
+    let rows = finish(&mut t, READY);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].question.as_bytes(), b"example.com");
+    assert_eq!(rows[1].requester, send().requester);
+    assert_eq!(rows[1].ttl_s, Some(10));
+    assert_eq!(rows[1].expires.as_nanos(), REPLY + 4_000_000_000);
+    let mut t = tracker();
+    feed(&mut t, message(QUERY, false, ASK));
+    feed(&mut t, message(&alias_response(1), true, REPLY));
+    assert_eq!(finish(&mut t, READY).len(), 1);
+    assert_eq!(t.counts.expired, 1);
+    for end in 0..valid.len() {
+        assert!(dns::parse(&valid[..end], true).is_none());
+    }
+    // TTL, length, self/forward/mid-label pointers, unrelated owner and type.
+    for (offset, value) in [
+        (38, 0),
+        (40, 6),
+        (47, 41),
+        (47, 48),
+        (47, 13),
+        (49, 12),
+        (51, 28),
+    ] {
+        let mut bad = valid.clone();
+        bad[offset] = value;
+        assert!(dns::parse(&bad, true).is_none(), "offset {offset}");
+    }
+    let mut dangling = valid[..48].to_vec();
+    dangling[7] = 1;
+    assert!(dns::parse(&dangling, true).is_none());
+    let mut cycle = valid;
+    cycle.splice(48..48, [0xc0, 41, 0, 5, 0, 1, 0, 0, 0, 8, 0, 2, 0xc0, 12]);
+    cycle[7] = 3;
+    assert!(dns::parse(&cycle, true).is_none());
 }
 
 #[test]
@@ -695,9 +870,11 @@ fn collisions_retries_mismatches_and_conflicts_cannot_supply_an_answer() {
     let mut class = response();
     class[28] = 3;
     let mut different = a.clone();
-    different.observation.local.set_port(80);
+    different.as_mut().unwrap().observation.local.set_port(80);
     let mut server = a.clone();
     server
+        .as_mut()
+        .unwrap()
         .observation
         .remote
         .set_ip("2001:db8::11".parse().unwrap());
@@ -809,6 +986,32 @@ fn incomplete_unknown_or_overlapping_sends_never_identify_a_requester() {
     assert!(rows.iter().all(|r| r.ambiguous));
     assert_eq!(rows[1].answer, Some(Ipv4Addr::new(192, 0, 2, 1).into()));
     assert_eq!(rows[3].answer, Some(Ipv4Addr::new(192, 0, 2, 2).into()));
+}
+
+#[test]
+fn bad_checksum_reply_keeps_question_but_blocks_address_links() {
+    for valid_first in [false, true] {
+        let mut t = tracker();
+        let client = send();
+        t.send(client);
+        feed(&mut t, message(QUERY, false, ASK));
+        if valid_first {
+            feed(&mut t, message(&response(), true, REPLY));
+        }
+        t.invalidate(packet::Invalid {
+            client: client.local,
+            server: client.remote,
+            at: MonoTime::from_nanos(REPLY + 1),
+            question: false,
+        });
+        if !valid_first {
+            feed(&mut t, message(&response(), true, REPLY + 2));
+        }
+        let rows = finish(&mut t, READY);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].requester, client.requester);
+        assert!(!rows[0].ambiguous && rows[0].answer.is_none());
+    }
 }
 
 #[test]
@@ -979,6 +1182,96 @@ fn receipt(s: DnsSend) -> NetworkFact {
 }
 
 #[test]
+fn a_racing_dual_stack_lookup_needs_distinct_live_reads_of_both_replies() {
+    let first = DnsSend {
+        at: MonoTime::from_nanos(ASK + 2),
+        ..send()
+    };
+    let second = DnsSend {
+        at: MonoTime::from_nanos(ASK + 3),
+        ..first
+    };
+    let mut read6 = receipt(first);
+    read6.traffic.as_mut().unwrap().received = Some((response().len() + 12) as u64);
+    for case in 0..9 {
+        let mut t = dual_questions();
+        t.send(second);
+        t.send(first);
+        let mut other = read6.clone();
+        match case {
+            1 => other = receipt(second),
+            2 => other.socket.as_mut().unwrap().lifetime += 1,
+            3 => other.process = Some(ProcessKey::new(21, 1)),
+            4 => other.peer_source = Some(PeerSource::ConnectedSocket),
+            5 => t.receive(&other),
+            6 => other.at = MonoTime::from_nanos(ASK + 2),
+            7 => {
+                let mut contested = receipt(second);
+                contested.peer_source = Some(PeerSource::ConnectedSocket);
+                t.receive(&contested);
+            }
+            8 => {
+                let mut unsolicited = response();
+                unsolicited[1] = 9;
+                feed(&mut t, message(&unsolicited, true, REPLY + 1));
+            }
+            _ => {}
+        }
+        t.receive(&other);
+        t.receive(&receipt(second));
+        let rows = finish(&mut t, READY + 1);
+        assert_eq!(rows.len(), 4);
+        assert!(
+            rows.iter().all(|r| r.ambiguous == (case != 0)),
+            "case {case}"
+        );
+        for row in rows {
+            assert_eq!(
+                row.requester,
+                (case == 0).then_some(first.requester).flatten()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_fresh_id_retry_can_share_a_proven_actor_but_never_a_reply_or_reused_id() {
+    for case in 0..4 {
+        let mut t = tracker();
+        let first = send();
+        let mut second = DnsSend {
+            at: MonoTime::from_nanos(ASK + 10),
+            ..first
+        };
+        let mut retry = QUERY.to_vec();
+        retry[1] = 2;
+        match case {
+            1 => retry[1] = 1,
+            2 => retry[13] = b'x',
+            3 => second.requester = Some(ProcessKey::new(21, 1)),
+            _ => {}
+        }
+        t.send(first);
+        t.send(second);
+        feed(&mut t, message(QUERY, false, ASK));
+        feed(&mut t, message(&retry, false, ASK + 11));
+        feed(
+            &mut t,
+            message(&answer(&retry, &[192, 0, 2, 1], 8), true, REPLY),
+        );
+        let rows = finish(&mut t, READY + 11);
+        assert_eq!(rows.len(), if case == 1 { 2 } else { 3 });
+        assert!(rows.iter().all(|r| r.answer.is_none() || r.txid == 2));
+        assert!(rows.iter().all(|r| r.ambiguous == (case != 0)));
+        if case == 0 {
+            assert!(rows.iter().all(|r| r.requester == first.requester));
+        } else {
+            assert!(rows.iter().all(|r| r.requester.is_none()));
+        }
+    }
+}
+
+#[test]
 fn send_return_after_packet_needs_a_drained_window_and_an_independent_receive() {
     let addr = link(packet::IPV4);
     let loop_packet = |data: &[u8], at| {
@@ -1005,8 +1298,8 @@ fn send_return_after_packet_needs_a_drained_window_and_an_independent_receive() 
     ] {
         let s = DnsSend {
             at: MonoTime::from_nanos(ASK + 1),
-            local: q.observation.local,
-            remote: q.observation.remote,
+            local: q.as_ref().unwrap().observation.local,
+            remote: q.as_ref().unwrap().observation.remote,
             ..send()
         };
         for before in [true, false] {
@@ -1253,6 +1546,25 @@ fn a_late_competing_send_can_only_disprove_an_earlier_candidate() {
 }
 
 #[test]
+fn a_refused_question_can_hide_the_same_id_but_not_on_another_port() {
+    for same in [false, true] {
+        let mut t = tracker();
+        let mut hidden = message(&QUERY[..12], false, ASK - 1);
+        if !same {
+            hidden.as_mut().unwrap().observation.local.set_port(2345);
+        }
+        t.send(send());
+        feed(&mut t, hidden);
+        feed(&mut t, message(QUERY, false, ASK));
+        feed(&mut t, message(&response(), true, REPLY));
+        let rows = finish(&mut t, READY);
+        assert_eq!(rows.len(), if same { 1 } else { 2 });
+        assert_eq!(rows[0].ambiguous, same);
+        assert_eq!(rows[0].requester.is_none(), same);
+    }
+}
+
+#[test]
 fn a_late_reply_cannot_transfer_to_a_retry_after_the_first_question_was_drained() {
     let mut t = tracker();
     feed(&mut t, message(QUERY, false, ASK));
@@ -1357,7 +1669,7 @@ fn ordinary_backlog_and_drops_do_not_invalidate_dns_evidence() {
     stats.observe_dns_send(send());
     let mut last_empty = ASK;
     let mut pending = Vec::new();
-    let mut plain = message(QUERY, false, ASK).observation;
+    let mut plain = message(QUERY, false, ASK).unwrap().observation;
     plain.remote.set_port(1234);
     plain.query = None;
     for tick in 0..=60 {
@@ -1379,10 +1691,10 @@ fn ordinary_backlog_and_drops_do_not_invalidate_dns_evidence() {
                         .map(Some)
                         .ok_or(io::ErrorKind::WouldBlock.into());
                 }
-                Ok(Some(Packet {
+                Ok(Some(Ok(packet::Parsed {
                     observation: plain.clone(),
                     dns: None,
-                }))
+                })))
             },
             |_| panic!("busy queue must not wait for more packets"),
         )
@@ -1415,6 +1727,131 @@ fn ordinary_backlog_and_drops_do_not_invalidate_dns_evidence() {
 }
 
 #[test]
+fn filters_reject_zero_ports_and_zero_ipv6_checksum() {
+    let mut reply = loopback_to(&response(), 1);
+    reply[20..24].copy_from_slice(&[0, 53, 0x12, 0x34]);
+    for ((frame, addr), ip) in [
+        ((loopback(QUERY), link(packet::IPV4)), 20),
+        ((reply, link(packet::IPV4)), 20),
+        (v6_frame(QUERY, false), 40),
+        (v6_frame(&response(), true), 40),
+    ] {
+        assert_eq!(filtered(&frame, &addr, filter::Queue::Dns), frame.len());
+        for offset in [ip, ip + 2, ip + 6] {
+            if ip == 20 && offset == ip + 6 {
+                continue;
+            }
+            let mut bad = frame.clone();
+            bad[offset..offset + 2].fill(0);
+            for scope in [Scope::Off, Scope::Questions, Scope::Answers] {
+                assert_eq!(snapshot_with(&bad, &addr, scope), 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn bad_ipv4_checksum_invalidates_only_the_matching_dns_tuple() {
+    for reply in [false, true] {
+        let stats = Datagrams::with_dns_answers();
+        stats.activate_dns(NETNS);
+        stats.observe_dns_send(send());
+        let epoch = stats.dns_epoch();
+        let addr = link(packet::IPV4);
+        let query = loopback_to(QUERY, 53);
+        let mut bad = if reply {
+            let mut frame = loopback_to(&response(), 53);
+            frame.swap(15, 19);
+            frame[20..24].copy_from_slice(&[0, 53, 0x12, 0x34]);
+            frame
+        } else {
+            query.clone()
+        };
+        bad[10] ^= 1;
+        assert_eq!(filtered(&bad, &addr, filter::Queue::Dns), bad.len());
+        let capture = |frame: &[u8]| {
+            packet::parse(
+                frame,
+                &addr,
+                &locals(),
+                Scope::Answers,
+                MonoTime::from_nanos(ASK),
+            )
+        };
+        let mut frames = [
+            capture(&query),
+            Some(message(QUERY, false, ASK)),
+            capture(&bad),
+            Some(message(&response(), true, REPLY)),
+        ]
+        .into_iter();
+        let mut pending = Vec::new();
+        let batch = read_batch(
+            &mut pending,
+            Scope::Answers,
+            false,
+            |dns| {
+                if dns && let Some(frame) = frames.next() {
+                    return Ok(frame);
+                }
+                Err(io::ErrorKind::WouldBlock.into())
+            },
+            |_| panic!("no wake"),
+        )
+        .unwrap();
+        let mut last = ASK;
+        assert!(!batch.dns_gap(&mut last, ASK, REPLY));
+        stats.publish(pending.drain(..), 0, Scope::Answers, REPLY);
+        assert_eq!(stats.invalid.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.dns_epoch(), epoch);
+        let rows = finish(&mut stats.state().dns, READY);
+        let (loopback, rows) = rows.split_at(usize::from(reply));
+        if reply {
+            assert!(loopback[0].remote.ip().is_loopback());
+            assert!(!loopback[0].ambiguous && loopback[0].answer.is_none());
+        }
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|r| r.remote == send().remote && r.requester == send().requester)
+        );
+        assert!(rows[1].answer.is_some());
+    }
+}
+
+#[test]
+fn invalid_frames_break_only_their_own_dns_queue() {
+    for bad_dns in [true, false] {
+        let mut rejected = false;
+        let mut pending = Vec::new();
+        let mut last = ASK;
+        let batch = read_batch(
+            &mut pending,
+            Scope::Answers,
+            false,
+            |dns| {
+                if dns == bad_dns && !rejected {
+                    rejected = true;
+                    Ok(packet::parse(
+                        &loopback(QUERY)[..23],
+                        &link(packet::IPV4),
+                        &locals(),
+                        Scope::Answers,
+                        MonoTime::from_nanos(ASK),
+                    ))
+                } else {
+                    Err(io::ErrorKind::WouldBlock.into())
+                }
+            },
+            |_| panic!("no wake"),
+        )
+        .unwrap();
+        assert!(batch.empty && batch.dns_empty);
+        assert_eq!(batch.dns_gap(&mut last, ASK, ASK + 1), bad_dns);
+    }
+}
+
+#[test]
 fn stale_or_backlogged_dns_fails_closed_and_both_stats_reads_are_counted() {
     let mut pending = Vec::new();
     let batch = read_batch(
@@ -1433,6 +1870,7 @@ fn stale_or_backlogged_dns_fails_closed_and_both_stats_reads_are_counted() {
         empty: true,
         dns_empty: true,
         dns_seen: true,
+        dns_unreadable: false,
     };
     assert!(drained.dns_gap(&mut last, READY, READY + 1));
     assert_eq!(last, READY);

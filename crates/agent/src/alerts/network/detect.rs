@@ -13,7 +13,7 @@
 //! by key alone, as elsewhere.
 //!
 //! The direct rule for listed peers already reports a linked event, so its
-//! fact is then observed without the indicator: one connection, one alert.
+//! fact uses a current indicator only for corroboration, not a second listed alert.
 //!
 //! # Approved and ordinary lists
 //!
@@ -60,6 +60,8 @@ pub(in crate::alerts) struct Detection {
     source: Source,
     /// `None` while detection is off or paused.
     generation: Option<u64>,
+    upstream_losses: u64,
+    last_poll: Option<WallTime>,
     held: VecDeque<NetworkRecord>,
     recent: Recent,
 }
@@ -330,6 +332,8 @@ impl Detection {
             detector: NetworkDetector::new(boot),
             source: None,
             generation: None,
+            upstream_losses: 0,
+            last_poll: None,
             held: VecDeque::new(),
             recent: Recent::default(),
         }
@@ -348,6 +352,10 @@ impl Detection {
             self.source = source;
         }
         if replaced || generation != self.generation {
+            if self.generation != generation {
+                self.upstream_losses = 0;
+                self.last_poll = None;
+            }
             self.generation = generation;
             self.detector.clear();
             self.held.clear();
@@ -411,6 +419,17 @@ impl Detection {
         }
     }
 
+    pub(in crate::alerts) fn poll_losses(&mut self, now: WallTime) {
+        if let (Some(generation), Some(net)) = (self.generation, self.link.net.get()) {
+            let losses = net.upstream_loss_count();
+            if losses > self.upstream_losses {
+                self.link.learning.loss(generation, self.last_poll, now);
+            }
+            self.last_poll = Some(now);
+            self.upstream_losses = losses;
+        }
+    }
+
     /// Observes what waits, bounded by [`TURN_MAX`] and the room left for
     /// writes. Returns when to call again; with `last`, only if work is left.
     pub(in crate::alerts) fn turn(
@@ -425,6 +444,10 @@ impl Detection {
             let wanted = self.link.policy().scope.detection;
             return (wanted && !last).then_some(HEALTH_INTERVAL);
         };
+        let last_poll = self.last_poll;
+        if self.link.learning.enabled.load(Ordering::Acquire) {
+            self.poll_losses(health_clock().1);
+        }
         let wait = (!last).then_some(POLL);
         let limit = if last { WRITES_MAX / 2 } else { WRITES_MAX / 4 };
         for _ in 0..TURN_MAX {
@@ -450,6 +473,9 @@ impl Detection {
                 Live::Dns(ticket) => ticket.take().map(|d| self.dns(&d, path, stamper)),
             };
             if taken.is_none() {
+                self.link
+                    .learning
+                    .loss(generation, last_poll, health_clock().1);
                 self.link.missed(1);
             }
         }
@@ -460,6 +486,18 @@ impl Detection {
     /// Counts what shutdown leaves behind.
     pub(in crate::alerts) fn abandon(&mut self) {
         let queued = self.live.try_iter().take(LIVE_MAX).count();
+        if let Some(generation) = self.generation {
+            if queued > 0 {
+                self.link
+                    .learning
+                    .loss(generation, self.last_poll, health_clock().1);
+            }
+            for record in &self.held {
+                if let Some(op) = syte_store::NetworkObservation::from_live(record) {
+                    self.link.learning.offer((generation, op), true);
+                }
+            }
+        }
         self.link.missed(queued + self.held.len());
         self.held.clear();
     }
@@ -496,27 +534,53 @@ impl Detection {
         self.held.remove(ready)
     }
 
-    fn fact(&mut self, record: &NetworkRecord, path: &mut AlertPath, stamper: &mut EventStamper) {
+    pub(in crate::alerts) fn fact(
+        &mut self,
+        record: &NetworkRecord,
+        path: &mut AlertPath,
+        stamper: &mut EventStamper,
+    ) {
         let fact = &record.fact;
         let trigger = record.event.or_else(|| self.recent.start(record));
         let reported = self.recent.direct(record, trigger);
         let now = self.link.utc();
         // Never the remote itself: a receive need not prove its sender.
         let peer = fact.peer_evidence().filter(|_| {
-            reported.is_none()
-                && matches!(
-                    fact.phase,
-                    NetPhase::Attempt | NetPhase::Accept | NetPhase::UdpSend | NetPhase::UdpReceive
-                )
+            matches!(
+                fact.phase,
+                NetPhase::Attempt
+                    | NetPhase::Accept
+                    | NetPhase::UdpSend
+                    | NetPhase::UdpReceive
+                    | NetPhase::Transfer
+            )
         });
         let listed = peer.and_then(|peer| {
             let set = current(&mut self.source, &self.link, now)?;
             let hit = hit(&self.link, set.lookup_peer(peer, now))?;
             Some(active(&hit, IndicatorValue::Ip(hit.indicator)))
         });
-        let findings = self
-            .detector
-            .observe_with(fact, now.unwrap_or(fact.wall), listed);
+        let (sample, prior) = self
+            .link
+            .learning
+            .prepare(&self.link, self.generation, record, now);
+        let before = self.detector.losses();
+        let findings = self.detector.observe_linked(
+            fact,
+            now.unwrap_or(fact.wall),
+            listed,
+            prior,
+            reported.is_some(),
+        );
+        // Reject duplicate, stale and conflicting actor observations just as
+        // the detector did. Indicator matches still reach the alert path.
+        let after = self.detector.losses();
+        if let Some(sample) = sample {
+            let rejected = before.stale != after.stale
+                || before.invalid != after.invalid
+                || before.accounting != after.accounting;
+            self.link.learning.offer(sample, rejected);
+        }
         self.raise(
             findings,
             record.executable,

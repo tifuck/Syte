@@ -81,7 +81,8 @@
 //! Only with `agent.network_monitor`, the agent starts the network worker
 //! and its feed (`network` module) before the sensors, and the process
 //! sensor attaches its optional socket hooks. `agent.udp_monitor`,
-//! `agent.dns_queries` and `agent.network_accounting` widen it. With
+//! `agent.dns_queries` and `agent.network_accounting` widen it. Host packet
+//! headers and raw socket events require `agent.network_packets`. With
 //! detection, `agent.network_auth` separately opts into structured local
 //! authentication outcomes for the reporting process. Without the
 //! first opt-in there is no thread, channel, hook or counter for it, and the
@@ -158,8 +159,10 @@ pub(crate) mod datagrams;
 mod file;
 pub(crate) mod homes;
 mod network_auth;
+mod packets;
 #[cfg(feature = "preexec-lab")]
 mod preexec;
+mod raw_network;
 
 /// Clean stop, or a successful check or `--version`.
 pub const EXIT_OK: u8 = 0;
@@ -905,6 +908,22 @@ fn run_pipeline(
     let scans_inbox = Arc::clone(&scans);
     let (mut consumer, local) =
         tapped_consumer(path, &hub, lineage, reloader.state, scans_inbox, tap);
+    if real && agent.network_packets {
+        if monitor_host
+            && let Some(network) = feed.as_ref().map(Feed::network)
+            && network.packets_enabled()
+            && same_namespace(
+                &probe::read_ns_file(Path::new("/proc/self/ns/net")),
+                &probe::read_ns_file(Path::new("/proc/1/ns/net")),
+            )
+        {
+            sensors.push(packets::sensor(network.clone()));
+            sensors.push(raw_network::sensor(network.clone()));
+            consumer = raw_network::guard(network, consumer);
+        } else {
+            log::error!("packet monitoring unavailable: requires host root and network worker");
+        }
+    }
     if real && let Some(auth) = &reloader.auth {
         if monitor_host
             && detector

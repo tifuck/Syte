@@ -115,7 +115,14 @@ fn udp_without_drops(counters: &[Counter]) -> Finding {
         "network.udp.other_discarded",
         "network.udp.stats_failed",
     ];
-    let live = ("live", "capture_active");
+    let mut topology = counters
+        .iter()
+        .filter(|c| c.name.as_str() == "network.udp.partial");
+    let live = match (topology.next().map(|c| c.value), topology.next()) {
+        (Some(1), None) => ("degraded", "partial_topology"),
+        (None | Some(0), None) => ("live", "capture_active"),
+        _ => UNKNOWN,
+    };
     if !counters.iter().any(|c| DETAILS.contains(&c.name.as_str())) {
         return live;
     }

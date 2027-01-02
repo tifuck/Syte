@@ -460,6 +460,12 @@ fn active_udp_needs_consistent_drop_evidence_when_details_are_reported() {
     }
     check(&mut status, "unknown");
     set(&mut status, "network.udp.stats_failed", 0);
+    set(&mut status, "network.udp.partial", 1);
+    check(&mut status, "degraded");
+    for name in ["udp_monitor", "dns_queries"] {
+        assert_eq!(row(&status, name).reason.as_str(), "partial_topology");
+    }
+    set(&mut status, "network.udp.partial", 0);
     check(&mut status, "live");
     for name in components {
         set(&mut status, name, 1);

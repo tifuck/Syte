@@ -21,6 +21,7 @@ Schema: [SCHEMA.md](SCHEMA.md). Coverage: [status](../../docs/status/README.md).
 - `src/incidents.rs`: the incident API.
 - `src/first_seen.rs`: first-seen executable paths (P3.6.1).
 - `src/network.rs`: bounded opt-in socket history, separate from alerts.
+- `src/baselines.rs`: opt-in caller-image network aggregates.
 - `src/retention.rs`: alert admission and pruning by age and size.
 - `src/sql.rs`: column forms of common-crate values.
 - `src/error.rs`: `Error`.
@@ -391,6 +392,46 @@ all live pages after the batch and leaves 2 MiB for alerts plus
 headroom, pruning clears socket history. On an alert capacity refusal,
 reclaiming history permits one immediate retry in the same queue position.
 Network operations never remove alerts or advance their change counter.
+
+## Network baselines
+
+`agent.network_baselines` also requires detection and a positive history
+period. It does not turn on UDP, DNS, accounting or packet collection.
+`NetworkObservation::from_live` projects a verified caller image (`FileId`,
+not a path or a content hash), socket namespace, known peer and service
+from an eligible live operation. A file replacement may have another ID;
+reusing a file ID can reuse its profile. The history journal is never
+replayed. The profile holds no process IDs, names or payloads.
+
+The consumer compares against a committed snapshot **before** submitting
+the observation to a separate bounded batch. Repeated observations of
+the same image, lane and UTC minute coalesce in memory. The existing store
+worker swaps out up to 256 such aggregates every 200 ms when idle, with
+one final batch if time allows.
+It uses the reserved `process_dest` kind of [`first_seen`](SCHEMA.md#first_seen),
+not a new schema or an executable-path learning signal. With `None` instead
+of the effective scope it clears those rows, also on disabled startup.
+A pause, scope reduction or lost verification invalidates the snapshot;
+failed erasure stays visible and is retried. SQLite secure-delete limits
+apply. Older builds do not manage these rows: opt out and check erasure
+on a supporting build before downgrading.
+
+Each UTC minute tracks observed frequency, first and last time, canonical
+peer IPs, service ports (outbound remote, inbound local) and optional sums
+of successful operation bytes. Compare like protocol, direction, namespace
+and UDP provenance. UDP requires a message-named peer in either direction.
+Loopback peers are excluded. Only complete previous minutes count toward
+maturity and measured peaks; missing is not zero. Loss marks affected
+minutes partial, including previously flushed chunks. If shutdown cannot
+seal the last live minutes, recovery treats them as partial. A row expires at
+`store.network_history_ms` from its **first** observation, even in a cached
+snapshot. Future rows are rejected. Keep at most 64 active lane-minute rows
+per image (not 64 elapsed minutes), 512 per host. Rotate oldest rows of the
+largest contributor first. Normal image rotation is not a collection loss;
+rotation or truncation prevents inferring novelty from missing peers or ports.
+Alert headroom and priority apply as for history. Profile losses and store
+failures are reported under `network_baselines`, not as missing history
+records. These comparisons are local context, not independent live evidence.
 
 ## Retention
 

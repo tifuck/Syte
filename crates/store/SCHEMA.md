@@ -300,13 +300,13 @@ too.
 
 ## `first_seen`
 
-Tuples seen on this host (DETECTION.md, first-seen tracking). API in
-`src/first_seen.rs` for `exe_path` (P3.6.1); each other kind gets its
-encoding with its API.
+Tuples seen on this host (DETECTION.md, first-seen tracking). APIs in
+`src/first_seen.rs` for `exe_path` (P3.6.1) and `src/baselines.rs` for
+`process_dest` (opt-in network baselines).
 
 - `kind` TEXT: `exe_path` (executable path; a hash will be a kind of its
-  own); reserved: `parent_child`, `process_dest` (process to remote IP or
-  domain), `ssh_login` (user and source IP) and `sudo` (user).
+  own), `process_dest` (caller image to observed peers); reserved:
+  `parent_child`, `ssh_login` (user and source IP) and `sudo` (user).
 - `subject` BLOB: first element of the tuple (bytes). For `exe_path` the
   absolute path, 1 to 4095 bytes, no NUL, never truncated.
 - `object` BLOB: second element (bytes); empty for one-element kinds.
@@ -321,6 +321,20 @@ encoding with its API.
 Queries: a repeat, the count and bytes of a kind, and the load in `subject`
 order all search the primary key (tested with `EXPLAIN QUERY PLAN`). At
 most 16384 `exe_path` rows with 1 MiB of paths together.
+
+`process_dest` uses separate, bounded canonical JSON byte tuples. The
+subject (at most 192 bytes) is `[file_id, lane, UTC_minute]`, where the
+lane is `[socket_netns, is_udp, direction, peer_source]`. One object
+(at most 2048 bytes) per subject: `[peer_IPs, service_ports, sent_bytes,
+received_bytes, partial, rotated, open]`. Five-field rows omit the last
+two flags when both are false, including legacy rows. Partial minutes are
+excluded from maturity and byte peaks. Rotation or truncated peer/service
+sets suppress novelty. Open minutes left unsealed on restart become partial.
+IP and port sets are independent, at most 32 each. Absent measurements
+are `null`. First and last are observation wall
+times in that minute; `count` counts operations, `learned` is 1. Updates
+replace the aggregate, not the image path or any other `kind`. See
+[retention and scope](README.md#network-baselines).
 
 ## `network_history`
 

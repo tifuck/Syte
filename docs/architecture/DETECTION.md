@@ -26,8 +26,8 @@ and scan paths from planned triggers, detectors and responses.
    tree; crossing a threshold triggers deeper inspection (deep scan, later
    memory scan and packet capture) without taxing normal processes.
 6. **Deep anomaly and cross-view checks (Later)**: full per-host baselines,
-   beaconing/DNS-tunneling, ransomware heuristics, rootkit cross-view checks,
-   container escape detections.
+   ransomware heuristics, rootkit cross-view checks, container escape
+   detections. See [network audit](#network-audit) for bounded live patterns.
 
 ## Alert model
 
@@ -257,15 +257,16 @@ expected-alert test.
 `agent.network_detection` requires `agent.network_monitor` and the alert
 path. This is a separate audit detector, not a YAML threshold feature.
 It consumes [live socket and DNS evidence](LINUX-SENSORS.md#socket-monitor),
-never sampled holders, stored history, scans or alerts. No score or action.
+never sampled holders, stored history, scans or alerts. No response action,
+process risk score or geographic weighting.
 Use boot time, process lifetime and socket namespace. Observed exec starts
 a new image window. Exit seals the last one: a delayed operation strictly
 before exit can still use its earlier context. A socket can outlive its
 originator. Check the linked start, not the later outcome, against the
 originator's lifetime. For a caller, check the operation itself. At or after
 exit an independent indicator hit can survive without a caller.
-Tables expire within 30 minutes or earlier on eviction, scope change or
-detector reset. Reloading indicators resets learning.
+Live tables expire within 30 minutes or earlier on eviction, scope change
+or detector reset. Reloading indicators resets live learning.
 A 512-entry live queue holds expiring references, not copies for replay.
 Expect gaps after five seconds of delay or earlier under pressure. Allow
 up to 500 ms from a TCP start for an event to arrive. Keep 128 starts and,
@@ -278,8 +279,9 @@ Track the first 32 distinct non-loopback destination IPs per subject and
 operation (TCP attempt or UDP send). First means in that memory, not ever.
 Periodic activity needs at least six such outbound operations to one endpoint
 with 10–300 second intervals within 5% of the reference gap; omit ports 53,
-123 and 5353. Polling can qualify. Keep up to eight rows per process and
-kind, 64 per page. Check omissions and incomplete groups.
+123 and 5353. Keep UDP peer sources separate. Polling can qualify. Keep up
+to eight rows per process and kind, 64 per page. Check omissions and
+incomplete groups.
 
 **Alerts** use `network:` IDs, normal allowlisting, dedupe and storage.
 The live detector limits listed hits, bind changes and other alert candidates
@@ -289,7 +291,9 @@ separately to 64 per minute each. Severity is low unless noted.
   on a TCP attempt or accept, UDP send, receive with a message-named peer,
   or complete DNS question. No answers or visits. A connected UDP send
   remains labelled. A linked `LNX-C2-0001` match avoids a second listed
-  alert; turning that rule off does not turn this detector off.
+  alert; turning that rule off does not turn this detector off. The detector
+  still checks the approved list for corroboration on linked starts and
+  verified TCP transfers. Transfers never raise a standalone listed alert.
 - `listener-change`, `inbound-change`, `udp-bind-change` (info) and
   `service-change`: a new non-loopback service after at least four prior
   observations of that operation spanning at least a minute. Remember up
@@ -310,8 +314,64 @@ separately to 64 per minute each. Severity is low unless noted.
 - `dns-burst` needs an attributed requester and ten distinct alphanumeric
   leading labels under one parent at one resolver in under a minute. Each
   needs at least 32 characters, four letters, four digits and 12 distinct
-  symbols. Require a multi-label parent outside `.local` and `.arpa`.
-  This does not establish tunneling or a generated domain.
+  symbols. Require a multi-label parent outside `.local`, `.localhost` and
+  `.arpa`. This does not establish tunneling or a generated domain.
+
+**Corroborated patterns.** These are additional review alerts, not verdicts.
+Require the same verified caller lifetime, split on observed exec, and
+socket namespace (for DNS, the attributed requester and resolver). Exclude
+loopback socket peers and require a message-named UDP peer. Neither a sampled
+holder nor a socket originator can supply the caller. A pattern must meet
+both its live threshold and the corroboration test below:
+
+- `beacon`: the periodic threshold above. TCP attempts need not have
+  succeeded. The underlying periodic Activity stays transient.
+- `fan-out`: eight first-seen addresses in under a minute, within the
+  32-address limit above. A new port on a known address does not count.
+- `unexpected-service`: a live outbound `service-change`. When the same
+  operation completes more than one of these three patterns, report the
+  first applicable one in this order. Keep independent observations.
+- `exfiltration` and `download-surge`: the caller's measured sends or
+  receives reach at least 64 MiB within one observation minute, for a single
+  peer endpoint, protocol, connection direction and peer source. No socket
+  counters. Recheck subsequent chunks until a finding is emitted, at most
+  once per direction per bucket. An open can support a send only if it precedes **all** bytes
+  counted; it cannot support a download. No content or delivery is inferred.
+- `dns-tunnel`: the `dns-burst` threshold. `generated-domains`: ten distinct
+  12-character prefixes in under a minute on A/AAAA questions immediately
+  below one alphabetic suffix of at least two letters. Require the same
+  character mix as `dns-burst`, but at least 16 characters in the leading
+  label. Exclude the same local and reverse suffixes. No registrable-domain
+  inference. Both use ephemeral fingerprints in a shared 256-group table;
+  neither the names nor fingerprints enter findings.
+
+**Corroboration and confidence.** A current approved list hit on the
+trigger contributes two points. A cited sensitive open with file identity
+and a cited `memfd` or deleted-image exec with verified image identity
+contribute one each. The event must precede the trigger by less than a
+minute. Normal exec, write, auth and display context do not count. A list
+match used for corroboration expires with the list, even after queuing;
+never reuse a match from a previous operation or a separate rule alert.
+
+An optional trusted summary from **before** the operation can contribute
+one point total: peer or service absent from that image's profile, or a
+measured minute at least eight times its prior positive peak for that byte
+direction. Require four complete prior active UTC minutes in that lane,
+the verified caller image and a known non-loopback peer. The current UTC
+minute does not contribute to maturity, novelty or peaks. No summary or missing measurement means no such comparison.
+A familiar profile never cancels a live finding. Novelty alone cannot
+promote polling, fan-out or service changes. Without a list or cited event,
+only measured bulk movement with an unseen peer **and** the eightfold
+increase qualifies, at medium severity.
+
+One point gives medium severity, two or more high. Confidence is medium
+unless at least two different live sources (list, sensitive open, fileless
+exec) corroborate the pattern, then high. Dedupe by ID, caller, namespace,
+operation and endpoint (omit the final endpoint for fan-out), or resolver
+and query type for DNS. Include the contributing reasons and any list
+identity and generation, not mutable counts, timestamps or byte totals.
+These findings share the other-alert budget above; at most six findings
+per operation. Ordinary `listed-*` severities and Activity remain unchanged.
 
 **Citations.** Match a stamped TCP start by operation, time, endpoints and
 caller. If no trigger event is available, say so and identify the live
@@ -674,7 +734,8 @@ Command and control, exfiltration
 - Raw or packet sockets, promiscuous interfaces [T1040]
 - v1 (P6.6.3): DGA domains, new listening ports, first-time network process,
   Tor indicators. Offline country and ASN estimates are display only.
-- Later (P7.1.3): beaconing and DNS tunneling [T1071.004, T1572]
+- Corroborated periodic and DNS patterns [T1071.004, T1572]: see
+  [network audit](#network-audit).
 
 Impact
 

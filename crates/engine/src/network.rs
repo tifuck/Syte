@@ -5,6 +5,7 @@
 //! accounting separately. No I/O, clocks, name resolution or actions here.
 
 mod activity;
+mod correlation;
 mod evidence;
 #[cfg(test)]
 mod tests;
@@ -22,6 +23,7 @@ use syte_common::{
 };
 
 pub use activity::ActivityLog;
+pub use correlation::{Corroboration, Pattern};
 pub use evidence::{
     ActiveIndicator, Citation, IndicatorValue, ListEvidence, NetworkEvidence, NetworkFinding,
     Signal,
@@ -31,6 +33,22 @@ use windows::{Baseline, Counters, Distinct, Novelty, Period, Table, Volumes};
 const SECOND: u64 = 1_000_000_000;
 const MINUTE: u64 = 60 * SECOND;
 const HISTORY: u64 = 30 * MINUTE;
+
+/// Trusted summary for this verified caller image and peer, **before** the
+/// current observation. Absent measurements are not zero-byte minutes.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PriorProfile {
+    /// Distinct prior minutes for this image in the supplied scope.
+    pub samples: u32,
+    /// Whether this peer was observed.
+    pub peer_seen: bool,
+    /// Whether this service was observed.
+    pub service_seen: bool,
+    /// Previous peak sent bytes per measured minute.
+    pub typical_sent: Option<u64>,
+    /// Previous peak received bytes per measured minute.
+    pub typical_received: Option<u64>,
+}
 
 /// Cumulative losses across clears. None of these count an agent queue drop.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -45,7 +63,7 @@ pub struct NetworkLosses {
     pub saturated: u64,
     /// Discontinuous counters, uncovered directions or unrepresentable sums.
     pub accounting: u64,
-    /// Findings refused by a per-minute output budget.
+    /// Findings refused by a per-operation or per-minute output budget.
     pub refused: u64,
 }
 
@@ -73,6 +91,7 @@ struct Subject {
 }
 
 type Route = (Subject, bool, SocketAddr);
+type VolumeRoute = (Route, Option<Direction>);
 
 /// Direction coverage of one tracked TCP lifetime. A socket can count
 /// retransmissions or unread data: never subtract calls from socket bytes.
@@ -120,7 +139,7 @@ struct SocketTraffic {
     counters: Counters,
     coverage: TcpMeasurements,
     operations: bool,
-    routes: Vec<Route>,
+    routes: Vec<VolumeRoute>,
     ended: bool,
 }
 
@@ -133,10 +152,10 @@ struct State {
     seen: Table<u64, bool, 4096>,
     actors: Table<ProcessKey, Actor, 1024>,
     services: Table<(Subject, NetPhase), Baseline, 1024>,
-    periods: Table<Route, Period, 2048>,
+    periods: Table<(Route, Option<PeerSource>), Period, 2048>,
     failures: Table<Route, Distinct<5>, 1024>,
     counters: Table<SocketKey, SocketTraffic, 2048>,
-    volumes: Table<(Route, ByteSource, Option<PeerSource>), Volumes, 1024>,
+    volumes: Table<(VolumeRoute, ByteSource, Option<PeerSource>), Volumes, 1024>,
     labels: Table<(Subject, SocketAddr, u64), Distinct<10>, 256>,
     budgets: [(u64, usize); 3],
 }
@@ -247,14 +266,18 @@ impl NetworkDetector {
             at: event.ts_mono_ns,
             kind: event.kind(),
             file: None,
+            fileless: None,
             outcome: None,
         };
         match &event.payload {
-            EventPayload::ProcessExec(_) => {
+            EventPayload::ProcessExec(exec) => {
                 citation.file = event
                     .proc
                     .as_ref()
                     .and_then(|p| p.snapshot.as_ref()?.exe_id);
+                citation.fileless = exec
+                    .fileless
+                    .filter(|_| citation.file.is_some_and(|id| id.object() != 0));
             }
             EventPayload::ProcessExit(_) => {}
             EventPayload::FileSensitiveRead(read) => citation.file = read.id,
@@ -352,6 +375,31 @@ impl NetworkDetector {
         wall: WallTime,
         hit: Option<ActiveIndicator<'_>>,
     ) -> Vec<NetworkFinding> {
+        self.observe_profiled(fact, wall, hit, None)
+    }
+
+    /// Observe one live operation. Supply a trusted pre-observation summary
+    /// only for a verified caller image and known peer, never a history row.
+    /// A missing profile cannot prevent a live rule from matching.
+    pub fn observe_profiled(
+        &mut self,
+        fact: &NetworkFact,
+        wall: WallTime,
+        hit: Option<ActiveIndicator<'_>>,
+        prior: Option<PriorProfile>,
+    ) -> Vec<NetworkFinding> {
+        self.observe_linked(fact, wall, hit, prior, false)
+    }
+
+    /// As above, but a linked direct rule may already have reported this peer.
+    pub fn observe_linked(
+        &mut self,
+        fact: &NetworkFact,
+        wall: WallTime,
+        hit: Option<ActiveIndicator<'_>>,
+        prior: Option<PriorProfile>,
+        reported: bool,
+    ) -> Vec<NetworkFinding> {
         if !fact.valid() {
             bump(&mut self.losses.invalid);
             return Vec::new();
@@ -376,22 +424,39 @@ impl NetworkDetector {
             fact.at
         };
         let subject = self.subject(linked.as_nanos(), &mut ev);
+        let prior = prior.filter(|p| {
+            p.samples >= 4
+                && subject.is_some()
+                && ev.actor == NetActor::Caller
+                && fact.peer_evidence().is_some()
+        });
         let mut out = Vec::new();
+        let corroboration_only = reported || fact.phase == NetPhase::Transfer;
         // A peer only associated with a receive is not a sender to look up.
         if let Some(hit) = hit
             && (fact.connection.remote.is_none() || fact.peer_evidence().is_some())
         {
             if let Some(list) = hit.for_peer(fact, wall) {
-                self.push(&mut out, &ev, Signal::ListedPeer(list));
+                let signal = Signal::ListedPeer(list);
+                if corroboration_only {
+                    // Available to correlation only; no standalone alert budget.
+                    out.push(NetworkFinding::new(&self.scope, ev.clone(), signal));
+                } else {
+                    self.push(&mut out, &ev, signal);
+                }
             } else {
                 bump(&mut self.losses.invalid);
             }
         }
-        if let Some(subject) = subject {
-            self.activity(fact, subject, &ev, &mut out);
-        }
+        let pattern = subject.and_then(|subject| self.activity(fact, subject, &ev, &mut out));
         if fact.traffic.is_some() {
-            self.transfers(fact, subject, &ev, &mut out);
+            self.transfers(fact, subject, &ev, prior, &mut out);
+        }
+        if let Some(pattern) = pattern {
+            self.correlate(&mut out, &ev, pattern, prior);
+        }
+        if corroboration_only {
+            out.retain(|f| !matches!(f.signal(), Signal::ListedPeer(_)));
         }
         out
     }
@@ -402,7 +467,7 @@ impl NetworkDetector {
         subject: Subject,
         ev: &NetworkEvidence,
         out: &mut Vec<NetworkFinding>,
-    ) {
+    ) -> Option<Pattern> {
         use NetPhase::*;
         let at = fact.at.as_nanos();
         let connection = &fact.connection;
@@ -422,18 +487,17 @@ impl NetworkDetector {
                     self.push(out, ev, Signal::Failures { start });
                 }
             }
-            return;
+            return None;
         }
         if fact.actor != NetActor::Caller {
-            return;
+            return None;
         }
         let endpoint = match fact.phase {
             Listen | Accept | UdpBind => connection.local.map(canonical),
             // A send to an unknown peer has no destination to compare.
             Attempt | UdpSend => remote,
             _ => None,
-        };
-        let Some(endpoint) = endpoint else { return };
+        }?;
         let local = endpoint.ip().is_loopback() || remote.is_some_and(|p| p.ip().is_loopback());
         let outbound = matches!(fact.phase, Attempt | UdpSend);
         let baseline =
@@ -441,12 +505,22 @@ impl NetworkDetector {
                 .services
                 .slot((subject, fact.phase), now, HISTORY, &mut self.losses);
         let (changed, novelty) = baseline.observe(at, endpoint, outbound, local, &mut self.losses);
+        let mut pattern = if novelty == Novelty::First
+            && (!udp || fact.peer_source == Some(PeerSource::Message))
+        {
+            baseline.fan_out(at)
+        } else {
+            None
+        };
         if let Some((start, count)) = changed {
             let signal = match fact.phase {
                 Listen => Signal::Listener { start, count },
                 Accept => Signal::Inbound { start, count },
                 UdpBind => Signal::Bind { start, count },
-                _ => Signal::Service { start, count },
+                _ => {
+                    pattern.get_or_insert(Pattern::UnexpectedService { start, count });
+                    Signal::Service { start, count }
+                }
             };
             self.push(out, ev, signal);
         }
@@ -464,14 +538,29 @@ impl NetworkDetector {
             }
         }
         if outbound && !local && !matches!(endpoint.port(), 53 | 123 | 5353) {
-            let group =
-                self.state
-                    .periods
-                    .slot((subject, udp, endpoint), now, HISTORY, &mut self.losses);
-            if let Some(signal) = group.add(at) {
+            let group = self.state.periods.slot(
+                ((subject, udp, endpoint), fact.peer_source),
+                now,
+                HISTORY,
+                &mut self.losses,
+            );
+            if let Some(
+                signal @ Signal::Periodic {
+                    start,
+                    interval_ns,
+                    samples,
+                },
+            ) = group.add(at)
+            {
                 self.push(out, ev, signal);
+                pattern = Some(Pattern::Beacon {
+                    start,
+                    interval_ns,
+                    samples,
+                });
             }
         }
+        pattern
     }
 
     fn transfers(
@@ -479,6 +568,7 @@ impl NetworkDetector {
         fact: &NetworkFact,
         subject: Option<Subject>,
         ev: &NetworkEvidence,
+        prior: Option<PriorProfile>,
         out: &mut Vec<NetworkFinding>,
     ) {
         // Volume baselines are per peer. Never pool or guess unknown peers, or
@@ -505,7 +595,7 @@ impl NetworkDetector {
                     base.operations = true;
                     base.coverage.observe(traffic);
                     let Some(scope) = subject else { return };
-                    let route = (scope, false, canonical(peer));
+                    let route = ((scope, false, canonical(peer)), fact.connection.direction);
                     if !base.routes.contains(&route) {
                         // Bound the reverse links needed to invalidate partial
                         // baselines even for a heavily shared socket.
@@ -592,15 +682,35 @@ impl NetworkDetector {
             fact.connection.protocol == Protocol::Udp,
             canonical(peer),
         );
-        let group = self.state.volumes.slot(
-            (route, traffic.source, fact.peer_source),
-            now,
-            HISTORY,
+        let key = (
+            (route, fact.connection.direction),
+            traffic.source,
+            fact.peer_source,
+        );
+        let group = self.state.volumes.slot(key, now, HISTORY, &mut self.losses);
+        let mut measured = group.add(
+            at,
+            bytes,
+            traffic.source,
+            fact.connection.direction,
             &mut self.losses,
         );
-        let signals = group.add(at, bytes, traffic.source, &mut self.losses);
-        for signal in signals.into_iter().flatten() {
-            self.push(out, &evidence, signal);
+        for (signal, _) in &mut measured {
+            if let Some(signal) = signal.take() {
+                self.push(out, &evidence, signal);
+            }
+        }
+        for (index, (_, pattern)) in measured.into_iter().enumerate() {
+            if let Some(pattern) = pattern {
+                let before = out.len();
+                self.correlate(out, &evidence, pattern, prior);
+                if out.len() > before {
+                    self.state
+                        .volumes
+                        .slot(key, now, HISTORY, &mut self.losses)
+                        .movement_reported(index);
+                }
+            }
         }
     }
 
@@ -644,7 +754,7 @@ impl NetworkDetector {
             }
         }
         if let Some(subject) = subject
-            && let Some((label, parent)) = windows::unusual_label(dns, &self.state.hash)
+            && let Some((label, parent, direct)) = windows::unusual_label(dns, &self.state.hash)
         {
             let group = self.state.labels.slot(
                 (subject, dns.remote, parent),
@@ -653,10 +763,33 @@ impl NetworkDetector {
                 &mut self.losses,
             );
             if let Some(start) = group.add(at, label) {
-                self.push(&mut out, &ev, Signal::DnsBurst { start });
+                let pattern = if direct {
+                    Pattern::GeneratedDomains { start }
+                } else {
+                    self.push(&mut out, &ev, Signal::DnsBurst { start });
+                    Pattern::DnsTunnel { start }
+                };
+                self.correlate(&mut out, &ev, pattern, None);
             }
         }
         out
+    }
+
+    fn correlate(
+        &mut self,
+        out: &mut Vec<NetworkFinding>,
+        ev: &NetworkEvidence,
+        pattern: Pattern,
+        prior: Option<PriorProfile>,
+    ) {
+        if let Some(support) = Corroboration::assess(pattern, ev, out, prior) {
+            // Independent findings have first claim on the per-operation cap.
+            if out.len() >= 6 {
+                bump(&mut self.losses.refused);
+                return;
+            }
+            self.push(out, ev, Signal::Correlated { pattern, support });
+        }
     }
 
     // Independent caps: a browser's first destinations cannot starve a

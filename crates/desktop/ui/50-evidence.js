@@ -263,7 +263,10 @@ const networkEvidence = (() => {
       const history = button('Filter history', () => inspect(history, executable ?? key(process)), 'shell-link');
       heading.append(history);
     }
-    card.append(heading, el('p', '', `Sent ${total('sent')} · Received ${total('received')}`));
+    const latest = groups.at(-1)[0];
+    const [sent, received] = rates.at(-1);
+    card.append(heading, el('p', '', `Sent ${total('sent')} · Received ${total('received')}`),
+      el('p', 'muted net-rate', `Sent ${sent.label} · Received ${received.label} · ${elapsed(BigInt(latest.end) - BigInt(latest.start))} interval ending ${elapsed(BigInt(page.at) - BigInt(latest.end))} before snapshot`));
     const list = detail(`Intervals and peers (${rows.length})`, graph, el('small', 'mono', label));
     if (executable) {
       const keys = [...new Set(rows.map(b => key(b.process)))];
@@ -349,6 +352,13 @@ const networkEvidence = (() => {
     return box;
   }
 
+  // Keep the shell's evidence selection for access renewal during Follow.
+  let tab = 'Applications';
+  function open(name) {
+    tab = name;
+    go('network', 'evidence', { keepFilter: true });
+  }
+
   function render(root, ctx, helpers) {
     const { signal } = ctx;
     const panel = el('section', 'shell-page net-evidence');
@@ -387,7 +397,8 @@ const networkEvidence = (() => {
     panel.append(top, controls, report, filters, results, paging);
     root.append(panel);
     let page, started, tick, timer, expiry, onOlder = false, following = false, busy = false, stopped = false;
-    let tab = 'Applications', names = new Map(), ageLimit, scanned = 0, expired = 0;
+    if (ctx.entering) tab = 'Applications';
+    let names = new Map(), ageLimit, scanned = 0, expired = 0;
     let lastKeys = [], unavailable = false;
     let snapshotTick = performance.now() - Math.max(0, Date.now() - ctx.now);
     const age = () => Math.max(Date.now() - ctx.now, performance.now() - snapshotTick);
@@ -634,6 +645,10 @@ const networkEvidence = (() => {
       if (message) results.prepend(el('p', 'muted', message));
       if (!body.length) results.append(el('p', 'net-empty', none));
       if (totals) results.append(totals);
+      if (app && typeof window.networkPacketView === 'function') {
+        const packets = window.networkPacketView(page);
+        if (packets instanceof Node) results.append(packets);
+      }
       if (inside && focused.isConnected) focused.focus({ preventScroll: true });
       else if (inside) tabs.find(t => t.textContent === tab).focus();
       if (tab === 'History' && !page.next_before) results.append(el('small', '', 'No older continuation reported.'));
@@ -751,5 +766,5 @@ const networkEvidence = (() => {
     return load();
   }
 
-  return { render, scope };
+  return { render, scope, open };
 })();

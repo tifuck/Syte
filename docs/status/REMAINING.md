@@ -232,7 +232,10 @@ and schema migration separately. (P2.2.1, P3.5.5)
   dates remain advisory, not trusted expiry. Close provenance gaps: neither
   alert form alone shows outcome, peer, direction, matched prefix, list, source,
   generation and match time together. Require stale or invalid approvals
-  to neither add hits nor suppress independent matches.
+  to neither add hits nor suppress independent matches. Package
+  `syte-network-import` in the portable bundle and exercise the signed
+  offline importer on installed guests, including rollback refusal, expiry,
+  interrupted publication and revocation. No third-party feed is approved.
 
 **Exit.** Reconcile both families and directions against known guest peers,
 including refusal, close, missing transitions, PID/socket reuse, namespace
@@ -252,8 +255,10 @@ After 11a, the **observations lead** owns attribution and retention fields.
   descriptor transfers, concurrent owners, partial hooks and missed closes.
   Verify that unmeasured directions flag affected groups without assigning
   a socket delta to a caller. Check interval and running totals under pressure.
-  Per-peer packet totals are missing. Do not assume complete application
-  totals or route and tunnel coverage. A socket call is not a wire packet.
+  Reconcile transient per-peer packet groups, losses and expiry on actual
+  interfaces. Test point-to-point links, partial topology, address changes
+  and pause/recovery separately from socket hooks. A socket call is not a
+  wire packet.
 - **DNS.** The live positive and ambiguity checks did not exercise a send
   returning after the question was observed. Verify [reply corroboration](../architecture/LINUX-SENSORS.md#dns-evidence)
   and its negative controls live, including missing accounting or a competing
@@ -368,8 +373,10 @@ in Alerts and the CLI. The **engine lead** owns correlation and scoring.
 - **Network audit.** Extend [live detector checks](../architecture/DETECTION.md#network-audit)
   beyond the staged IP, domain, failure, bind and activity cases. Verify
   listener, inbound and outbound service changes, upload and download spikes,
-  DNS bursts and near misses. Check installed notification behavior for
-  polling and novelty, not only `alerts.tail`. Check same-key exec and write-close
+  DNS bursts and near misses. Verify correlated findings and installed
+  notifications against ordinary polling, fan-out, novelty and list hits
+  alone. Test per-image profile expiry, file ID reuse, pressure, restart and
+  erasure after opt-out with refused rules. Check same-key exec and write-close
   citations against unrelated, stale and reordered events. Sensitive reads
   still need a live producer. Verify the separately consented [PAM reader](../architecture/LINUX-SENSORS.md#auth-sensor)
   on stock guests with and without structured audit fields. Require a
@@ -408,8 +415,10 @@ P3.5.12, P6.6.4, P6.6.6)
   where possible. Cover cross-process access, memfd creation, credentials,
   capabilities, renames and cgroup/container context. Filename hints never
   supply `process.exe`, a hash or a first-seen identity.
-- **System and access.** Cover module and BPF loads, kexec, mounts, raw and
-  packet sockets, promiscuous mode, boot integrity and device access. Filter
+- **System and access.** Verify raw/packet socket opens and promiscuity
+  transitions in guests, including missing FEXIT hooks, namespace filtering,
+  opt-out and asynchronous release. Cover module and BPF loads, kexec,
+  mounts, boot integrity and device access. Filter
   sensitive reads at source. Record metadata, not secret contents. Bound
   per-source rates and report missing hooks, portal visibility and losses.
 - **Rules and views.** Extend the [catalog](../architecture/DETECTION.md)
@@ -627,9 +636,9 @@ signature before publication. A tag or draft is not a signed release.
 
 ## 6. After v1
 
-- **Advanced Linux detection.** Gate packet metadata, beaconing and DNS
-  tunneling on attributed flows and DNS. Keep flagged-flow capture opt-in,
-  capped and local. Gate full host baselines and ransomware heuristics on
+- **Advanced Linux detection.** Validate beaconing and DNS tunneling
+  alerts against benign polling and resolver traffic. Add opt-in, capped
+  local capture for flagged flows. Gate full host baselines and ransomware heuristics on
   validated file coverage, learning, benign bulk controls and measured false
   positives. (P7.1.1, P7.1.2, P7.1.3, P7.2.1, P7.2.2)
 - **Host protection.** Use kernel and container context for cross-view and

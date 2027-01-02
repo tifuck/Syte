@@ -5,11 +5,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use syte_common::{
-    BootId, ByteSource, Connection, DnsEvidence, EventKey, EventKind, FileId, MonoTime, NetActor,
-    NetPhase, NetworkFact, Outcome, PeerSource, ProcessKey, Severity, SocketKey, WallTime,
+    BootId, ByteSource, Confidence, Connection, DnsEvidence, EventKey, EventKind, FileId, Fileless,
+    MonoTime, NetActor, NetPhase, NetworkFact, Outcome, PeerSource, ProcessKey, Severity,
+    SocketKey, WallTime,
 };
 
-use super::MINUTE;
+use super::{Corroboration, MINUTE, Pattern};
 use crate::ioc::limits::ID_MAX_BYTES;
 use crate::rules::{Cidr, Source};
 
@@ -93,7 +94,11 @@ impl ActiveIndicator<'_> {
         };
         if !matches!(
             fact.phase,
-            NetPhase::Attempt | NetPhase::Accept | NetPhase::UdpSend | NetPhase::UdpReceive
+            NetPhase::Attempt
+                | NetPhase::Accept
+                | NetPhase::UdpSend
+                | NetPhase::UdpReceive
+                | NetPhase::Transfer
         ) {
             return None;
         }
@@ -131,6 +136,8 @@ pub struct Citation {
     pub kind: EventKind,
     /// Verified file or image id when present.
     pub file: Option<FileId>,
+    /// Observed fileless mechanism on an identified image only.
+    pub fileless: Option<Fileless>,
     /// Observed authentication result only.
     pub outcome: Option<Outcome>,
 }
@@ -212,6 +219,13 @@ impl NetworkEvidence {
 /// Audit observations, never diagnoses. Times and intervals use boot nanoseconds.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Signal {
+    /// A live pattern with additional evidence; never a verdict.
+    Correlated {
+        /// Measured timing, breadth or volume.
+        pattern: Pattern,
+        /// Independent reasons for review.
+        support: Corroboration,
+    },
     /// Peer address matched at lookup, not evidence of a successful connection.
     ListedPeer(ListEvidence),
     /// A question matched, not evidence of a visit.
@@ -317,6 +331,15 @@ impl NetworkFinding {
     /// Stable, non-pack identifier.
     pub fn rule_id(&self) -> &'static str {
         match self.signal {
+            Signal::Correlated { pattern, .. } => match pattern {
+                Pattern::Beacon { .. } => "network:beacon",
+                Pattern::FanOut { .. } => "network:fan-out",
+                Pattern::Movement { upload: true, .. } => "network:exfiltration",
+                Pattern::Movement { upload: false, .. } => "network:download-surge",
+                Pattern::UnexpectedService { .. } => "network:unexpected-service",
+                Pattern::DnsTunnel { .. } => "network:dns-tunnel",
+                Pattern::GeneratedDomains { .. } => "network:generated-domains",
+            },
             Signal::ListedPeer(_) => "network:listed-peer",
             Signal::ListedDomain(_) => "network:listed-domain",
             Signal::FirstPeer => "network:first-peer",
@@ -345,11 +368,21 @@ impl NetworkFinding {
 
     /// Novelty or regular timing alone must not raise an alert.
     pub fn severity(&self) -> Severity {
-        match self.signal {
+        match &self.signal {
+            Signal::Correlated { support, .. } => support.severity(),
             Signal::ListedPeer(_) | Signal::ListedDomain(_) => Severity::Medium,
             Signal::Bind { .. } => Severity::Info,
             _ if self.transient() => Severity::Info,
             _ => Severity::Low,
+        }
+    }
+
+    /// Confidence in the correlation, not a verdict about the peer.
+    pub fn confidence(&self) -> Confidence {
+        match &self.signal {
+            Signal::Correlated { support, .. } => support.confidence(),
+            Signal::ListedPeer(_) | Signal::ListedDomain(_) => Confidence::Medium,
+            _ => Confidence::Low,
         }
     }
 
@@ -368,9 +401,15 @@ impl NetworkFinding {
                 .upgrade()
                 .is_some_and(|clock| clock.load(Ordering::Acquire) < self.expires().as_nanos())
             && match &self.signal {
-                Signal::ListedPeer(hit) | Signal::ListedDomain(hit) => {
-                    hit.matched <= wall && wall < hit.expires
-                }
+                Signal::ListedPeer(hit)
+                | Signal::ListedDomain(hit)
+                | Signal::Correlated {
+                    support:
+                        Corroboration {
+                            listed: Some(hit), ..
+                        },
+                    ..
+                } => hit.matched <= wall && wall < hit.expires,
                 _ => true,
             }
     }

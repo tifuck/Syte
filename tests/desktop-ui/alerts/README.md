@@ -105,6 +105,25 @@ Repeat with `alerts.html?case=indicator-mismatch`. The cited peer differs
 from the alert. Detail must say **IP indicator match** without labeling an
 attempted destination or a connection attempt.
 
+## Network findings
+
+Run `await window.checkActivity()` from a fresh Overview in each case. The
+checks use the Alerts supplement alone. Neither listing nor opening an
+alert should read Network. **Open Network** requests one synthetic, empty
+page and opens History for socket findings or DNS for questions. Neither
+view implies that the triggering record is still available.
+
+- `alerts.html?case=network-findings`: a listed DNS question with unknown
+  requester, listed UDP send using a connected socket, unusual sent bytes
+  with two cited events returned in reverse order, unattributed TCP counter
+  changes and a burst of outbound attempts. Verify the peer, not the matched
+  prefix; the resolver is not the listed domain. The file open does not
+  establish theft and a TCP attempt does not establish contact.
+- `alerts.html?case=network-gaps`: truncated resolver, UDP receive, missing
+  execution citation (wrong host), missing connection despite a match key
+  and unusual DNS labels. Check unavailable evidence, original citation IDs,
+  remaining file context and no inferred peer, tunnel or visit.
+
 ## File evidence
 
 From a fresh Overview at `alerts.html?case=activity-files`, run

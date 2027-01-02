@@ -407,7 +407,8 @@ rollback() {
 		elif [ -f "$backup" ] || [ -L "$backup" ]; then
 			if [ "$backup" -ef "$dst" ]; then rm "$backup" || failed=yes
 			else mv -fT "$backup" "$dst" || failed=yes; fi
-		else
+		elif [ "$f" != "$config" ] || absent "$staged"; then
+			# A staged config left by mv -nT means the destination is not ours.
 			case " $added " in *" $f "*) rm -f "$dst" || failed=yes ;; esac
 		fi
 		rm -f "$staged" || failed=yes
@@ -450,6 +451,12 @@ begin() {
 }
 replace() {
 	locations "$1"
+	if [ "$1" = "$config" ]; then
+		added="$1 $added"
+		mv -nT "$staged" "$dst"
+		absent "$staged" || die 'configuration appeared during install'
+		return 0
+	fi
 	if [ "$1" = "$bootpath" ]; then
 		if [ "${2-}" != remove ]; then
 			mv -nT "$staged" "$dst"
@@ -635,7 +642,12 @@ case ${1-} in
 		mode=desktop; files="$core $desktop_files"; shift 3 ;;
 	--cli) shift ;;
 esac
-[ "$#" = 2 ] && [ "$1" = --sha256 ] || die 'usage: ./install.sh [--stage ROOT] [--cli|--desktop --user LOCAL_LOGIN] --sha256 TRUSTED_MANIFEST_DIGEST'
+network_profile=
+if [ "${1-}" = --network-profile ]; then
+	[ "${2-}" = recommended ] || die 'expected --network-profile recommended'
+	network_profile=$2; shift 2
+fi
+[ "$#" = 2 ] && [ "$1" = --sha256 ] || die 'usage: ./install.sh [--stage ROOT] [--cli|--desktop --user LOCAL_LOGIN] [--network-profile recommended] --sha256 TRUSTED_MANIFEST_DIGEST'
 [ "$mode:$old" != cli:desktop ] || die 'upgrade with --desktop or remove the desktop first'
 
 # Read distribution metadata as data, never as shell code.
@@ -887,9 +899,13 @@ release_store_backup() {
 # known headers even in [updates]. After a possible multi-line string opener
 # there, a later header could be string content; do not trust it to authorize
 # settings.
-default_config=010637b020c25053830e4f9e5c2be45ee4632627cd676d4e4115e530af0fee3c
+default_config=7ad50eebe0f98c9729bb7b71ca064804b406fca2fc667ca8d05cea848acfb678
 [ "$(hash "$config")" = "$default_config" ] || die 'unknown default configuration'
-if ! absent "$root/$config"; then
+if [ -n "$network_profile" ]; then
+	[ -z "$old$retrying" ] && absent "$root/$config" || die 'network profile requires a fresh install without /etc/syte/agent.toml; edit existing settings manually'
+	echo 'Recommended network profile: TCP/UDP endpoints, packet metadata, raw socket events, DNS names, accounting and audit detection.'
+	echo 'Up to 24 hours of local socket history and baselines; alerts retained separately. No payload storage or authentication correlation.'
+elif ! absent "$root/$config"; then
 	[ "$(stat -c %s "$root/$config")" -le 65536 ] || die 'configuration too large'
 	if [ "$(hash "$root/$config")" != "$default_config" ]; then
 		rc=0
@@ -929,7 +945,7 @@ if ! absent "$root/$config"; then
 				next
 			}
 			agent && !ambiguous &&
-			    /^[[:blank:]]*(udp_monitor|dns_queries|network_(monitor|accounting|detection|auth)|scan_downloads|watch_user_persistence)[[:blank:]]*=[[:blank:]]*(true|false)[[:blank:]]*(#[[:print:][:blank:]]*)?$/ {
+			    /^[[:blank:]]*(udp_monitor|dns_queries|network_(monitor|accounting|detection|auth|packets|baselines)|scan_downloads|watch_user_persistence)[[:blank:]]*=[[:blank:]]*(true|false)[[:blank:]]*(#[[:print:][:blank:]]*)?$/ {
 				key = $0
 				sub(/^[[:blank:]]*/, "", key)
 				sub(/[[:blank:]=].*$/, "", key)
@@ -951,16 +967,18 @@ if ! absent "$root/$config"; then
 				seen_mode = 1; next
 			}
 			updates && !/^[[:blank:]]*\[/ && /^[[:print:][:blank:]]*$/ {
-				if (/^[^=#]*(mode|udp_monitor|dns_queries|network_(monitor|accounting|detection|auth|history_ms)|scan_downloads|watch_user_persistence)["\047]?[[:blank:]]*=/) { bad = 1; exit }
+				if (/^[^=#]*(mode|udp_monitor|dns_queries|network_(monitor|accounting|detection|auth|packets|baselines|history_ms)|scan_downloads|watch_user_persistence)["\047]?[[:blank:]]*=/) { bad = 1; exit }
 				if (/"""|\047\047\047/) ambiguous = 1
 				next
 			}
 			{ bad = 1; exit }
 			END {
-				needs_monitor = enabled["network_accounting"] || enabled["network_detection"] || history > 0
+				needs_monitor = enabled["network_accounting"] || enabled["network_detection"] || enabled["network_packets"] || history > 0
+				needs_detection = enabled["network_auth"] || enabled["network_baselines"]
 				exit (bad || (enabled["dns_queries"] && !enabled["udp_monitor"]) ||
-				      (enabled["network_auth"] && !enabled["network_detection"]) ||
-			      (needs_monitor && !enabled["network_monitor"]))
+				      (needs_detection && !enabled["network_detection"]) ||
+				      (enabled["network_baselines"] && !history) ||
+				      (needs_monitor && !enabled["network_monitor"]))
 			}' "$root/$config" || rc=$?
 		case $rc in
 			0) ;;
@@ -1042,7 +1060,7 @@ if [ "$mode" = desktop ]; then
 	userns_sandbox
 fi
 managed=$files
-if absent "$root/$config"; then files="$files $config"; fi
+if [ -n "$network_profile" ] || absent "$root/$config"; then files="$files $config"; fi
 add_boot=
 if [ "$was_enabled" = disabled ]; then add_boot=$bootpath; fi
 begin "$files" "$add_boot"
@@ -1073,6 +1091,19 @@ for f in $files; do
 	if [ "$f" = "$enrollment" ]; then
 		install -m 0600 /dev/null "$staged"
 		printf '%s %s %s %s %s\n' "$reader" "$reader_uid" "$primary" "$reader_gid" "$ownership" > "$staged"
+		continue
+	fi
+	if [ "$f" = "$config" ] && [ -n "$network_profile" ]; then
+		# Only the pinned template, never an administrator's file.
+		install -m 0600 /dev/null "$staged"
+		awk '
+			/^#(udp_monitor|dns_queries|network_(monitor|accounting|detection|packets|baselines)) = false$/ {
+				sub(/^#/, ""); sub(/false$/, "true"); keys++
+			}
+			/^#network_history_ms = 0$/ { $0 = "network_history_ms = 86_400_000"; keys++ }
+			{ print }
+			END { if (keys != 8) exit 1 }
+		' "$config" > "$staged" || die 'cannot prepare network profile'
 		continue
 	fi
 	case $f in usr/bin/*|"$remover") perms=0755 ;; "$config") perms=0600 ;; *) perms=0644 ;; esac

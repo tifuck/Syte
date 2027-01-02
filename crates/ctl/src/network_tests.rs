@@ -107,6 +107,43 @@ fn render(body: Value, filter: NetworkFilter) -> String {
     output::network(&page, &filter)
 }
 
+fn with_packets() -> Value {
+    let mut page = body();
+    page["coverage"]["checks"] = json!([{"name":"network_packets", "state":"degraded", "reason":"packet_loss", "required":false}]);
+    page["packets"] = json!({
+        "since":"1", "checked":"3000000000", "partial":false, "kernel_dropped":"1", "rejected":"2", "omitted":"3",
+        "peers":[
+            {"peer":"2001:db8::4", "ifindex":2, "protocol":58, "direction":"inbound", "icmp":[1,3], "count":"9007199254740993"},
+            {"peer":"192.0.2.6", "ifindex":2, "protocol":47, "direction":"outbound", "count":"1"}
+        ]
+    });
+    page
+}
+
+#[test]
+fn packet_metadata_keeps_exact_counts_and_never_matches_processes() {
+    let output = render(with_packets(), NetworkFilter::default());
+    assert!(output.contains("kernel_dropped=1 rejected=2 omitted=3"));
+    assert!(output.contains("ICMPv6 protocol=58 inbound peer=2001:db8::4 ifindex=2 packets=9007199254740993 type=1 code=3"));
+    assert!(output.contains("IP protocol=47 outbound peer=192.0.2.6 ifindex=2 packets=1"));
+    for filter in [
+        NetworkFilter {
+            process: Some((BOOT, KEY)),
+            ..Default::default()
+        },
+        NetworkFilter {
+            protocol: Some(Protocol::Tcp),
+            ..Default::default()
+        },
+        NetworkFilter {
+            direction: Some(Direction::Outbound),
+            ..Default::default()
+        },
+    ] {
+        assert!(!render(with_packets(), filter).contains("peer=2001:db8::4"));
+    }
+}
+
 #[test]
 fn separate_actor_evidence_and_current_windows() {
     let shown = render(body(), NetworkFilter::default());
@@ -429,6 +466,19 @@ fn socket_validates_whole_page_before_text_or_json_and_preserves_legacy_error() 
         exchange(line.clone(), params, false).unwrap(),
         render(body(), NetworkFilter::default())
     );
+    let mut packets = json!({"v":1,"id":"1","type":"network","body":with_packets()});
+    let encoded = exchange(packets.clone(), params, true).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&encoded).unwrap(),
+        with_packets()
+    );
+    packets["body"]["packets"]["peers"][0]["count"] = json!("0");
+    for json in [false, true] {
+        assert_eq!(
+            exchange(packets.clone(), params, json).unwrap_err().code,
+            EXIT_PROTOCOL
+        );
+    }
     let mut totals = json!({"v":1,"id":"1","type":"network","body":with_totals()});
     let encoded = exchange(totals.clone(), params, true).unwrap();
     assert_eq!(

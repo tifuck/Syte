@@ -159,6 +159,10 @@ impl Capture {
         Ok(ready != 0)
     }
 
+    pub(super) fn partial(&self) -> Option<&'static str> {
+        self.locals.iter().find_map(|local| local.excluded)
+    }
+
     pub(super) fn revalidate(&self) -> io::Result<()> {
         if namespace(self.scope)? != self.netns || host::snapshot(&self.fd)? != self.locals {
             return Err(io::Error::other("local UDP addresses changed"));

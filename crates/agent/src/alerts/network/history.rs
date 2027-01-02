@@ -9,9 +9,9 @@ use super::*;
 use crate::network::Retained;
 
 /// Also the minimum time between appends, even under sustained load.
-const POLL: Duration = Duration::from_millis(200);
+pub(super) const POLL: Duration = Duration::from_millis(200);
 /// After a failed removal, and at most this long after an alert write.
-const PRUNE_SOON: Duration = Duration::from_secs(1);
+pub(super) const PRUNE_SOON: Duration = Duration::from_secs(1);
 /// Of the shutdown deadline, left alone by the last batches.
 const FINISH_MARGIN: Duration = Duration::from_millis(250);
 
@@ -25,6 +25,7 @@ fn in_scope(observed: WallTime, now: WallTime, history_ms: u32) -> bool {
 
 pub(in crate::alerts) struct History {
     link: Arc<Link>,
+    baselines: baseline::Writer,
     records: Receiver<Ticket<NetworkRecord>>,
     /// The first weak ticket if a new scope arrived mid-batch.
     next_scope: Option<Ticket<NetworkRecord>>,
@@ -43,12 +44,14 @@ pub(in crate::alerts) struct History {
 impl History {
     pub(super) fn new(
         link: Arc<Link>,
+        baselines: baseline::Writer,
         records: Receiver<Ticket<NetworkRecord>>,
         reads: Receiver<HistoryRead>,
     ) -> Self {
         let now = Instant::now();
         Self {
             link,
+            baselines,
             records,
             next_scope: None,
             reads,
@@ -62,7 +65,8 @@ impl History {
     }
 
     pub(in crate::alerts) fn wake(&self) -> Instant {
-        self.prune_at.min(self.read_at).min(self.write_at)
+        let next = self.prune_at.min(self.read_at).min(self.write_at);
+        self.baselines.wake().map_or(next, |at| at.min(next))
     }
 
     fn failed(&mut self, what: &str, error: &syte_store::Error) {
@@ -86,7 +90,11 @@ impl History {
             self.generation = generation;
             self.prune_at = Instant::now();
         }
-        if self.prune_at > Instant::now() {
+        let due = self.prune_at <= Instant::now();
+        let profiles_ok =
+            self.baselines
+                .maintain(&self.link, store, now, max_bytes, due, (&scope, generation));
+        if !due {
             return true;
         }
         match store.maintain_network(&scope, now, max_bytes) {
@@ -96,8 +104,13 @@ impl History {
                     self.no_space(sacrificed);
                 }
                 self.failing = false;
-                self.prune_at = Instant::now() + PRUNE_INTERVAL;
-                scope.history_ms != 0
+                self.prune_at = Instant::now()
+                    + if profiles_ok {
+                        PRUNE_INTERVAL
+                    } else {
+                        PRUNE_SOON
+                    };
+                scope.history_ms != 0 || !profiles_ok
             }
             Err(e) => {
                 self.link.stats.purge_failed.store(true, Ordering::Relaxed);
@@ -116,6 +129,7 @@ impl History {
     /// Gives every record up for an alert the store has no room for. Returns
     /// whether that freed anything.
     pub(in crate::alerts) fn yield_room(&mut self, store: &mut Store, now: WallTime) -> bool {
+        let freed = self.baselines.yield_room(&self.link, store, now);
         let (scope, _) = self.link.scope();
         let (removed, sacrificed) = match store.maintain_network(&scope, now, 0) {
             Ok(counts) => counts,
@@ -123,14 +137,14 @@ impl History {
                 self.link.stats.purge_failed.store(true, Ordering::Relaxed);
                 self.failed("making room for alerts", &e);
                 self.alert_stored();
-                return false;
+                return freed;
             }
         };
         self.link.stats.purge_failed.store(false, Ordering::Relaxed);
         if sacrificed != 0 {
             self.no_space(sacrificed);
         }
-        removed != 0
+        removed != 0 || freed
     }
 
     /// Reports `lost` records, and the episode once.
@@ -152,6 +166,9 @@ impl History {
         if self.write_at <= Instant::now() {
             self.append(store, clock, max_bytes);
             self.write_at = Instant::now() + POLL;
+        } else if self.baselines.wake().is_some_and(|at| at <= Instant::now()) {
+            self.baselines
+                .flush(&self.link, store, clock().1, max_bytes);
         } else if self.read_at <= Instant::now() {
             if let Ok(read) = self.reads.try_recv() {
                 self.answer(store, read, clock().1);
@@ -180,6 +197,12 @@ impl History {
                 }
             }
         }
+        if time() {
+            self.baselines
+                .flush(&self.link, store, clock().1, max_bytes);
+        }
+        self.baselines
+            .abandon(&self.link, store, clock().1, max_bytes);
         let left = self
             .next_scope
             .take()

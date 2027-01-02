@@ -54,6 +54,7 @@ fn page() -> NetworkPage {
         dns: List::new(),
         context: None,
         activity: None,
+        packets: None,
         coverage: NetworkCoverage {
             enabled: true,
             ..Default::default()
@@ -547,6 +548,88 @@ fn byte_totals_are_additive_scoped_and_unique() {
     assert!(!p.valid());
 }
 
+fn packet_check(state: &str) -> CoverageCheck {
+    CoverageCheck {
+        name: crate::Ident::new("network_packets").unwrap(),
+        state: crate::Ident::new(state).unwrap(),
+        reason: crate::Ident::new("fixed_headers").unwrap(),
+        required: false,
+        last_success_age_s: None,
+    }
+}
+
+fn packets() -> PacketWindow {
+    PacketWindow {
+        since: MonoTime::from_nanos(1),
+        checked: NOW,
+        partial: false,
+        kernel_dropped: 0,
+        rejected: 0,
+        omitted: 0,
+        peers: List::from_items([PacketPeer {
+            peer: "2001:db8::1".parse().unwrap(),
+            ifindex: 7,
+            protocol: 58,
+            icmp: Some([128, 0]),
+            direction: Direction::Outbound,
+            count: 1,
+        }]),
+    }
+}
+
+#[test]
+fn packet_windows_need_current_consent_unique_rows_and_real_counts() {
+    let mut p = page();
+    p.packets = Some(packets());
+    assert!(!p.valid());
+    p.coverage.checks = List::from_items([packet_check("live")]);
+    assert!(p.valid());
+    let row = packets().peers.items()[0];
+    for bad in [
+        PacketPeer { count: 0, ..row },
+        PacketPeer { ifindex: 0, ..row },
+        PacketPeer { protocol: 1, ..row },
+        PacketPeer { icmp: None, ..row },
+        PacketPeer { protocol: 6, ..row },
+        PacketPeer {
+            protocol: 17,
+            icmp: None,
+            ..row
+        },
+        PacketPeer {
+            protocol: 44,
+            icmp: None,
+            ..row
+        },
+        PacketPeer {
+            peer: "ff02::1".parse().unwrap(),
+            ..row
+        },
+        PacketPeer {
+            peer: "::ffff:192.0.2.1".parse().unwrap(),
+            ..row
+        },
+    ] {
+        p.packets.as_mut().unwrap().peers = List::from_items([bad]);
+        assert!(!p.valid(), "{bad:?}");
+    }
+    p.packets.as_mut().unwrap().peers = List::from_items([row, PacketPeer { count: 2, ..row }]);
+    assert!(!p.valid());
+    p.packets = Some(packets());
+    p.packets.as_mut().unwrap().kernel_dropped = 1;
+    assert!(!p.valid());
+    p.coverage.checks = List::from_items([packet_check("degraded")]);
+    assert!(p.valid());
+    p.coverage.paused = true;
+    assert!(!p.valid());
+    p.coverage.paused = false;
+    p.at = MonoTime::from_nanos(packets().expires());
+    assert!(!p.valid());
+    p.at = NOW;
+    p.coverage.checks = List::from_items([packet_check("degraded"), packet_check("off")]);
+    assert!(!p.valid());
+}
+
 #[test]
 fn full_pages_fit_one_line_and_display_matches_expire() {
     let label = NameText::from("\\".repeat(256).as_str());
@@ -573,6 +656,16 @@ fn full_pages_fit_one_line_and_display_matches_expire() {
     p.coverage.dns = true;
     p.coverage.accounting = true;
     p.context = Some(List::from_items(vec![item; NETWORK_PAGE_SIZE]));
+    p.coverage.checks = List::from_items([packet_check("live")]);
+    let row = packets().peers.items()[0];
+    p.packets = Some(PacketWindow {
+        peers: List::from_items((1..=64).map(|ifindex| PacketPeer {
+            ifindex,
+            count: u64::MAX,
+            ..row
+        })),
+        ..packets()
+    });
     p.records = List::from_items((1..=64).rev().map(record));
     p.dns = List::from_items(vec![question(); NETWORK_PAGE_SIZE]);
     let bucket = TrafficBucket {

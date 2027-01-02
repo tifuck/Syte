@@ -18,6 +18,8 @@ use syte_engine::ioc::limits::ID_MAX_BYTES;
 use syte_engine::ioc::network::{self, Approval, NetworkIndicators};
 use syte_engine::network_context::{self, ContextError, ContextPin, NetworkContext, PeerContext};
 
+pub mod import;
+
 const CONTEXT: &str = "network-context.approved";
 const INDICATORS: &str = "network-indicators.approved";
 const APPROVAL_BYTES: usize = 4096;
@@ -41,6 +43,8 @@ pub enum SourceError {
     Clock,
     /// All loaded indicator lists have expired.
     Expired,
+    /// An operator or a signed replacement withdrew the publication.
+    Withdrawn,
     /// Required data missing, unreadable or unsupported filesystem operation.
     Io,
     /// Unsupported mount, unsafe file, directory or link.
@@ -53,6 +57,12 @@ pub enum SourceError {
     Deadline,
     /// Bad operator approval or source identity mismatch.
     Approval,
+    /// No trusted update key verified the detached signature.
+    Signature,
+    /// Replayed edition or regressed publication time.
+    Downgrade,
+    /// The operator did not opt into all requested lists.
+    Scope,
     /// Refused display data.
     Context(ContextError),
     /// Refused audit indicators.
@@ -65,6 +75,7 @@ impl SourceError {
         match self {
             Self::Clock => "clock_unavailable",
             Self::Expired => "source_expired",
+            Self::Withdrawn => "source_withdrawn",
             Self::Indicators(network::LoadError::Time) => "invalid_validity",
             Self::Io => "source_unreadable",
             _ => "source_refused",
@@ -198,6 +209,7 @@ struct Pin<'a> {
     kind: &'a str,
     id: &'a str,
     approval: Approval,
+    size: Option<usize>,
 }
 
 fn positive(text: &str) -> Result<u64, SourceError> {
@@ -205,6 +217,55 @@ fn positive(text: &str) -> Result<u64, SourceError> {
         return Err(SourceError::Approval);
     }
     text.parse().map_err(|_| SourceError::Approval)
+}
+
+fn fields<const N: usize>(line: &str) -> Result<[&str; N], SourceError> {
+    let mut parts = line.split('\t');
+    let mut out = [""; N];
+    for field in &mut out {
+        *field = parts.next().ok_or(SourceError::Approval)?;
+    }
+    parts
+        .next()
+        .is_none()
+        .then_some(out)
+        .ok_or(SourceError::Approval)
+}
+
+fn add_pin<'a>(
+    pins: &mut Vec<Pin<'a>>,
+    [kind, source, terms, id, digest, start, end]: [&'a str; 7],
+    size: Option<usize>,
+) -> Result<(), SourceError> {
+    let bad = SourceError::Approval;
+    match (kind, source, terms) {
+        ("context", "operator-authored", "local-display-only") => {
+            u32::try_from(positive(id)?).map_err(|_| bad)?;
+        }
+        ("ip" | "domain", "in-house", "MIT OR Apache-2.0")
+            if id.starts_with("local-")
+                && id.len() <= ID_MAX_BYTES
+                && !id.ends_with('-')
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') => {}
+        _ => return Err(bad),
+    }
+    if pins.iter().any(|p| p.id == id) {
+        return Err(bad);
+    }
+    let approval = Approval {
+        sha256: digest.parse::<Sha256>().map_err(|_| bad)?,
+        published: WallTime::from_unix_nanos(positive(start)?),
+        expires: WallTime::from_unix_nanos(positive(end)?),
+    };
+    pins.push(Pin {
+        kind,
+        id,
+        approval,
+        size,
+    });
+    Ok(())
 }
 
 fn approvals(bytes: &[u8]) -> Result<Vec<Pin<'_>>, SourceError> {
@@ -219,37 +280,7 @@ fn approvals(bytes: &[u8]) -> Result<Vec<Pin<'_>>, SourceError> {
         if pins.len() == network::MAX_LISTS {
             return Err(SourceError::Limit);
         }
-        let mut parts = row.split('\t');
-        let mut fields = [""; 7];
-        for field in &mut fields {
-            *field = parts.next().ok_or(bad)?;
-        }
-        if parts.next().is_some() {
-            return Err(bad);
-        }
-        let [kind, source, terms, id, digest, start, end] = fields;
-        match (kind, source, terms) {
-            ("context", "operator-authored", "local-display-only") => {
-                u32::try_from(positive(id)?).map_err(|_| bad)?;
-            }
-            ("ip" | "domain", "in-house", "MIT OR Apache-2.0")
-                if id.starts_with("local-")
-                    && id.len() <= ID_MAX_BYTES
-                    && !id.ends_with('-')
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') => {}
-            _ => return Err(bad),
-        }
-        if pins.iter().any(|p| p.id == id) {
-            return Err(bad);
-        }
-        let approval = Approval {
-            sha256: digest.parse::<Sha256>().map_err(|_| bad)?,
-            published: WallTime::from_unix_nanos(positive(start)?),
-            expires: WallTime::from_unix_nanos(positive(end)?),
-        };
-        pins.push(Pin { kind, id, approval });
+        add_pin(&mut pins, fields(row)?, None)?;
     }
     Ok(pins)
 }
@@ -297,6 +328,10 @@ impl<'a> Files<'a> {
     // No mount crossings, including bind mounts, and no read-open of a
     // device or FIFO. Only absence of the approval file disables a source.
     fn pin(&self, name: &str) -> Result<Option<File>, SourceError> {
+        self.pin_path(name, false)
+    }
+
+    fn pin_path(&self, name: &str, directory: bool) -> Result<Option<File>, SourceError> {
         self.budget()?;
         let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mut dir =
@@ -309,7 +344,10 @@ impl<'a> Files<'a> {
             return Err(SourceError::Unsafe);
         }
         let resolve = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV;
-        for part in ["etc", "syte"].into_iter().chain(name.split('/')) {
+        for part in ["etc", "syte"]
+            .into_iter()
+            .chain(name.split_terminator('/'))
+        {
             self.trusted(&dir, true)?;
             dir = match openat2(&dir, part, flags, Mode::empty(), resolve) {
                 Ok(fd) => File::from(fd),
@@ -318,7 +356,7 @@ impl<'a> Files<'a> {
                 Err(_) => return Err(SourceError::Io),
             };
         }
-        self.trusted(&dir, false)?;
+        self.trusted(&dir, directory)?;
         Ok(Some(dir))
     }
 
@@ -367,7 +405,12 @@ impl<'a> Files<'a> {
             return Ok(None);
         };
         let pins = approvals(&manifest)?;
-        let [Pin { kind, id, approval }] = pins.as_slice() else {
+        let [
+            Pin {
+                kind, id, approval, ..
+            },
+        ] = pins.as_slice()
+        else {
             return Err(SourceError::Approval);
         };
         if *kind != "context" {
@@ -397,34 +440,62 @@ impl<'a> Files<'a> {
         let Some(manifest) = self.read(INDICATORS, APPROVAL_BYTES)? else {
             return Ok(None);
         };
+        if manifest.starts_with(b"syte-network-approval-v1\n") {
+            self.index(approvals(&manifest)?, None, now, dns)
+        } else {
+            import::load(self, &manifest, now, dns)
+        }
+    }
+
+    fn index(
+        &mut self,
+        pins: Vec<Pin<'_>>,
+        publication: Option<network::Publication>,
+        now: WallTime,
+        dns: bool,
+    ) -> Result<Option<Approved>, SourceError> {
         let mut remaining = network::MAX_BYTES;
         let mut files = Vec::new();
-        for Pin { kind, id, approval } in approvals(&manifest)? {
+        for pin in pins {
+            let Pin {
+                kind,
+                id,
+                approval,
+                size,
+            } = pin;
             match kind {
                 "domain" if !dns => continue,
                 "ip" | "domain" => {}
                 _ => return Err(SourceError::Approval),
             }
+            let name = if publication.is_some() {
+                format!("network.d/{}.list", approval.sha256)
+            } else {
+                format!("network.d/{id}.list")
+            };
             let bytes = self
-                .read(&format!("network.d/{id}.list"), remaining)?
+                .read(&name, remaining.min(size.unwrap_or(remaining)))?
                 .ok_or(SourceError::Io)?;
             remaining -= bytes.len();
-            let header = format!("#ioc-list 1\n#type: {kind}\n#id: {id}\n");
-            if !bytes.starts_with(header.as_bytes()) {
-                return Err(SourceError::Approval);
+            if size.is_some_and(|expected| expected != bytes.len()) {
+                return Err(SourceError::Changed);
             }
-            files.push((bytes, approval));
+            files.push((bytes, pin));
         }
-        let expiries = files.iter().map(|(_, pin)| pin.expires);
+        let expiries = files.iter().map(|(_, pin)| pin.approval.expires);
         let (Some(first_expiry), Some(last_expiry)) = (expiries.clone().min(), expiries.max())
         else {
             return Ok(None);
         };
         let inputs: Vec<_> = files
             .iter()
-            .map(|(bytes, pin)| (bytes.as_slice(), *pin))
+            .map(|(bytes, pin)| (bytes.as_slice(), pin.approval))
             .collect();
-        let set = NetworkIndicators::load(&inputs, Some(now)).map_err(|error| match error {
+        let set = match publication {
+            Some(import) => NetworkIndicators::load_import(&inputs, Some(now), import),
+            None => NetworkIndicators::load(&inputs, Some(now)),
+        }
+        .map_err(|error| match error {
             network::LoadError::Time
                 if now >= last_expiry && inputs.iter().all(|(_, p)| p.published < p.expires) =>
             {
@@ -432,6 +503,12 @@ impl<'a> Files<'a> {
             }
             _ => SourceError::Indicators(error),
         })?;
+        for (bytes, pin) in &files {
+            let header = format!("#ioc-list 1\n#type: {}\n#id: {}\n", pin.kind, pin.id);
+            if !bytes.starts_with(header.as_bytes()) {
+                return Err(SourceError::Approval);
+            }
+        }
         Ok(Some(Approved {
             set,
             count: files.len(),
@@ -452,6 +529,8 @@ mod tests {
 
     use super::*;
     use crate::test_support::TempDir;
+
+    mod offline;
 
     const ALL: Scope = Scope {
         context: true,

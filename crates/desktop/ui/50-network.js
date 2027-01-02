@@ -82,7 +82,7 @@ const observationScreen = (() => {
       const stale = staleStatus(now) || configError?.title === 'Stale snapshot';
       const limits = el('details', 'shell-details');
       limits.append(el('summary', '', 'List dates and monitoring gaps'));
-      const notes = [el('p', '', 'Syte can compare addresses with lists of known indicators. Loading a list does not turn on a rule.'),
+      const notes = [el('p', 'net-ip', 'Syte can compare addresses with lists of known indicators. Loading a list does not turn on a rule.'),
         el('strong', '', stale ? 'Current destination coverage unknown' : summary), el('small', stale ? 'shell-warning' : '',
         `${stale ? 'Stale status snapshot' : 'Last status snapshot'} · ${new Date(now).toLocaleTimeString()}. Refresh to check for changes.`),
         el('p', '', 'These are sampled socket holders, not connection history. IP matching uses outbound connection attempts, ' +
@@ -185,15 +185,13 @@ const observationScreen = (() => {
     return item;
   }
 
-  function networkControls(ctx, sample, datagrams) {
-    const controls = el('div', 'obs-reports');
+  function recentActivity(ctx, sample, datagrams) {
     const open = button('Recent activity', () => {
       if (ctx.signal.aborted) return;
       show(tcp);
       Desktop.modal('Recent activity', filters, panel);
     }, 'obs-recent');
     open.setAttribute('aria-haspopup', 'dialog');
-    controls.append(destinationCoverage(ctx), open);
     const filters = el('div', 'shell-row obs-activity-filters');
     filters.setAttribute('role', 'group');
     filters.setAttribute('aria-label', 'Activity type');
@@ -288,7 +286,7 @@ const observationScreen = (() => {
       filters.remove();
       panel.remove();
     }, { once: true });
-    return controls;
+    return open;
   }
 
   function coverage(sample, screen, processes, rows, stale) {
@@ -415,7 +413,7 @@ const observationScreen = (() => {
     return cell;
   }
 
-  function browse(page, screen, rows, filters, origin, { disclosure, state, destination }) {
+  function browse(page, screen, rows, filters, origin, { disclosure, state }) {
     const bar = el('div', 'obs-bar');
     const search = el('input');
     search.type = 'search';
@@ -450,18 +448,13 @@ const observationScreen = (() => {
       expand(false);
       (selected || list.querySelector('button')).focus();
     }, 'obs-show shell-link'));
-    bar.append(field, toggle, options);
-    if (destination) {
-      disclosure.querySelector('.obs-notes').prepend(destination);
-      const heading = disclosure.querySelector('summary');
-      if (!state && destination.querySelector('.obs-warning')) {
-        heading.classList.add('obs-warning');
-        heading.querySelector('.obs-full').textContent = 'IP check limits';
-        heading.querySelector('.obs-brief').textContent = 'Limits';
-        heading.setAttribute('aria-label', 'IP check limits and sample details');
-      }
-    }
-    bar.append(status);
+    bar.append(field, toggle, options, status);
+    const mode = button('All holders', () => {
+      filters.apps = !filters.apps;
+      filters.open = false;
+      draw();
+    }, 'obs-mode');
+    if (screen.route === 'network') bar.insertBefore(mode, toggle);
 
     const browser = el('div', 'obs-browser');
     const table = el('div', 'panel obs-table');
@@ -479,9 +472,16 @@ const observationScreen = (() => {
     table.append(columns, list);
     browser.append(table, detail);
     page.replaceChildren(bar, browser);
-    const pages = Desktop.pager(list, origin.signal, { label: screen.title, onTurn: start => select(start) });
+    const pages = Desktop.pager(list, origin.signal, {
+      label: screen.title, onTurn: start => select(visible[start]),
+      render(start, end) {
+        const shown = new Set(visible.slice(start, end));
+        for (const cell of list.children) cell.hidden = !shown.has(cell);
+      }
+    });
     table.append(pages.footer);
-    let hits, selected;
+    let hits, selected, visible;
+    const records = new Map(), parents = new Map();
 
     function back() {
       filters.open = false;
@@ -489,21 +489,41 @@ const observationScreen = (() => {
       selected.focus();
     }
 
-    function select(index, open = false) {
+    function select(cell, open = false) {
       if (selected) {
         selected.tabIndex = -1;
-        selected.setAttribute('aria-pressed', 'false');
+        if (records.has(selected)) selected.setAttribute('aria-pressed', 'false');
       }
-      const row = hits[index];
-      pages.reveal(index);
-      selected = list.children[index];
-      selected.tabIndex = 0;
-      selected.setAttribute('aria-pressed', 'true');
+      pages.reveal(visible.indexOf(cell));
+      selected = cell;
+      cell.tabIndex = 0;
+      const row = records.get(cell);
+      if (!row) {
+        filters.open = false;
+        detail.hidden = true;
+        return;
+      }
+      cell.setAttribute('aria-pressed', 'true');
       filters.id = row.id;
       if (open) filters.open = true;
       detail.hidden = !filters.open;
-      const heading = inspect(detail, row, screen, origin, back, () => select(index, true));
+      const heading = inspect(detail, row, screen, origin, back, () => select(cell, true));
       if (open) heading.focus();
+    }
+
+    function layout(anchor) {
+      visible = [...list.children].filter(cell => !parents.has(cell) || parents.get(cell).getAttribute('aria-expanded') === 'true');
+      const index = Math.max(0, visible.indexOf(anchor));
+      pages.reset(visible.length, index);
+      select(visible[index]);
+    }
+
+    function toggleApp(heading) {
+      const open = heading.getAttribute('aria-expanded') !== 'true';
+      heading.setAttribute('aria-expanded', String(open));
+      layout(heading);
+      if (open && heading.nextElementSibling.hidden) select(heading.nextElementSibling);
+      selected.focus();
     }
 
     function dismiss(e) {
@@ -520,17 +540,19 @@ const observationScreen = (() => {
         expand(false);
         toggle.focus();
       } else if (!detail.hidden && browser.contains(e.target)) back();
+      else if (parents.has(e.target)) toggleApp(parents.get(e.target));
+      else if (list.contains(e.target) && e.target.getAttribute('aria-expanded') === 'true') toggleApp(e.target);
       else return;
       e.preventDefault();
     });
     list.addEventListener('keydown', e => {
       if (e.altKey || e.ctrlKey || e.metaKey || !hits.length) return;
-      const i = Array.prototype.indexOf.call(list.children, e.target);
-      const index = { ArrowUp: i - 1, ArrowDown: i + 1, Home: 0, End: hits.length - 1 }[e.key];
+      const i = visible.indexOf(e.target);
+      const index = { ArrowUp: i - 1, ArrowDown: i + 1, Home: 0, End: visible.length - 1 }[e.key];
       if (index === undefined || i < 0) return;
       e.preventDefault();
-      if (hits[index]) {
-        select(index);
+      if (visible[index]) {
+        select(visible[index]);
         selected.focus();
       }
     });
@@ -539,21 +561,26 @@ const observationScreen = (() => {
       const query = filters.query.trim().toLowerCase();
       const exact = /^\d+@\d+$/.test(query);
       hits = rows.filter(r => tests[filters.test](r) && (exact ? r.identity === query : r.search.includes(query)));
-      hits.sort((a, b) => (filters.group && a.service.localeCompare(b.service)) || orders[filters.order](a, b));
+      const apps = filters.apps;
+      mode.textContent = apps ? 'All holders' : 'By application';
+      actions.hidden = apps;
+      hits.sort((a, b) => (!apps && filters.group && a.service.localeCompare(b.service)) || orders[filters.order](a, b));
       group.setAttribute('aria-pressed', String(filters.group));
       for (const chip of chips.querySelectorAll('button')) chip.setAttribute('aria-pressed', String(chip.textContent === filters.test));
-      const active = Number(filters.test !== 'All') + Number(filters.group) + Number(sort.selectedIndex !== 0);
+      const active = Number(filters.test !== 'All') + (apps ? 0 : Number(filters.group) + Number(sort.selectedIndex !== 0));
       toggle.textContent = active ? `Filters (${active})` : 'Filters';
       announce(`${state} ${hits.length} of ${rows.length} ${screen.title.toLowerCase()}`);
       primary.textContent = filters.group ? 'Service' : screen.columns[0];
       extra.textContent = screen.columns[1];
-      columns.hidden = !hits.length;
-      const index = hits.findIndex(row => row.id === filters.id);
-      if (index < 0) filters.open = false;
+      columns.hidden = !hits.length || apps;
+      list.classList.toggle('obs-grouped', apps);
       selected = null;
-      list.replaceChildren(...hits.map((row, i) => record(row, filters, () => select(i, true))));
-      pages.reset(hits.length, Math.max(0, index));
+      records.clear();
+      parents.clear();
+      list.replaceChildren();
       if (!hits.length) {
+        filters.open = false;
+        pages.reset(0);
         detail.hidden = true;
         detail.replaceChildren();
         list.append(el('p', 'muted', `No ${screen.title.toLowerCase()} match these filters in this sample.`), button('Clear filters', () => {
@@ -564,7 +591,31 @@ const observationScreen = (() => {
         }));
         return;
       }
-      select(Math.max(0, index));
+      let anchor, first;
+      function add(row, parent) {
+        const cell = record(row, apps ? { group: false, order: 'PID' } : filters, () => select(cell, true));
+        records.set(cell, row);
+        if (parent) parents.set(cell, parent);
+        if (row === hits[0]) first = cell;
+        if (row.id === filters.id) anchor = cell;
+        list.append(cell);
+      }
+      if (apps) {
+        const groups = networkDashboard.applications(hits, toggleApp);
+        for (const { heading, members } of groups) {
+          heading.tabIndex = -1;
+          list.append(heading);
+          for (const row of members) add(row, heading);
+        }
+        announce(`${state} ${groups.length} application groups · ${hits.length} holder rows. Expand a group for individual holders.`);
+      } else for (const row of hits) add(row);
+      if (!anchor) filters.open = false;
+      if (apps && filters.open) parents.get(anchor).setAttribute('aria-expanded', 'true');
+      if (apps && !filters.open) {
+        inspect(detail, hits[0], screen, origin, back, () => select(first, true));
+        anchor = null;
+      }
+      layout(anchor);
     }
     search.addEventListener('input', () => { filters.query = search.value; draw(); });
     sort.addEventListener('change', () => { filters.order = sort.value; draw(); });
@@ -572,7 +623,7 @@ const observationScreen = (() => {
   }
 
   return screen => {
-    const filters = { query: '', test: 'All', order: Object.keys(screen.orders)[0], group: false, open: false };
+    const filters = { query: '', test: 'All', order: Object.keys(screen.orders)[0], group: false, open: false, apps: screen.route === 'network' };
     Desktop.register(screen.route, async (root, ctx) => {
       const network = screen.route === 'network';
       if (network) {
@@ -590,6 +641,9 @@ const observationScreen = (() => {
       page.append(title, loading);
       frame.append(page);
       root.append(frame);
+      const dashboard = network && networkDashboard.overview(frame, ctx, destinationCoverage(ctx));
+      const signal = network ? dashboard.signal : ctx.signal;
+      if (signal.aborted) return;
       if (typeof Desktop.observations !== 'function') {
         loading.textContent = 'Observations unavailable. This desktop version cannot read local samples.';
         announce(loading.textContent);
@@ -599,14 +653,14 @@ const observationScreen = (() => {
       try {
         ({ udp_activity: datagrams, ...sample } = await Desktop.observations());
       } catch (error) {
-        if (ctx.signal.aborted) return;
+        if (signal.aborted) return;
         if (!network) throw error;
         loading.textContent = `${error.title}. ${error.message} Traffic and history use a separate read.`;
         page.append(button('Retry', Desktop.refresh));
         announce(loading.textContent);
         return;
       }
-      if (ctx.signal.aborted) return;
+      if (signal.aborted) return;
       check(typeof sample?.boot_id === 'string' && decimal(sample.observed_ns) && decimal(sample.age_ns) &&
         typeof sample.stale === 'boolean' && typeof sample.incomplete === 'boolean' &&
         Number.isSafeInteger(sample.eligible) && sample.eligible >= 0 && sample.eligible <= 4294967295 &&
@@ -617,6 +671,10 @@ const observationScreen = (() => {
         sample.processes.length <= 512 && sample.sockets.length <= 4096);
       loading.remove();
       if (sample.boot_id !== ctx.status.boot_id) {
+        if (network) {
+          dashboard.stop();
+          dashboard.header.remove();
+        }
         Desktop.markStale?.();
         page.append(el('p', 'obs-warning', 'Boot changed. Refresh before comparing observations.'), button('Refresh', Desktop.refresh));
         announce('Boot changed. Sample unavailable.');
@@ -654,23 +712,26 @@ const observationScreen = (() => {
           ...row.overview.map(pair => pair[1]), ...row.fields.map(pair => pair[1])].join(' ').toLowerCase();
       }
       const origin = {
-        boot_id: sample.boot_id, signal: ctx.signal,
+        boot_id: sample.boot_id, signal,
         stale() {
           return sample.stale || sample.boot_id !== ctx.status.boot_id || staleStatus(ctx.now);
         }
       };
       const { disclosure, state } = coverage(sample, screen, processes, rows, origin.stale());
-      const destination = network ? networkControls(ctx, sample, datagrams) : null;
+      if (network) {
+        dashboard.tools.insertBefore(recentActivity({ ...ctx, signal }, sample, datagrams), dashboard.tools.lastElementChild);
+        dashboard.header.append(networkDashboard.sampleLine(sample, rows, elapsed(BigInt(sample.age_ns))));
+        disclosure.querySelector('.obs-notes').append(el('p', '', 'Groups use the sampled image ID, or PID and start time if unavailable. Socket counts use inode and endpoints. Peers are distinct remote endpoints. Shared sockets can appear in multiple groups. Rates require a separate traffic measurement.'));
+      }
       if (!rows.length) {
         const message = state ? 'No records returned. Coverage is uncertain; refresh for another sample.' : screen.empty;
         page.append(el('p', '', message), disclosure, button('Refresh', Desktop.refresh));
-        if (destination) page.append(destination);
         announce(`${state} ${screen.title}. ${message}`);
         return;
       }
       frame.classList.add('paged-route');
       page.className = 'obs-page';
-      browse(page, screen, rows, filters, origin, { disclosure, state, destination });
+      browse(page, screen, rows, filters, origin, { disclosure, state });
     });
   };
 })();
@@ -704,7 +765,8 @@ const observationScreen = (() => {
       'TCP listeners': r => r.socket.connection.protocol === 'tcp' && r.socket.listening,
       Established: r => r.socket.tcp_state === 'established',
       'Pending (SYN)': r => ['syn_sent', 'syn_recv', 'new_syn_recv'].includes(r.socket.tcp_state),
-      'With peer': r => r.socket.connection.remote !== undefined
+      'With peer': r => r.socket.connection.remote !== undefined,
+      'UDP without peer': r => r.socket.connection.protocol === 'udp' && r.socket.connection.remote === undefined
     },
     rows: (_, sockets, owner) => sockets.map(socket => {
       const process = owner(socket.owner);

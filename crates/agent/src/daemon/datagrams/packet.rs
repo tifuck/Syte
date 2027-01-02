@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use syte_common::{MonoTime, UdpObservation};
 
 use super::dns::{self, Scope};
-use super::host::Local;
+use super::host::{LOOPBACK, Local};
 
 pub(super) const IPV4: u16 = 0x0800;
 pub(super) const IPV6: u16 = 0x86dd;
@@ -15,9 +15,21 @@ pub(super) fn word(bytes: &[u8], offset: usize) -> Option<u16> {
 }
 
 #[cfg_attr(test, derive(Clone))]
-pub(super) struct Packet {
+pub(super) struct Parsed {
     pub observation: UdpObservation,
     pub dns: Option<dns::Message>,
+}
+
+// None means even the tuple is unavailable. A readable rejection must never
+// be published as an observation, but can invalidate a DNS transaction.
+pub(super) type Packet = Result<Parsed, Invalid>;
+
+#[cfg_attr(test, derive(Clone, Debug))]
+pub(super) struct Invalid {
+    pub client: SocketAddr,
+    pub server: SocketAddr,
+    pub at: MonoTime,
+    pub question: bool,
 }
 
 pub(super) fn unicast(ip: IpAddr) -> bool {
@@ -29,11 +41,37 @@ pub(super) fn unicast(ip: IpAddr) -> bool {
     }
 }
 
-fn header(data: &[u8], protocol: u16) -> Option<(IpAddr, IpAddr, usize, u16)> {
+fn endpoints(data: &[u8], protocol: u16) -> Option<(SocketAddr, SocketAddr, usize)> {
+    let (src, dst, offset): (IpAddr, IpAddr, usize) = match protocol {
+        IPV4 if data.first() == Some(&0x45)
+            && *data.get(9)? == 17
+            && word(data, 6)? & 0x3fff == 0 =>
+        {
+            (
+                Ipv4Addr::from(<[u8; 4]>::try_from(data.get(12..16)?).ok()?).into(),
+                Ipv4Addr::from(<[u8; 4]>::try_from(data.get(16..20)?).ok()?).into(),
+                20,
+            )
+        }
+        IPV6 if data.first()? >> 4 == 6 && *data.get(6)? == 17 => (
+            Ipv6Addr::from(<[u8; 16]>::try_from(data.get(8..24)?).ok()?).into(),
+            Ipv6Addr::from(<[u8; 16]>::try_from(data.get(24..40)?).ok()?).into(),
+            40,
+        ),
+        _ => return None,
+    };
+    Some((
+        SocketAddr::new(src, word(data, offset)?),
+        SocketAddr::new(dst, word(data, offset + 2)?),
+        offset,
+    ))
+}
+
+fn length(data: &[u8], protocol: u16) -> Option<u16> {
     match protocol {
         IPV4 => {
             let ip = data.get(..20)?;
-            if ip[0] != 0x45 || ip[8] == 0 || ip[9] != 17 || word(ip, 6)? & !0x4000 != 0 {
+            if ip[8] == 0 || word(ip, 6)? & !0x4000 != 0 {
                 return None;
             }
             let sum = ip.as_chunks::<2>().0.iter().fold(0u16, |sum, &pair| {
@@ -43,18 +81,14 @@ fn header(data: &[u8], protocol: u16) -> Option<(IpAddr, IpAddr, usize, u16)> {
             if sum != u16::MAX {
                 return None;
             }
-            let src = Ipv4Addr::from(<[u8; 4]>::try_from(&ip[12..16]).ok()?);
-            let dst = Ipv4Addr::from(<[u8; 4]>::try_from(&ip[16..20]).ok()?);
-            Some((src.into(), dst.into(), 20, word(ip, 2)?.checked_sub(20)?))
+            word(ip, 2)?.checked_sub(20)
         }
         IPV6 => {
             let ip = data.get(..40)?;
-            if ip[0] >> 4 != 6 || ip[6] != 17 || ip[7] == 0 || word(data, 46)? == 0 {
+            if ip[7] == 0 || word(data, 46)? == 0 {
                 return None;
             }
-            let src = Ipv6Addr::from(<[u8; 16]>::try_from(&ip[8..24]).ok()?);
-            let dst = Ipv6Addr::from(<[u8; 16]>::try_from(&ip[24..40]).ok()?);
-            Some((src.into(), dst.into(), 40, word(ip, 4)?))
+            word(ip, 4)
         }
         _ => None,
     }
@@ -74,55 +108,89 @@ pub(super) fn parse(
         0 => false, // PACKET_HOST
         _ => return None,
     };
-    let (src, dst, offset, len) = header(data, u16::from_be(link.sll_protocol))?;
-    let udp = data.get(offset..)?;
-    let bytes = len.checked_sub(8)?;
-    if word(udp, 4)? != len || !unicast(src) || !unicast(dst) {
+    let protocol = u16::from_be(link.sll_protocol);
+    let (source, destination, offset) = endpoints(data, protocol)?;
+    let (src, dst) = (source.ip(), destination.ip());
+    let validate = || {
+        let len = length(data, protocol)?;
+        let udp = data.get(offset..)?;
+        let bytes = len.checked_sub(8)?;
+        if word(udp, 4)? != len || !unicast(src) || !unicast(dst) {
+            return None;
+        }
+        let (local, remote) = if outbound {
+            (source, destination)
+        } else {
+            (destination, source)
+        };
+        let loopback = link.sll_hatype == LOOPBACK;
+        let assigned = |ip| {
+            locals.iter().any(|entry| {
+                entry.excluded.is_none()
+                    && entry.index == link.sll_ifindex
+                    && entry.kind == link.sll_hatype
+                    && entry.ip == ip
+            })
+        };
+        let stub_reply = scope == Scope::Answers
+            && outbound
+            && loopback
+            && src.is_ipv4()
+            && source.port() == 53
+            && destination.port() != 53
+            && assigned(dst)
+            && !locals.iter().any(|entry| entry.ip == src);
+        if !(assigned(local.ip()) || stub_reply)
+            || loopback != local.ip().is_loopback()
+            || loopback != remote.ip().is_loopback()
+            || (loopback && !outbound)
+            || (!loopback && locals.iter().any(|entry| entry.ip == remote.ip()))
+        {
+            return None;
+        }
+        let payload = udp.get(8..)?;
+        let dns = if payload.is_empty() {
+            None
+        } else if scope == Scope::Off || payload.len() != usize::from(bytes) {
+            return None;
+        } else if outbound && destination.port() == 53 {
+            dns::parse(payload, false)
+        } else if scope == Scope::Answers && (!outbound || loopback) && source.port() == 53 {
+            dns::parse(payload, true)
+        } else {
+            return None;
+        };
+        let packet = UdpObservation {
+            local,
+            remote,
+            outbound,
+            at,
+            bytes: bytes.into(),
+            query: dns.as_ref().and_then(dns::Message::query),
+        };
+        packet.valid().then_some(Parsed {
+            observation: packet,
+            dns,
+        })
+    };
+    if let Some(packet) = validate() {
+        return Some(Ok(packet));
+    }
+    if scope != Scope::Answers {
         return None;
     }
-    let source = SocketAddr::new(src, word(udp, 0)?);
-    let destination = SocketAddr::new(dst, word(udp, 2)?);
-    let (local, remote) = if outbound {
+    let question = outbound && destination.port() == 53;
+    let (client, server) = if question {
         (source, destination)
-    } else {
+    } else if source.port() == 53 && (!outbound || link.sll_hatype == LOOPBACK) {
         (destination, source)
-    };
-    let interface = Local {
-        index: link.sll_ifindex,
-        ip: local.ip(),
-    };
-    let loopback = link.sll_hatype == 772;
-    if !locals.contains(&interface)
-        || !matches!(link.sll_hatype, 1 | 772)
-        || loopback != local.ip().is_loopback()
-        || loopback != remote.ip().is_loopback()
-        || (loopback && !outbound)
-        || (!loopback && locals.iter().any(|entry| entry.ip == remote.ip()))
-    {
-        return None;
-    }
-    let payload = udp.get(8..)?;
-    let dns = if payload.is_empty() {
-        None
-    } else if scope == Scope::Off || payload.len() != usize::from(bytes) {
-        return None;
-    } else if outbound && destination.port() == 53 {
-        dns::parse(payload, false)
-    } else if scope == Scope::Answers && (!outbound || loopback) && source.port() == 53 {
-        dns::parse(payload, true)
     } else {
         return None;
     };
-    let packet = UdpObservation {
-        local,
-        remote,
-        outbound,
+    Some(Err(Invalid {
+        client,
+        server,
         at,
-        bytes: bytes.into(),
-        query: dns.as_ref().and_then(dns::Message::query),
-    };
-    packet.valid().then_some(Packet {
-        observation: packet,
-        dns,
-    })
+        question,
+    }))
 }

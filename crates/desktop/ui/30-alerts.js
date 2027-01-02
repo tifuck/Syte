@@ -114,6 +114,30 @@
   const networkSequence = rule => rule === 'LNX-C2-0002' || rule === 'LNX-C2-0003';
   const networkRule = rule => rule === 'LNX-C2-0001' || networkSequence(rule);
 
+  const networkFinding = p => p.category === 'anomaly' && typeof p.rule_id === 'string' && p.rule_id.startsWith('network:');
+
+  // The match key can group by a local service or a prefix. It is not a substitute for a recorded peer.
+  function networkObservation({ payload: p }) {
+    if (!networkFinding(p)) return;
+    const ev = p.evidence;
+    const parts = items(ev.dedupe?.object);
+    function field(name) {
+      if (ev.dedupe?.object?.truncated || parts.length > 4) return;
+      const matches = parts.filter(part => part?.field === name);
+      if (matches.length === 1 && typeof matches[0].value === 'string') return matches[0].value;
+    }
+    const dns = ['network:listed-domain', 'network:dns-burst', 'network:dns-tunnel', 'network:generated-domains'].includes(p.rule_id);
+    const resolver = field('net.resolver');
+    const connections = items(ev.connections);
+    const socket = !dns && !ev.connections?.truncated && connections.length === 1 ? connections[0] : null;
+    const connected = socket?.protocol === 'udp' && field('net.endpoint')?.endsWith(' connected_socket');
+    let object;
+    if (dns && endpoint(resolver)) object = ['DNS resolver', resolver];
+    else if (endpoint(socket?.remote)) object = [connected ? 'Connected socket peer' : 'Observed peer', socket.remote];
+    else if (socket?.remote === undefined && endpoint(socket?.local)) object = ['Local endpoint', socket.local];
+    return { dns, socket, connected, object, field };
+  }
+
   function connectionAttempt(evt, cited) {
     const { rule_id, evidence: ev } = evt.payload;
     if (!networkRule(rule_id)) return false;
@@ -142,7 +166,8 @@
     }
   }
 
-  function findingObject(row, attempt) {
+  function findingObject(row, attempt, network) {
+    if (network) return network.object;
     const evt = row.body.alert;
     const ev = evt.payload.evidence;
     const fields = items(ev.dedupe?.object).slice(0, 4);
@@ -248,7 +273,8 @@
         if (date !== today) time.append(el('span', '', day.format(row.lastSeen)), ' ');
         time.append(when.slice(11, 16));
         const attempt = connectionAttempt(row.body.alert);
-        const object = findingObject(row, attempt);
+        const network = networkObservation(row.body.alert);
+        const object = findingObject(row, attempt, network);
         const title = findingTitle(row, attempt);
         const primary = row.activity && object ? object[1] : title;
         item.title = [title, object && `${object[0]}: ${object[1]}`, row.rule].filter(Boolean).join(' · ');
@@ -258,7 +284,10 @@
         severity.append(el('span', '', ' severity'));
         meta.append(el('span', 'sr-only', `${row.rule} · `), severity,
           el('span', 'alert-state', row.activity ? activityKind(row) : state));
-        if (object && !row.activity) meta.append(el('span', 'alert-target', object[1]));
+        if (object && !row.activity) {
+          const target = network?.dns || network?.connected ? `${object[0]}: ${object[1]}` : object[1];
+          meta.append(el('span', 'alert-target', target));
+        }
         const symbol = !row.activity ? 'alerts' : activityKind(row) === 'Integrity' ? 'files' : 'processes';
         item.append(glyph(symbol, row.state === 'acknowledged' ? '' : tone(row.severity)), el('strong', '', primary), meta, time);
         item.tabIndex = i === anchor ? 0 : -1;
@@ -383,7 +412,7 @@
     const lineage = chain.map((proc, i) => processNode(proc, i === chain.length - 1 ? 'Process' : 'Ancestor'));
     const related = [];
     if (ev.target) related.push(processNode(ev.target, 'Target process'));
-    const unconfirmed = !attempt && networkRule(evt.payload.rule_id);
+    const unconfirmed = networkFinding(evt.payload) || (!attempt && networkRule(evt.payload.rule_id));
     const role = attempt ? 'Connection attempt' : unconfirmed ? 'Network evidence' : 'Connection';
     for (const conn of items(ev.connections).slice(0, 16)) {
       related.push({ role, name: text(conn?.remote ?? conn?.local), icon: 'network',
@@ -525,7 +554,7 @@
       `Time between observations: ${Number(elapsed) / 1000000} ms.` };
   }
 
-  function timeline(alert, { cited, sequence, attempt }, compact) {
+  function timeline(alert, { cited, sequence, attempt, network }, compact) {
     const evt = alert.body.alert;
     const ev = evt.payload.evidence;
     const headerDate = wall(ev.last_seen ?? evt.ts_wall).slice(0, 10);
@@ -546,7 +575,7 @@
       const content = el('div', '', label);
       if (extra) content.append(el('small', '', compact && !sequence && !attempt && extra.length > 84 ? `${extra.slice(0, 80)}…` : extra));
       if (source) {
-        if (compact) sources.push([label, source]);
+        if (compact && !network) sources.push([label, source]);
         else content.append(el('small', 'mono', source));
       }
       item.append(stamp, content);
@@ -562,7 +591,8 @@
       const key = event.proc?.key;
       const snap = event.proc?.snapshot;
       const known = window.Agent.processKey(key);
-      const source = [`${text(event.kind)} · #${text(event.event_id)}`];
+      const id = network ? `${text(ref.boot_id)}/${text(ref.event_id)}` : `#${text(event.event_id)}`;
+      const source = [`${text(event.kind)} · ${id}`];
       const who = known ? `PID ${key.pid}, start ${key.start_ns} ns` : 'Process unknown';
       if (typeof event.kind === 'string' && event.kind.startsWith('file.')) {
         hasFileActor ||= known;
@@ -580,6 +610,17 @@
           label = attempt ? 'Connection attempted' : 'Network event';
           context = event.payload?.remote;
           source.push(text(event.payload?.protocol), text(event.payload?.direction));
+          break;
+        case 'file.sensitive_read':
+          if (network) label = 'Sensitive file opened for reading';
+          break;
+        case 'auth.login':
+        case 'auth.sudo':
+        case 'auth.su':
+          if (network) {
+            label = 'Authentication reported';
+            context = event.payload?.outcome;
+          }
           break;
         case 'file.create':
         case 'file.rename_to':
@@ -630,6 +671,81 @@
       section.append(audit);
     }
     return { section, sources };
+  }
+
+  function networkGuidance(rule) {
+    switch (rule) {
+      case 'network:listed-peer':
+        return 'The peer address matched an indicator at lookup time. Check the list, port and operation. A match alone does not establish malicious activity.';
+      case 'network:listed-domain':
+        return 'The question matched an indicator, not the resolver address. Check the list and which program requested the lookup.';
+      case 'network:dns-tunnel':
+      case 'network:dns-burst':
+        return 'Review the burst of long DNS labels against expected software activity. The pattern does not prove tunneling or data loss.';
+      case 'network:generated-domains':
+        return 'Check which program made these varied DNS requests. The pattern does not prove the names were generated by malware.';
+      case 'network:beacon':
+        return 'Compare the intervals and supporting evidence with expected polling or keepalives. Regular timing alone does not establish remote control.';
+      case 'network:fan-out':
+        return 'Check whether this program normally contacts many addresses in a short time. The peer shown is the triggering observation, not the whole group.';
+      case 'network:upload':
+      case 'network:exfiltration':
+        return 'Compare the sent bytes and peer with expected backups or sync jobs. Byte counts do not identify content or prove data theft.';
+      case 'network:download':
+      case 'network:download-surge':
+        return 'Compare the received bytes and peer with expected downloads or updates. Byte counts do not show what was received or whether anything ran.';
+      case 'network:after-read':
+        return 'Check the sensitive file open and later network operation. Their timing does not show that the file was read or sent.';
+      case 'network:failures':
+        return 'Review repeated connection failures against outages and retry settings. A failed socket does not establish successful contact.';
+      case 'network:listener-change':
+      case 'network:inbound-change':
+      case 'network:udp-bind-change':
+        return 'Check the local port against expected service changes. A bind or listener alone does not show incoming traffic or external reachability.';
+      case 'network:unexpected-service':
+      case 'network:service-change':
+        return 'Check whether this program normally uses the new destination port. A change from prior observations is not proof of misuse.';
+      default:
+        return 'Review the reported operation and any cited events. The alert is not a snapshot of current connections.';
+    }
+  }
+
+  function networkFacts(section, evt, { dns, socket, connected, object, field }, cited) {
+    const phase = field('net.phase');
+    const source = field('net.byte_source');
+    const key = source === 'socket_counter' ? null : evt.proc?.key;
+    const actor = window.Agent.processKey(key) && key.pid > 0 && decimal(evt.ts_mono_ns) && BigInt(key.start_ns) <= BigInt(evt.ts_mono_ns) ?
+      `PID ${key.pid}, start ${key.start_ns} ns` : 'Unavailable';
+    const display = name => {
+      const value = field(name);
+      return value && text(value);
+    };
+    const available = cited.filter(c => c.event).length;
+    const entries = [
+      ['Operation', dns ? 'DNS question' : phase ? text(phase).replaceAll('_', ' ') : 'Unavailable'],
+      [dns ? 'Requester' : 'Caller', actor],
+      ['Earlier opener', display('net.originator')],
+      ['Question type', dns ? text(field('net.qtype')) : null],
+      ['Local endpoint', object?.[0] !== 'Local endpoint' && endpoint(socket?.local) ? socket.local : null],
+      ['Transport', socket && [text(socket.protocol), socket.direction && text(socket.direction)].filter(Boolean).join(' · ')],
+      ['Indicator list', display('net.list')],
+      ['Supporting evidence', display('net.support')],
+      ['Confidence', text(evt.payload.confidence)],
+      ['Citations', cited.length ? `${available} of ${cited.length} available` : 'No source events cited']
+    ];
+    section.append(facts(entries));
+    if (!object) section.append(warning(dns ? 'DNS resolver unavailable.' : 'No single endpoint confirmed.'));
+    if (available < cited.length) section.append(warning('Some cited events are unavailable. Check Timeline for their IDs.'));
+    if (cited.length) section.append(note('Earlier events give context. They do not establish the cause of this operation.'));
+    if (dns) section.append(note('A DNS question does not prove an answer or a visit. The resolver can serve many clients.'));
+    if (phase === 'attempt') section.append(note('A TCP attempt does not prove contact or data transfer.'));
+    if (connected) section.append(note('The peer comes from the connected socket, not the message. It does not establish a sender.'));
+    if (phase === 'udp_send') section.append(note('A UDP send does not confirm delivery.'));
+    if (phase === 'udp_receive') section.append(note('A UDP address does not verify the sender’s identity.'));
+    if (source === 'socket_counter') section.append(note('Socket counter changes are not attributed to a program and are not wire totals.'));
+    if (source === 'syscall' || ['network:exfiltration', 'network:download-surge'].includes(evt.payload.rule_id)) {
+      section.append(note('Measured system call bytes are a lower bound, not wire totals. Connection direction is not byte direction.'));
+    }
   }
 
   function guidance(row, object, attempt) {
@@ -687,10 +803,11 @@
     if (p.rule_id.startsWith('yara:')) return 'A YARA rule matched file content. Check the rule and file source. A match alone does not show the file ran.';
   }
 
-  function explanation(row, { sequence, attempt }) {
-    const object = sequence && !attempt ? null : findingObject(row, attempt);
-    const advice = guidance(row, object, attempt);
-    const count = row.body.alert.payload.count;
+  function explanation(row, { sequence, attempt, network, cited }) {
+    const evt = row.body.alert;
+    const object = sequence && !attempt ? null : findingObject(row, attempt, network);
+    const advice = network ? networkGuidance(evt.payload.rule_id) : guidance(row, object, attempt);
+    const count = evt.payload.count;
     const matches = Number.isSafeInteger(count) && count > 0 ? `${count} ${count === 1 ? 'match' : 'matches'}` : null;
     const section = card(row.activity ? `${activityKind(row)} activity` : 'What to review', matches);
     if (object) {
@@ -700,6 +817,15 @@
     }
     section.append(el('p', 'alert-guidance', advice || 'Compare the time and any programs or files listed here with what you were doing on this device.'));
     if (matches && count > 1) section.append(note('The evidence describes the first match.'));
+    if (network) networkFacts(section, evt, network, cited);
+    if (network || networkRule(evt.payload.rule_id)) {
+      const link = el('div', 'alert-network');
+      const tab = network?.dns ? 'DNS' : 'History';
+      link.append(button(`Open Network · ${tab}`, () => networkEvidence.open(tab)), note(network?.dns ?
+        'Compare the resolver and time in DNS. Questions are temporary and may have expired.' :
+        'Compare History by time and endpoint. Records may expire. Only matching event IDs link observations.'));
+      section.append(link);
+    }
     return section;
   }
 
@@ -765,16 +891,18 @@
 
   function reviewEvidence(data) {
     const evt = data.alert.body.alert;
+    const network = networkObservation(evt);
     const cited = items(evt.payload.evidence.events).slice(0, 32).map(ref => {
       const ids = [evt.host_id, ref?.boot_id, ref?.event_id];
       if (!ids.every(id => typeof id === 'string' && id.length)) return { ref };
+      if (network && (ref.boot_id !== evt.boot_id || ref.event_id === evt.event_id || !decimal(ref.event_id))) return { ref };
       const matches = data.events.filter(({ body }) => body.host_id === evt.host_id &&
         body.boot_id === ref.boot_id && body.event_id === ref.event_id);
       return { ref, event: matches.length === 1 ? matches[0].body : undefined };
     });
     const outbound = connectionAttempt(evt, cited);
     const sequence = sequenceRule(data.alert) && sequenceSummary(evt, cited, outbound);
-    return { cited, sequence, attempt: outbound && !sequence?.issue };
+    return { cited, network, sequence, attempt: outbound && !sequence?.issue };
   }
 
   function evidence(detail, data, review) {

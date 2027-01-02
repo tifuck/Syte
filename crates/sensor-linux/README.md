@@ -173,7 +173,7 @@ Interfaces and limits:
   and `UdpFacts::into_network` return `None` for unrepresentable evidence.
   Socket keys use the socket namespace and disjoint lifetimes: TCP serials
   have the high bit clear; UDP sets it on kernel cookies that fit in 63 bits.
-  Keep one sensor load per agent run. `ExecCounters::disable_network()`
+  Keep one TCP/UDP sensor load per agent run. `ExecCounters::disable_network()`
   permanently revokes both optional streams, `disable_udp()` just UDP and
   `disable_accounting()` just byte counters, also in the programs at the
   next pass. Without accounting, `set_dns_lengths(true)` requests only
@@ -206,6 +206,18 @@ Interfaces and limits:
   `disable_tcp()` revokes delivery permanently for this run; the reader
   detaches on its next pass. Consumers must also invalidate their queues.
   [Kernel hooks and sampling limits](../sensor-linux-ebpf/README.md).
+- `exec/sensor/raw.rs`: the daemon's separate `raw_network` sensor requires
+  `network_packets` and `network_monitor`. `Reader::prepare` uses the same
+  verified object, retaining only the two [raw hooks](../sensor-linux-ebpf/README.md)
+  and their private maps. Both hooks must attach; missing either, an older
+  object or an unreadable counter fails this sensor, not the process sensor.
+  `enable` scopes collection to the verified host network namespace. A
+  policy generation change discards the ring. The daemon admits up to 64
+  records per 100 ms pass, including rejects, under its consent barrier.
+  Records older than five seconds, bad clocks and unrepresentable interface
+  names are rejected. Positive losses enter network ring, invalid and queue
+  gap counters. The events enter the normal sensor pipeline, not socket
+  history. Creation does not prove a packet was received or inspected.
 - `exec/sensor/udp.rs`: `ExecCounters::udp()` gives attached and failed
   masks in `udp::HOOKS` order plus kernel losses, validation, rejection and
   delivery counts. A missing wrapper affects its own coverage. A successful

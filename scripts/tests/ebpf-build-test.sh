@@ -94,9 +94,18 @@ fields() {
 			esac
 		done
 	done
+	printf '%s\n' 'Disassembly of section fexit/__sys_socket:' '0000000000000000 <raw_open>:'
+	type=task_struct fields flags group_leader start_boottime nsproxy
+	type=nsproxy fields net_ns
+	type=net fields ns.inum
+	printf '%s\n' 'Disassembly of section fexit/__dev_set_promiscuity:' '0000000000000000 <raw_promisc>:'
+	type=net_device fields nd_net.net promiscuity flags name
+	type=net fields ns.inum
 	# A shared shim with the right field but no call from any program.
 	printf '%s\n' 'Disassembly of section .text:' '0000000000000000 <am_exec_start>:'
 	type=task_struct fields group_leader start_boottime
+	type=nsproxy fields net_ns
+	type=net_device fields promiscuity
 } >"$tmp/full"
 
 sh scripts/ebpf-build.sh --check-sensor-listing "$tmp/full" >/dev/null
@@ -138,6 +147,19 @@ for scope in connect tcp_state tcp_sent tcp_received udp6_release udp4_release; 
 	fi
 	grep -Fxq "ebpf-build: no CO-RE record for net::ns.inum ($scope)" "$tmp/error"
 done
+for want in raw_open:nsproxy::net_ns raw_promisc:net_device::promiscuity; do
+	scope=${want%%:*}
+	field=${want#*:}
+	awk -v name="<$scope>:" -v field="$field " '
+		/^[0-9a-f]+ </ { omit = ($2 == name) }
+		!omit || !index($0, field)
+	' "$tmp/full" >"$tmp/missing"
+	if sh scripts/ebpf-build.sh --check-sensor-listing "$tmp/missing" >/dev/null 2>"$tmp/error"; then
+		echo "FAIL: $scope borrowed $field" >&2
+		exit 1
+	fi
+	grep -Fxq "ebpf-build: no CO-RE record for $field ($scope)" "$tmp/error"
+done
 for scope in udp4_send udp6_recv; do
 	awk -v name="<$scope>:" '
 		/^[0-9a-f]+ </ { omit = ($2 == name) }
@@ -162,4 +184,4 @@ for want in udp4_send:skc_state udp4_recv:skc_daddr udp6_send:skc_v6_daddr udp6_
 	fi
 	grep -Fxq "ebpf-build: no CO-RE record for sock::$field ($scope)" "$tmp/error"
 done
-echo 'PASS: complete sensor listing, program-local, flow, TCP and UDP fields'
+echo 'PASS: complete sensor listing, program-local, flow, TCP, UDP and raw fields'

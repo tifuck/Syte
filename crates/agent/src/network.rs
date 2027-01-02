@@ -25,8 +25,8 @@ use std::time::{Duration, Instant};
 
 use syte_common::{
     BootId, Config, CoverageCheck, DnsEvidence, EventKey, FileId, Ident, List, MonoTime,
-    NETWORK_ACTIVITY_NS, NetPhase, NetworkCoverage, NetworkFact, NetworkGaps, NetworkPage,
-    NetworkParams, NetworkRecord, Protocol, WallTime,
+    NETWORK_ACTIVITY_NS, NETWORK_PAGE_SIZE, NetPhase, NetworkCoverage, NetworkFact, NetworkGaps,
+    NetworkPage, NetworkParams, NetworkRecord, PacketPeer, PacketWindow, Protocol, WallTime,
 };
 use syte_engine::network::{ActivityLog, NetworkFinding};
 
@@ -96,6 +96,7 @@ pub(crate) struct Permit {
     // Set only when names or peer context are part of the value.
     names: Option<u64>,
     context: Option<u64>,
+    packet_epoch: Option<u64>,
     // A page check must not outlive consent or its source.
     auth: Option<AuthStatus>,
 }
@@ -109,6 +110,7 @@ impl Permit {
             wall_expires: None,
             names: scope.names,
             context: None,
+            packet_epoch: None,
             auth: None,
         }
     }
@@ -132,6 +134,9 @@ impl Permit {
             || self
                 .context
                 .is_some_and(|epoch| lock(&shared.context).epoch() != epoch)
+            || self
+                .packet_epoch
+                .is_some_and(|epoch| lock(&shared.headers).epoch != epoch)
         {
             return None;
         }
@@ -144,6 +149,7 @@ impl Permit {
 pub(crate) struct Requested {
     coverage: NetworkCoverage,
     auth: bool,
+    packets: bool,
 }
 
 impl From<&Config> for Requested {
@@ -151,6 +157,7 @@ impl From<&Config> for Requested {
         Self {
             coverage: NetworkCoverage::from(file),
             auth: file.agent().network_auth,
+            packets: file.agent().network_packets,
         }
     }
 }
@@ -158,6 +165,7 @@ impl From<&Config> for Requested {
 struct Scope {
     settings: NetworkCoverage,
     auth: Option<Arc<AuthHealth>>,
+    packets: bool,
     // The last valid file, for reporting only. Never widens `settings`.
     requested: Requested,
     // The packet window that names in this view belong to ([`Names`]).
@@ -174,6 +182,7 @@ impl Scope {
         Self {
             settings: requested.coverage.clone(),
             auth: requested.auth.then(Arc::default),
+            packets: requested.packets,
             requested,
             names: None,
             udp_verified: false,
@@ -292,6 +301,8 @@ enum Input {
 struct Inbox {
     pending: VecDeque<(u64, Input)>,
     gaps: NetworkGaps,
+    // Report raw events on pages, but they never feed socket learning.
+    raw_gaps: NetworkGaps,
     // Taken from `pending` and not yet recorded.
     busy: bool,
     // Last admission or validated history read on the boot clock, 0 if none.
@@ -308,6 +319,20 @@ struct Names {
     journal: Journal,
 }
 
+/// Independent of UDP/DNS, socket history, and the event stream.
+#[derive(Clone, Default)]
+struct Headers {
+    epoch: u64,
+    window: Option<PacketWindow>,
+}
+
+impl Headers {
+    fn clear(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.window = None;
+    }
+}
+
 struct Shared {
     boot: BootId,
     hooks: Hooks,
@@ -319,6 +344,7 @@ struct Shared {
     names: Mutex<Names>,
     // Unset for a caller that supplies its own names through `try_dns`.
     packets: OnceLock<Option<Arc<Datagrams>>>,
+    headers: Mutex<Headers>,
     context: Mutex<Context>,
     activity: Mutex<Option<ActivityLog>>,
     health: Mutex<Option<(u64, health::Sample)>>,
@@ -356,6 +382,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct Network(Arc<Shared>);
 
 impl Network {
+    /// Cumulative upstream losses within the current observation generation.
+    pub(crate) fn upstream_loss_count(&self) -> u64 {
+        let _scope = self.0.scope.read().unwrap_or_else(PoisonError::into_inner);
+        let inbox = upstream_losses(lock(&self.0.inbox).gaps);
+        inbox.saturating_add(lock(&self.0.journal).upstream_losses())
+    }
+
     /// Start one consumer. The caller should omit this worker when monitoring
     /// is disabled. Even then, settings and verification are checked at ingress.
     pub fn start(boot: BootId, config: &Config, hooks: Hooks) -> io::Result<(Self, Worker)> {
@@ -397,6 +430,7 @@ impl Network {
                 journal: Journal::default(),
             }),
             packets: OnceLock::new(),
+            headers: Mutex::default(),
             context: Mutex::default(),
             activity: Mutex::new(activity),
             health: Mutex::default(),
@@ -429,11 +463,107 @@ impl Network {
         self.0.scope.read().ok()?.auth.clone()
     }
 
+    /// Startup consent is never restored by a reload. Pauses also gate raw events.
+    pub(crate) fn packets_enabled(&self) -> bool {
+        self.packet_scope().is_some()
+    }
+
+    pub(crate) fn packet_scope(&self) -> Option<(u64, bool)> {
+        let scope = self.0.scope.read().ok()?;
+        (scope.active() && scope.packets).then_some((scope.generation, scope.udp()))
+    }
+
+    /// Hold the revocation barrier through a bounded, nonblocking drain only.
+    pub(crate) fn while_packets<T>(&self, generation: u64, read: impl FnOnce() -> T) -> Option<T> {
+        let scope = self.0.scope.read().ok()?;
+        (scope.generation == generation && scope.active() && scope.packets).then(read)
+    }
+
+    /// Raw records retain their kernel BOOTTIME timestamp through stamping.
+    /// The generation's exclusive lower bound rejects queued records even
+    /// after an immediate pause/resume. Do not wait behind a policy change.
+    pub(crate) fn deliver_raw(&self, at: MonoTime, send: impl FnOnce()) {
+        // Consumer callbacks can acquire policy and read scope again.
+        let allowed = self
+            .0
+            .scope
+            .try_read()
+            .is_ok_and(|s| s.active() && s.packets && at > s.since);
+        if allowed {
+            send();
+        }
+    }
+
+    pub(crate) fn packet_failed(&self) {
+        lock(&self.0.headers).clear();
+    }
+
+    /// Publish only an entire topology-verified batch from this policy generation.
+    pub(crate) fn record_packets(
+        &self,
+        generation: u64,
+        start: MonoTime,
+        dropped: u64,
+        partial: bool,
+        batch: &[Option<PacketPeer>],
+    ) -> bool {
+        let Ok(scope) = self.0.scope.read() else {
+            return false;
+        };
+        if scope.generation != generation || !scope.active() || !scope.packets {
+            return false;
+        }
+        let mut headers = lock(&self.0.headers);
+        let now = health_clock().0;
+        if start < scope.since || start > now || now.as_nanos() - start.as_nanos() >= LIVE_NS {
+            headers.clear();
+            return false;
+        }
+        if headers
+            .window
+            .as_ref()
+            .is_some_and(|w| now.as_nanos() >= w.expires())
+        {
+            headers.clear();
+        }
+        let window = headers.window.get_or_insert_with(|| PacketWindow {
+            since: start,
+            checked: now,
+            partial,
+            kernel_dropped: 0,
+            rejected: 0,
+            omitted: 0,
+            peers: List::new(),
+        });
+        window.checked = now;
+        window.kernel_dropped = window.kernel_dropped.saturating_add(dropped);
+        let mut peers = window.peers.items().to_vec();
+        for item in batch {
+            let Some(&row) = item.as_ref().filter(|row| row.valid(scope.udp())) else {
+                window.rejected = window.rejected.saturating_add(1);
+                continue;
+            };
+            if let Some(group) = peers.iter_mut().find(|p| p.same_group(&row)) {
+                if let Some(count) = group.count.checked_add(1) {
+                    group.count = count;
+                    continue;
+                }
+            } else if peers.len() < NETWORK_PAGE_SIZE {
+                peers.push(PacketPeer { count: 1, ..row });
+                continue;
+            }
+            window.omitted = window.omitted.saturating_add(1);
+        }
+        window.peers = List::from_items(peers);
+        true
+    }
+
     /// Whether [`Self::restrict`] would change anything.
     pub(crate) fn narrows(&self, file: &Config) -> bool {
         let scope = self.0.scope.read().unwrap_or_else(PoisonError::into_inner);
         !scope.stopped
             && ((scope.auth.is_some() && !file.agent().network_auth)
+                || (scope.packets && !file.agent().network_packets)
                 || scope.settings.clone().restrict(file))
     }
 
@@ -459,6 +589,7 @@ impl Network {
     /// go through `alerts::NetworkControl`, which also tells the consumers.
     pub fn restrict(&self, file: &Config) -> bool {
         let mut revoked_auth = false;
+        let mut revoked_packets = false;
         self.change(|s| {
             s.requested = Requested::from(file);
             // Authentication is not socket history. Revoke its page permits
@@ -466,8 +597,14 @@ impl Network {
             revoked_auth = !s.requested.auth && s.auth.take().is_some();
             let changed = s.settings.restrict(file);
             s.restricted |= changed;
+            revoked_packets = s.packets && !s.requested.packets;
+            s.packets &= s.requested.packets;
+            if revoked_packets && !changed {
+                lock(&self.0.headers).clear();
+            }
             changed
         }) || revoked_auth
+            || revoked_packets
     }
 
     /// Invalidate even queued evidence on pause. UDP needs fresh verification on resume.
@@ -518,6 +655,7 @@ impl Network {
         inbox.stopped = scope.stopped;
         inbox.pending.clear();
         inbox.gaps = NetworkGaps::default();
+        inbox.raw_gaps = NetworkGaps::default();
         inbox.seen = Default::default();
         inbox.history_error = None;
         self.0
@@ -526,6 +664,7 @@ impl Network {
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
         lock(&self.0.names).journal.clear();
+        lock(&self.0.headers).clear();
         lock(&self.0.context).revoke();
         if let Some(log) = lock(&self.0.activity).as_mut() {
             log.clear();
@@ -596,6 +735,12 @@ impl Network {
     /// row is still the current one.
     fn try_names(&self, epoch: u64, dns: DnsEvidence) -> bool {
         self.0.names_epoch() == Some(epoch) && self.try_dns(dns)
+    }
+
+    pub(crate) fn raw_gaps(&self, generation: u64, delta: NetworkGaps) {
+        self.while_packets(generation, || {
+            merge(&mut lock(&self.0.inbox).raw_gaps, delta)
+        });
     }
 
     /// Report measured loss **increments**. Omitted counters remain unknown.
@@ -757,10 +902,13 @@ impl Network {
         }
         let (gaps, mut seen) = {
             let inbox = self.0.inbox.lock().ok()?;
-            (inbox.gaps, inbox.seen)
+            let mut gaps = inbox.gaps;
+            merge(&mut gaps, inbox.raw_gaps);
+            (gaps, inbox.seen)
         };
         let mut journal = self.0.journal.lock().ok()?;
         let mut names = self.0.names();
+        let headers = lock(&self.0.headers).clone();
         let now = health_clock();
         let read = history.is_some();
         let rows = history.map(|(_, rows)| rows);
@@ -823,6 +971,12 @@ impl Network {
             seen[Source::History as usize] = now.0.as_nanos();
         }
         self.outputs(&scope, &mut health, &mut page, sample, read);
+        headers.packet_health(
+            &scope,
+            &mut health,
+            now.0.as_nanos(),
+            Some((&mut page, &mut permit)),
+        );
         permit.auth = scope.auth_status();
         if let Some(AuthStatus::Admitted(at)) = permit.auth
             && at <= now.0.as_nanos()
@@ -844,6 +998,13 @@ impl Network {
 
 fn bump(count: &mut Option<u64>) {
     *count = Some(count.unwrap_or(0).saturating_add(1));
+}
+
+fn upstream_losses(gaps: NetworkGaps) -> u64 {
+    [gaps.ring, gaps.tracking, gaps.invalid, gaps.queue]
+        .into_iter()
+        .flatten()
+        .fold(0, u64::saturating_add)
 }
 
 fn merge(gaps: &mut NetworkGaps, delta: NetworkGaps) {

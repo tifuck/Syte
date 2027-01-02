@@ -1,7 +1,7 @@
 //! Opt-in network evidence behind the alert path: retained history on the
 //! `alerts` thread ([`history`]) and audit detection on the consumer thread
-//! ([`detect`]). Neither has a thread, a store connection or a queue place
-//! of its own.
+//! ([`detect`]). Independent, opt-in caller-image baselines ([`baseline`])
+//! use the same store thread, never the history journal or alert write slots.
 //!
 //! # Startup
 //!
@@ -68,6 +68,7 @@ use super::*;
 use crate::network::{HistoryRead, Hooks, Live, Network, OutputSample, RECORDS_MAX, Ticket};
 use crate::network_sources::{NetworkSources, Scope, SourceError};
 
+mod baseline;
 pub(super) mod detect;
 pub(super) mod history;
 
@@ -219,6 +220,7 @@ pub(super) struct Link {
     owner: Weak<Shared>,
     indicators: Arc<Mutex<Publication>>,
     policy: Mutex<Policy>,
+    learning: baseline::Learning,
     stats: Stats,
 }
 
@@ -318,6 +320,14 @@ impl Link {
         self.stats.poll.store(boot_ns(), Ordering::Release);
     }
 
+    fn store_available(&self) -> bool {
+        self.owner.upgrade().is_some_and(|s| {
+            !s.unavailable
+                && !s.stopping.load(Ordering::Acquire)
+                && !s.failed.load(Ordering::Acquire)
+        })
+    }
+
     fn sample(&self) -> OutputSample {
         let state = {
             let mut check = self
@@ -334,11 +344,7 @@ impl Link {
             lost: self.stats.detector.load(Ordering::Relaxed) != 0
                 || self.stats.lost.load(Ordering::Relaxed) != 0,
             indicators: state,
-            store_available: self.owner.upgrade().is_some_and(|s| {
-                !s.unavailable
-                    && !s.stopping.load(Ordering::Acquire)
-                    && !s.failed.load(Ordering::Acquire)
-            }),
+            store_available: self.store_available(),
             purge_failed: self.stats.purge_failed.load(Ordering::Relaxed),
             store_lost: self.stats.store_lost.load(Ordering::Relaxed) != 0,
         }
@@ -378,32 +384,36 @@ impl AlertStats {
         let Some(link) = self.shared.network.get() else {
             return;
         };
-        if !link.stats.purge_failed.load(Ordering::Relaxed)
-            || checks.is_truncated()
-            || checks.items().len() == N
-        {
-            return;
-        }
+        let mut append = |label: &str, (state, reason): IndicatorState| {
+            if checks.is_truncated() || checks.items().len() == N {
+                return;
+            }
+            let (Ok(name), Ok(state), Ok(reason)) =
+                (Ident::new(label), Ident::new(state), Ident::new(reason))
+            else {
+                return;
+            };
+            let check = syte_common::CoverageCheck {
+                name,
+                state,
+                reason,
+                required: false,
+                last_success_age_s: None,
+            };
+            *checks = checks.items().iter().cloned().chain([check]).collect();
+        };
         let policy = link.policy();
-        if policy.scope.history_ms != 0 && !policy.scope.paused {
-            // The active worker already reports this under network_history.
-            return;
+        if link.stats.purge_failed.load(Ordering::Relaxed)
+            && (policy.scope.history_ms == 0 || policy.scope.paused)
+        {
+            append("network_purge", ("degraded", "history_purge_failed"));
         }
-        let (Ok(name), Ok(state), Ok(reason)) = (
-            Ident::new("network_purge"),
-            Ident::new("degraded"),
-            Ident::new("history_purge_failed"),
-        ) else {
-            return;
-        };
-        let warning = syte_common::CoverageCheck {
-            name,
-            state,
-            reason,
-            required: false,
-            last_success_age_s: None,
-        };
-        *checks = checks.items().iter().cloned().chain([warning]).collect();
+        if let Some(state) = link
+            .learning
+            .health(policy.scope.paused, link.store_available())
+        {
+            append("network_baselines", state);
+        }
     }
 }
 
@@ -435,6 +445,12 @@ pub struct NetworkControl {
 }
 
 impl NetworkControl {
+    /// Whether the valid file withdraws learning even if it keeps detection
+    /// and socket history. Check before accepting any replacement rules.
+    pub(crate) fn narrows_baselines(&self, file: &Config) -> bool {
+        !file.agent().network_baselines && self.link.learning.enabled.load(Ordering::Acquire)
+    }
+
     /// Narrows both consumers and the worker to `file`, the configuration of
     /// the accepted file, and loads its indicators again. Returns how many
     /// lists are in force: 0 with detection off, paused or nothing approved.
@@ -442,7 +458,10 @@ impl NetworkControl {
     pub fn reload(&self, file: &Config) -> Result<usize, SourceError> {
         self.change(|scope| {
             self.net.restrict(file);
-            scope.restrict(file);
+            let revoked = self.narrows_baselines(file);
+            if scope.restrict(file) || revoked {
+                self.link.learning.withdraw(revoked);
+            }
         })
     }
 
@@ -452,6 +471,9 @@ impl NetworkControl {
     pub fn pause(&self, paused: bool) -> Result<usize, SourceError> {
         self.change(|scope| {
             self.net.pause(paused);
+            if paused {
+                self.link.learning.withdraw(false);
+            }
             scope.paused = paused;
         })
     }
@@ -556,7 +578,10 @@ impl AlertPath {
         let scope = NetworkCoverage::from(config);
         let keep = scope.history_ms != 0;
         let detect = scope.detection;
+        let (learning, baselines) =
+            baseline::Learning::new(keep && detect && config.agent().network_baselines);
         let link = Arc::new(Link {
+            learning,
             configured: keep || detect,
             net: OnceLock::new(),
             owner: Arc::downgrade(&self.shared),
@@ -578,7 +603,7 @@ impl AlertPath {
         }
         let (records, stored) = mpsc::sync_channel(RECORDS_MAX);
         let (reads, asked) = mpsc::sync_channel(HISTORY_READS_MAX);
-        let history = history::History::new(Arc::clone(&link), stored, asked);
+        let history = history::History::new(Arc::clone(&link), baselines, stored, asked);
         self.requests
             .try_send(Request::Network(Box::new(history)))
             .map_err(|e| match e {

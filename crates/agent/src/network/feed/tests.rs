@@ -429,6 +429,7 @@ fn only_complete_sends_can_name_a_requester() {
         evidence(dns::DnsEvidence {
             at: f.at,
             query_at: f.at,
+            paired_at: None,
             netns: 5,
             local: f.connection.local.unwrap(),
             remote: f.connection.remote.unwrap(),
@@ -468,6 +469,22 @@ fn proven() -> SendProof {
         assert_eq!(end, (s >= 6).then_some(s * SECOND));
     }
     p
+}
+
+#[test]
+fn only_complete_udp_hooks_can_corroborate_a_racing_dns_send() {
+    let mut snapshot = through(SECOND);
+    assert!(!receives(&snapshot));
+    snapshot.attached |= UDP_SENDS << 1;
+    assert!(receives(&snapshot));
+    snapshot.revoked = true;
+    assert!(!receives(&snapshot));
+    let mut invalid = fact(NetPhase::UdpSend);
+    invalid.actor = NetActor::Originator;
+    assert!(matches!(send(&invalid), Send::Unknown));
+    invalid.actor = NetActor::Caller;
+    invalid.peer_source = None;
+    assert!(matches!(send(&invalid), Send::Unknown));
 }
 
 #[test]
@@ -612,6 +629,7 @@ fn an_uncertain_send_rules_out_only_its_own_port_and_namespace() {
     let question = |netns, port, query_at| dns::DnsEvidence {
         at: MonoTime::from_nanos(query_at),
         query_at: MonoTime::from_nanos(query_at),
+        paired_at: None,
         netns,
         local: SocketAddr::from(([192, 0, 2, 1], port)),
         remote: "192.0.2.4:53".parse().unwrap(),
@@ -627,7 +645,10 @@ fn an_uncertain_send_rules_out_only_its_own_port_and_namespace() {
     };
     assert!(p.contested(&question(5, 40000, 10 * SECOND + 1)));
     assert!(p.contested(&question(5, 40000, 10 * SECOND + dns::SEND_SKEW)));
-    assert!(!p.contested(&question(5, 40000, 10 * SECOND + dns::SEND_SKEW + 1)));
+    let mut later = question(5, 40000, 10 * SECOND + dns::SEND_SKEW + 1);
+    assert!(!p.contested(&later));
+    later.paired_at = Some(MonoTime::from_nanos(10 * SECOND + 1));
+    assert!(p.contested(&later));
     assert!(!p.contested(&question(5, 40001, 10 * SECOND)));
     assert!(!p.contested(&question(6, 40000, 10 * SECOND)));
     // Without its own address it could have been anything.
@@ -730,6 +751,10 @@ fn each_source_reports_its_own_hooks_and_nothing_of_the_other() {
     assert_eq!(found(&s, "dns_queries"), ("paused", "capture_suspended"));
     assert_eq!(found(&s, "dns_requester"), ("unknown", "sends_incomplete"));
     s.capture = true;
+    s.capture_partial = true;
+    assert_eq!(found(&s, "dns_queries"), ("degraded", "partial_topology"));
+    assert_eq!(found(&s, "udp_monitor"), live, "socket hooks independent");
+    s.capture_partial = false;
     s.packets.attached = UDP_SENDS;
     s.packets.ring_lost = 1;
     assert_eq!(found(&s, "udp_monitor"), ("degraded", "partial_hooks"));

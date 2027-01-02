@@ -9,7 +9,8 @@ case $#:${1-} in
 	0:) suite=full ;;
 	1:--desktop-removal) suite=removal ;;
 	1:--desktop-userns) suite=userns ;;
-	*) echo 'usage: sh packaging/install-test.sh [--desktop-removal|--desktop-userns]' >&2; exit 2 ;;
+	1:--network-profile) suite=network ;;
+	*) echo 'usage: sh packaging/install-test.sh [--desktop-removal|--desktop-userns|--network-profile]' >&2; exit 2 ;;
 esac
 case ${TMPDIR:-/tmp} in
 	/tmp|/tmp/*) ;;
@@ -706,6 +707,121 @@ RECORDER
 	[ ! -e "$profile" ] && [ ! -e "$receipt" ] && [ ! -s "$loaded" ] && [ -f "$source" ] || exit 1
 )
 
+bad_config() {
+	printf '%s\n' "$@" > "$stage/$config"
+	unchanged 'cannot safely resolve control.socket_path' apply
+}
+
+network_profile_suite() (
+	stage=$work/network
+	os=$stage/usr/lib/os-release
+	remove=$stage/usr/lib/syte/remove.sh
+	receipt=$stage/usr/lib/syte/portable.sha256
+	mkdir -p "$stage/usr/lib"
+	ubuntu
+	cp -R "$work/bundle" "$work/profile-bundle"
+	cd "$work/profile-bundle"
+	manifest 0.0.1
+	unchanged 'expected --network-profile recommended' apply --network-profile other
+	unchanged 'usage:' apply --network-profile recommended --network-profile recommended
+	network_profile=recommended apply --cli
+	cmp "$config" "$stage/$config"
+	rm "$stage/$config"
+	unchanged 'requires a fresh install' apply --network-profile recommended
+	bad_config '[agent]' 'network_packets = true'
+	bad_config '[agent]' 'network_monitor = true' 'network_baselines = true' '[store]' 'network_history_ms = 1'
+	for age in '' 'network_history_ms = 0'; do
+		bad_config '[store]' "$age" '[agent]' 'network_monitor = true' 'network_detection = true' 'network_baselines = true'
+	done
+	for key in network_packets network_baselines; do
+		bad_config '[updates]' "$key = true"
+		bad_config '[agent]' "$key = false" "$key = false"
+		bad_config '[agent]' "$key = \"false\""
+	done
+	printf '%s\n' '[agent]' 'network_packets = false' 'network_baselines = false' > "$stage/$config"
+	apply
+	sh "$remove" --stage "$stage" --all
+	unchanged 'requires a fresh install' apply --network-profile recommended
+	rm "$stage/$config"
+
+	# The operator's file wins even if it arrives during staging.
+	sed '/^quiesce$/i [ -n "$root" ] || exit 1; echo local > "$root/$config"' "$repo/packaging/install.sh" > install.sh
+	manifest 0.0.1
+	refuse apply --network-profile recommended
+	grep -Fq 'configuration appeared' "$work/out"
+	grep -Fxq local "$stage/$config"
+	rm "$stage/$config"
+	interrupt_copy "$repo/packaging/install.sh" install.sh
+	manifest 0.0.1
+	interrupted apply --network-profile recommended
+	cp "$repo/packaging/install.sh" install.sh
+	manifest 0.0.1
+	apply --cli --network-profile recommended
+	[ "$(stat -c %a "$stage/$config")" = 600 ]
+	if grep -Fq "$config" "$receipt"; then exit 1; fi
+	cmp "$repo/packaging/agent.toml" "$config"
+	awk '/^[a-z]/' "$stage/$config" > "$work/settings"
+	cmp "$work/settings" - <<'SETTINGS'
+udp_monitor = true
+dns_queries = true
+network_monitor = true
+network_accounting = true
+network_detection = true
+network_packets = true
+network_baselines = true
+network_history_ms = 86_400_000
+SETTINGS
+	cp "$stage/$config" "$work/recommended"
+	manifest 0.0.2
+	apply
+	cmp "$stage/$config" "$work/recommended"
+	sh "$remove" --stage "$stage" --all
+	cmp "$stage/$config" "$work/recommended"
+	rm "$stage/$config"
+	desktop_fixture
+	apply --desktop --user reader --network-profile recommended
+	cmp "$stage/$config" "$work/recommended"
+
+	# Check forwarding through the release entry point offline, without
+	# running the extracted installer or using a network URL.
+	arch=$(uname -m)
+	name=syte-0.0.2-linux-$arch-desktop
+	mkdir "$name"
+	cp install.sh release.manifest "$name/"
+	tar -czf "$name.tar.gz" "$name"
+	cat > release-manifest.txt <<EOF
+#syte-release-manifest 1
+version: 0.0.2
+tag: v0.0.2
+channel: stable
+arch: $arch
+min_agent: 0.0.1
+cli_archive: syte-0.0.2-linux-$arch-cli.tar.gz
+cli_sha256: $pin
+cli_size: 1
+desktop_archive: $name.tar.gz
+desktop_sha256: $(hash "$name.tar.gz")
+desktop_size: $(stat -c %s "$name.tar.gz")
+exec_sensor_sha256: $(hash "$work/sensor")
+EOF
+	preview() {
+		sh "$repo/packaging/get-syte.sh" --base-url "$PWD" --insecure-sha256 "$(hash release-manifest.txt)" \
+			--desktop --user reader --dry-run "$@"
+	}
+	preview > "$work/preview"
+	grep -Fxq "Dry run: would run sh ./install.sh --desktop --user reader --sha256 $pin" "$work/preview"
+	preview --network-profile recommended > "$work/preview"
+	grep -Fxq "Dry run: would run sh ./install.sh --desktop --user reader --network-profile recommended --sha256 $pin" "$work/preview"
+	refuse preview --network-profile other
+	refuse preview --network-profile recommended --network-profile recommended
+)
+
+if [ "$suite" = network ] || [ "$suite" = full ]; then
+	network_profile_suite
+	echo 'PASS portable staged-root network profile'
+	if [ "$suite" = network ]; then exit 0; fi
+fi
+
 # Rebuild the managed CLI, administrator link and local data needed by
 # the removal checks. Let the staged installer create its own receipts.
 if [ "$suite" = userns ]; then
@@ -966,10 +1082,6 @@ printf '%s\n' '[agent] # local' '  dns_queries=true' 'scan_downloads = false' \
 cp "$stage/$config" "$work/expected-config"
 apply
 cmp "$work/expected-config" "$stage/$config"
-bad_config() {
-	printf '%s\n' "$@" > "$stage/$config"
-	unchanged 'cannot safely resolve control.socket_path' apply
-}
 bad_config 'agent.udp_monitor = true'
 bad_config '[agent]' 'dns_queries = true'
 bad_config '[agent]' 'udp_monitor = false # = true' 'dns_queries = true'
